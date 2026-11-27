@@ -72,6 +72,23 @@ pub struct Bundle {
     pub path: PathBuf,
 }
 
+/// One bundle name seen by [`Cloud::bundle_listing`]: a plain bundle file or
+/// an iCloud stub of one.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ListedBundle {
+    pub device: String,
+    pub seq: u64,
+    pub is_stub: bool,
+}
+
+/// What a slug directory holds, read from directory entries alone. `entries`
+/// is sorted by `(device, seq, is_stub)` so two listings compare with `==`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Listing {
+    pub manifest: bool,
+    pub entries: Vec<ListedBundle>,
+}
+
 /// Whether this device's own files in the provider folder have left the Mac.
 ///
 /// Only iCloud Drive answers the question; any other provider, or no files
@@ -111,6 +128,26 @@ fn plain_name(s: &str) -> bool {
         && !s.contains('/')
         && !s.contains('\0')
         && Path::new(s).components().count() == 1
+}
+
+/// The `<name>` of an iCloud dataless stub `.<name>.icloud`, unchecked: a
+/// caller that builds a path from it must pass it through `plain_name`.
+fn stub_inner(name: &str) -> Option<&str> {
+    name.strip_prefix('.')?.strip_suffix(".icloud")
+}
+
+/// The seq of a bundle name: exactly six ASCII digits plus `.bundle`.
+fn bundle_seq(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(".bundle")?;
+    if stem.len() != 6 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse().ok()
+}
+
+/// Device ids come out of cloud directory names and go into ref names.
+pub(crate) fn valid_device(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 fn checked(base: &Path, name: &str) -> Result<PathBuf> {
@@ -226,10 +263,7 @@ impl Cloud {
                     Ok(n) => n,
                     Err(_) => continue,
                 };
-                if let Some(inner) = name
-                    .strip_prefix('.')
-                    .and_then(|n| n.strip_suffix(".icloud"))
-                {
+                if let Some(inner) = stub_inner(&name) {
                     // `"...icloud"` yields `"."` and `"....icloud"` yields
                     // `".."`; every constructed cloud path goes through the
                     // same guard.
@@ -238,14 +272,7 @@ impl Cloud {
                     }
                     continue;
                 }
-                let stem = match name.strip_suffix(".bundle") {
-                    Some(s) => s,
-                    None => continue,
-                };
-                if stem.len() != 6 || !stem.bytes().all(|b| b.is_ascii_digit()) {
-                    continue;
-                }
-                if let Ok(seq) = stem.parse::<u64>() {
+                if let Some(seq) = bundle_seq(&name) {
                     out.push(Bundle {
                         device: device.clone(),
                         seq,
@@ -256,6 +283,64 @@ impl Cloud {
         }
         out.sort_by(|a, b| a.device.cmp(&b.device).then(a.seq.cmp(&b.seq)));
         out
+    }
+
+    /// Every bundle name under `slug`, iCloud stubs included, plus whether
+    /// the manifest is there. Directory entries only: no stat, no file read
+    /// and no download, so an idle poll can compare it for free. A stubbed
+    /// `manifest.json` counts as present, as a stubbed bundle does in
+    /// `has_bundles`: evicted is still in the cloud. Device directories whose
+    /// name is not a valid device id are skipped, as `fetch_bundles` does.
+    pub fn bundle_listing(&self, slug: &str) -> Listing {
+        let mut listing = Listing {
+            manifest: false,
+            entries: Vec::new(),
+        };
+        let Ok(slug_dir) = self.slug_dir(slug) else {
+            return listing;
+        };
+        if let Ok(entries) = fs::read_dir(&slug_dir) {
+            listing.manifest = entries.flatten().any(|e| {
+                let name = e.file_name();
+                let name = name.to_str().unwrap_or_default();
+                stub_inner(name).unwrap_or(name) == "manifest.json"
+            });
+        }
+        let Ok(dev_dirs) = fs::read_dir(slug_dir.join("devices")) else {
+            return listing;
+        };
+        for dev in dev_dirs.flatten() {
+            let Some(device) = dev.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !valid_device(&device) {
+                continue;
+            }
+            // A plain file fails here, so no stat is needed to skip it.
+            let Ok(files) = fs::read_dir(dev.path()) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let Ok(name) = f.file_name().into_string() else {
+                    continue;
+                };
+                let (bare, is_stub) = match stub_inner(&name) {
+                    Some(inner) => (inner, true),
+                    None => (name.as_str(), false),
+                };
+                if let Some(seq) = bundle_seq(bare) {
+                    listing.entries.push(ListedBundle {
+                        device: device.clone(),
+                        seq,
+                        is_stub,
+                    });
+                }
+            }
+        }
+        listing
+            .entries
+            .sort_by(|a, b| (&a.device, a.seq, a.is_stub).cmp(&(&b.device, b.seq, b.is_stub)));
+        listing
     }
 
     /// Highest visible seq for `device`, 0 when none. A floor only: the
@@ -944,6 +1029,37 @@ mod tests {
         assert_eq!(bundles.len(), 1);
         assert_eq!(bundles[0].seq, 1);
         assert_eq!(c.max_seq("s", "dev1"), 1);
+    }
+
+    #[test]
+    fn bundle_listing_reports_stubs_and_bundles_without_downloading() {
+        let td = TempDir::new().unwrap();
+        let c = cloud(&td);
+        let a = src_file(&td, "a.bundle", "one");
+        c.publish_bundle("s", "dev1", 1, &a).unwrap();
+        let dev_dir = c.slug_dir("s").unwrap().join("devices").join("dev1");
+        fs::write(dev_dir.join(".000002.bundle.icloud"), "").unwrap();
+        assert!(!c.bundle_listing("s").manifest);
+
+        c.write_manifest_once(&Manifest {
+            slug: "s".into(),
+            display_name: "s".into(),
+            is_agent: false,
+        })
+        .unwrap();
+
+        let entry = |seq, is_stub| ListedBundle {
+            device: "dev1".into(),
+            seq,
+            is_stub,
+        };
+        assert_eq!(
+            c.bundle_listing("s"),
+            Listing {
+                manifest: true,
+                entries: vec![entry(1, false), entry(2, true)],
+            }
+        );
     }
 
     #[test]

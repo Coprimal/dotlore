@@ -383,6 +383,89 @@ struct CycleFacts {
     skipped_symlinks: Vec<PathBuf>,
     /// The live capture ran and succeeded this cycle.
     captured: bool,
+    /// The cycle skipped all git work on its root's clean mark; the fields
+    /// above are the mark's.
+    skipped: bool,
+}
+
+/// The inputs of a cycle that live outside staging (C6). Any difference
+/// from the mark means a full cycle.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct SettingsPrint {
+    provider_key: String,
+    base: PathBuf,
+    device_id: String,
+    device_name: String,
+    /// The live root the mirror pass reads.
+    root: PathBuf,
+    max_file_mb: u64,
+    max_seed_folder_mb: u64,
+    sensitive: Vec<String>,
+}
+
+/// What the end of a clean daemon cycle saw, so a later cycle that sees the
+/// same can skip all git work. In memory only (C8).
+#[derive(Clone, Debug)]
+struct CleanMark {
+    /// Taken after the cycle's last git write and its publish (C3).
+    staging: repo::Fingerprint,
+    settings: SettingsPrint,
+    /// Both sorted: the mirror walk pushes them in no fixed order (C5).
+    skipped_too_large: Vec<(PathBuf, u64)>,
+    skipped_symlinks: Vec<PathBuf>,
+    /// The slug's whole [`Cloud::bundle_listing`] (C9), taken after the
+    /// publish. A superset of this device's own presence: with no own bundle
+    /// yet, `publish` decides on the peers' bundles, so they count too.
+    listing: cloud::Listing,
+    /// Synced or Conflicts, re-emitted as is by a skipped cycle.
+    status: RootStatus,
+    /// The `main` oid the change key hashed, re-used by a skipped cycle.
+    main: Option<String>,
+    /// The root's last cycle was a skip. Not compared by [`can_skip`].
+    skipped: bool,
+}
+
+/// What a cycle sees after its mirror pass, for [`can_skip`].
+#[derive(Clone, Debug)]
+struct Observed {
+    /// Taken after the mirror pass.
+    staging: repo::Fingerprint,
+    settings: SettingsPrint,
+    /// The mirror pass's report; both lists sorted.
+    changed: bool,
+    skipped_too_large: Vec<(PathBuf, u64)>,
+    skipped_symlinks: Vec<PathBuf>,
+    listing: cloud::Listing,
+    /// [`Repo::consumed_covers`] on the full listing: C1 and C2 at once,
+    /// since it counts other-device stubs as bundles.
+    consumed_covers: bool,
+    has_journal: bool,
+}
+
+/// Whether a cycle may skip all git and brctl work. No I/O. A missing mark,
+/// or any doubt, is a full cycle.
+fn can_skip(mark: Option<&CleanMark>, seen: &Observed) -> bool {
+    let Some(mark) = mark else {
+        return false;
+    };
+    // C7: no journal, and the mark is from a clean cycle.
+    !seen.has_journal
+        && matches!(mark.status, RootStatus::Synced | RootStatus::Conflicts(_))
+        // C1, C2: every other-device bundle, stubs included, is consumed.
+        && seen.consumed_covers
+        // C3
+        && seen.staging == mark.staging
+        // C5
+        && !seen.changed
+        && seen.skipped_too_large == mark.skipped_too_large
+        && seen.skipped_symlinks == mark.skipped_symlinks
+        // C6
+        && seen.settings == mark.settings
+        // C9: the cloud listing is unchanged and still has the manifest, so
+        // the skipped `has_bundles` self-heal (C4) and publish would both
+        // have had nothing to do.
+        && seen.listing == mark.listing
+        && seen.listing.manifest
 }
 
 /// The sync engine for one state directory.
@@ -405,6 +488,11 @@ pub struct Engine {
     /// Bumped and mixed into the key of a root whose cycle ended before the
     /// live capture with a non-synced status, so its key moves every cycle.
     stuck_cycles: u64,
+    /// Per-slug clean mark of the idle skip. In memory only: set at the end
+    /// of a clean [`Engine::sync_root`] / [`Engine::sync_all`] cycle and
+    /// dropped by every other cycle, an error, a remove and
+    /// [`Engine::clear_marks`].
+    marks: std::collections::HashMap<String, CleanMark>,
 }
 
 impl Engine {
@@ -424,6 +512,7 @@ impl Engine {
             trash_written: AtomicBool::new(false),
             change_keys: std::collections::HashMap::new(),
             stuck_cycles: 0,
+            marks: std::collections::HashMap::new(),
         })
     }
 
@@ -772,6 +861,7 @@ impl Engine {
     fn remove_root_inner(&mut self, slug: &str, forget: bool) -> Result<()> {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
+        self.marks.remove(slug);
         let tracked = self.cfg.roots.iter().find(|r| r.slug == slug).cloned();
         let listed = (tracked.is_none() || forget)
             && self.cloud().slug_dir(slug)?.join("manifest.json").is_file();
@@ -815,6 +905,7 @@ impl Engine {
         if !self.pending_adds.is_empty() {
             bail!("an add is in progress");
         }
+        self.marks.clear();
 
         // The cloud goes first: with a manifest left behind, the re-add
         // below would link instead of seeding.
@@ -865,6 +956,17 @@ impl Engine {
     /// files and the settings that shape its file rows are all unchanged.
     pub fn change_key(&self, slug: &str) -> Option<String> {
         self.change_keys.get(slug).cloned()
+    }
+
+    /// Whether the root's last cycle in this process skipped all git work
+    /// on its clean mark.
+    pub fn last_cycle_skipped(&self, slug: &str) -> bool {
+        self.marks.get(slug).is_some_and(|m| m.skipped)
+    }
+
+    /// Drop every clean mark, so each root's next cycle is a full one.
+    pub fn clear_marks(&mut self) {
+        self.marks.clear();
     }
 
     /// Every unresolved conflict in a root's staging repo.
@@ -2146,15 +2248,75 @@ impl Engine {
         Ok(status)
     }
 
+    /// The only cycle that may skip on a clean mark, and the only one that
+    /// sets one. The mark is taken out first, so any early return or error
+    /// leaves the root without one.
     fn sync_root_locked(&mut self, g: &HomeLock, cloud: &Cloud, slug: &str) -> Result<RootStatus> {
+        let mark = self.marks.remove(slug);
         let root = self.root_cfg(slug)?;
         // Best-effort: a failure here must not stop the root's sync.
         if let Err(e) = self.migrate_root(g, &root) {
             eprintln!("dotlore: migrate {slug}: {e:#}");
         }
-        let status = self.run_cycle(cloud, &root, FetchMode::Normal);
+        let (status, facts) = self.run_cycle_from(cloud, &root, FetchMode::Normal, mark.as_ref());
         self.settle(g, slug, &status)?;
+        match mark {
+            Some(mut mark) if facts.skipped => {
+                mark.skipped = true;
+                self.marks.insert(slug.to_string(), mark);
+            }
+            _ => self.mark_clean(cloud, &root, &status, facts),
+        }
         Ok(status)
+    }
+
+    /// Record `root`'s clean mark after a full cycle and its settle: after
+    /// the last git write and the publish, so neither moves it. Nothing for
+    /// a status other than Synced or Conflicts, a cycle that did not capture
+    /// the live root, or a slug with no manifest in the cloud.
+    fn mark_clean(&mut self, cloud: &Cloud, root: &Root, status: &RootStatus, facts: CycleFacts) {
+        if !matches!(status, RootStatus::Synced | RootStatus::Conflicts(_)) || !facts.captured {
+            return;
+        }
+        let Ok(repo) = self.repo_for(root) else {
+            return;
+        };
+        if repo.has_journal() {
+            return;
+        }
+        let listing = cloud.bundle_listing(&root.slug);
+        if !listing.manifest {
+            return;
+        }
+        let mut skipped_too_large = facts.skipped_too_large;
+        skipped_too_large.sort();
+        let mut skipped_symlinks = facts.skipped_symlinks;
+        skipped_symlinks.sort();
+        let mark = CleanMark {
+            staging: repo.staging_fingerprint(),
+            settings: self.settings_print(cloud, root),
+            skipped_too_large,
+            skipped_symlinks,
+            listing,
+            status: status.clone(),
+            main: facts.main,
+            skipped: false,
+        };
+        self.marks.insert(root.slug.clone(), mark);
+    }
+
+    /// The C6 inputs of a cycle of `root` against `cloud`.
+    fn settings_print(&self, cloud: &Cloud, root: &Root) -> SettingsPrint {
+        SettingsPrint {
+            provider_key: provider_key(cloud),
+            base: cloud.base.clone(),
+            device_id: self.cfg.device_id.clone(),
+            device_name: self.cfg.device_name.clone(),
+            root: root.path.clone(),
+            max_file_mb: self.max_file_mb(),
+            max_seed_folder_mb: self.max_seed_folder_mb(),
+            sensitive: self.sensitive_patterns(),
+        }
     }
 
     fn recover_root_locked(
@@ -2163,6 +2325,7 @@ impl Engine {
         cloud: &Cloud,
         slug: &str,
     ) -> Result<RootStatus> {
+        self.marks.remove(slug);
         // The registration is preserved: recovery is not remove + re-link.
         let root = self.root_cfg(slug)?;
         if git::which_git().is_none() {
@@ -2242,15 +2405,30 @@ impl Engine {
 
     /// The cycle, with any failure turned into `Error` so the journal and the
     /// pinned objects survive for the next attempt. Records the root's
-    /// change key whatever the outcome.
+    /// change key whatever the outcome. Never skips, and drops the root's
+    /// clean mark.
     fn run_cycle(&mut self, cloud: &Cloud, root: &Root, mode: FetchMode) -> RootStatus {
+        self.marks.remove(&root.slug);
+        self.run_cycle_from(cloud, root, mode, None).0
+    }
+
+    /// [`Engine::run_cycle`] that may skip on `mark`, returning the facts.
+    /// A skip fills `facts` from the mark, so the change key comes out
+    /// bit-identical and the stuck counter does not move.
+    fn run_cycle_from(
+        &mut self,
+        cloud: &Cloud,
+        root: &Root,
+        mode: FetchMode,
+        mark: Option<&CleanMark>,
+    ) -> (RootStatus, CycleFacts) {
         let mut facts = CycleFacts::default();
-        let status = match self.cycle(cloud, root, mode, &mut facts) {
+        let status = match self.cycle(cloud, root, mode, mark, &mut facts) {
             Ok(s) => s,
             Err(e) => RootStatus::Error(format!("{e:#}")),
         };
         self.set_change_key(&root.slug, &status, &facts);
-        status
+        (status, facts)
     }
 
     /// Hash `status`, `facts` and the settings that shape the root's file
@@ -2283,6 +2461,7 @@ impl Engine {
         cloud: &Cloud,
         root: &Root,
         mode: FetchMode,
+        mark: Option<&CleanMark>,
         facts: &mut CycleFacts,
     ) -> Result<RootStatus> {
         if git::which_git().is_none() {
@@ -2305,6 +2484,29 @@ impl Engine {
             bail!("provider folder {} is missing", provider.display());
         }
         cloud.write_device_name(&root.slug, &self.cfg.device_id, &self.cfg.device_name)?;
+        let key = provider_key(cloud);
+
+        // The mirror must never run while a journalled apply is pending: that
+        // path resumes first, exactly as before, and captures afterwards.
+        let journal = repo.has_journal();
+        let report = if journal {
+            None
+        } else {
+            let report = repo.mirror_pass(&self.home_dir)?;
+            if let Some(mark) = mark {
+                let seen = self.observe(&repo, cloud, &key, root, &report);
+                if can_skip(Some(mark), &seen) {
+                    facts.main = mark.main.clone();
+                    facts.skipped_too_large = mark.skipped_too_large.clone();
+                    facts.skipped_symlinks = mark.skipped_symlinks.clone();
+                    facts.captured = true;
+                    facts.skipped = true;
+                    return Ok(mark.status.clone());
+                }
+            }
+            Some(report)
+        };
+
         // The cloud lost this slug under us: list it again so other devices
         // can link it; `publish` then sends the whole history.
         facts.main = repo.git.rev("refs/heads/main");
@@ -2321,8 +2523,12 @@ impl Engine {
             cloud.write_device_name(&root.slug, &self.cfg.device_id, &self.cfg.device_name)?;
         }
 
-        let key = provider_key(cloud);
-        let pending = match repo.pending_tx(conflict::resolve_index)? {
+        let pending_tx = if journal {
+            repo.pending_tx(conflict::resolve_index)?
+        } else {
+            None
+        };
+        let pending = match pending_tx {
             Some(mut tx) => {
                 let outcome = tx.resume(&repo, &self.home_dir);
                 // Read before `?`: `resume` runs an apply pass of its own.
@@ -2347,12 +2553,17 @@ impl Engine {
         };
 
         if pending.is_none() && root_present(&root.path) {
-            let captured = repo.commit_local(false, &self.home_dir);
+            // This cycle's mirror pass when it ran one, so the root is
+            // walked once per cycle; after a resumed journal, a fresh one.
+            let captured = match report {
+                Some(report) => repo.stage_and_commit(false, &report).map(|_| report),
+                None => repo.commit_local(false, &self.home_dir).map(|(_, r)| r),
+            };
             // Read before `?`: the capture may have trashed deletions first.
             if repo.wrote_trash() {
                 self.trash_written.store(true, Ordering::Relaxed);
             }
-            let (_, report) = captured?;
+            let report = captured?;
             facts.skipped_too_large = report.skipped_too_large;
             facts.skipped_symlinks = report.skipped_symlinks;
             facts.captured = true;
@@ -2405,6 +2616,33 @@ impl Engine {
         tx.finalize(&repo)?;
         repo.publish(cloud)?;
         root_status_at(&repo, &mut facts.main)
+    }
+
+    /// What a cycle sees after its mirror pass: stat keys, directory
+    /// entries and one state-file read. No git, no brctl.
+    fn observe(
+        &self,
+        repo: &Repo,
+        cloud: &Cloud,
+        key: &str,
+        root: &Root,
+        report: &mirror::MirrorReport,
+    ) -> Observed {
+        let listing = cloud.bundle_listing(&root.slug);
+        let mut skipped_too_large = report.skipped_too_large.clone();
+        skipped_too_large.sort();
+        let mut skipped_symlinks = report.skipped_symlinks.clone();
+        skipped_symlinks.sort();
+        Observed {
+            staging: repo.staging_fingerprint(),
+            settings: self.settings_print(cloud, root),
+            changed: report.changed,
+            skipped_too_large,
+            skipped_symlinks,
+            consumed_covers: repo.consumed_covers(&listing, key, &cloud.base, &self.cfg.device_id),
+            listing,
+            has_journal: repo.has_journal(),
+        }
     }
 
     // --- small shared pieces ----------------------------------------------
@@ -2670,6 +2908,7 @@ pub fn configure_provider(
             trash_written: AtomicBool::new(false),
             change_keys: std::collections::HashMap::new(),
             stuck_cycles: 0,
+            marks: std::collections::HashMap::new(),
         };
         let src_cloud = e.cloud();
         for slug in e
@@ -2702,6 +2941,7 @@ pub fn configure_provider(
         trash_written: AtomicBool::new(false),
         change_keys: std::collections::HashMap::new(),
         stuck_cycles: 0,
+        marks: std::collections::HashMap::new(),
     };
     let dest_cloud = e.cloud();
     // The provider switch is already committed; settings are best-effort.
@@ -3470,10 +3710,12 @@ mod tests {
         a.engine.sync_root("proj-claude").unwrap();
         let idle = a.engine.change_key("proj-claude").unwrap();
         a.engine.sync_root("proj-claude").unwrap();
+        assert!(a.engine.last_cycle_skipped("proj-claude"));
         assert_eq!(a.engine.change_key("proj-claude").unwrap(), idle);
 
         write(&a, "CLAUDE.md", b"two, longer\n");
         a.engine.sync_root("proj-claude").unwrap();
+        assert!(!a.engine.last_cycle_skipped("proj-claude"));
         let edited = a.engine.change_key("proj-claude").unwrap();
         assert_ne!(edited, idle);
 
@@ -3510,6 +3752,189 @@ mod tests {
             RootStatus::RootMissing
         );
         assert_ne!(a.engine.change_key("proj-claude").unwrap(), linked);
+    }
+
+    /// The idle skip's gate: no mark, or any one condition broken, means a
+    /// full cycle. C1 and C2 both reach `can_skip` through
+    /// `Repo::consumed_covers`, so their rows differ only in the listing.
+    #[test]
+    fn can_skip_needs_a_mark_and_every_condition() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let mut b = device(provider.path(), 'b');
+        let b_root = b.root.path().to_path_buf();
+        b.engine.link_root("proj-claude", &b_root).unwrap();
+        // A linked device that never edited has no bundle of its own, and
+        // its idle cycles still skip.
+        b.engine.sync_root("proj-claude").unwrap();
+        assert!(!b.engine.last_cycle_skipped("proj-claude"), "no mark yet");
+        b.engine.sync_root("proj-claude").unwrap();
+        assert!(b.engine.last_cycle_skipped("proj-claude"), "idle b skips");
+
+        let cloud = cloud_of(&b);
+        let key = provider_key(&cloud);
+        let own_id = b.engine.cfg.device_id.clone();
+        let root = b.engine.root_cfg("proj-claude").unwrap();
+        let repo = b.engine.repo_for(&root).unwrap();
+        let listing = cloud.bundle_listing("proj-claude");
+        assert!(listing.manifest && !listing.entries.is_empty());
+        let covers = |extra: cloud::ListedBundle| {
+            let mut l = listing.clone();
+            l.entries.push(extra);
+            repo.consumed_covers(&l, &key, &cloud.base, &own_id)
+        };
+        let peer = |seq: u64, is_stub: bool| cloud::ListedBundle {
+            device: "a".repeat(32),
+            seq,
+            is_stub,
+        };
+        assert!(
+            covers(peer(1, true)),
+            "a stub b already consumed is ignored"
+        );
+
+        let mark = CleanMark {
+            staging: repo.staging_fingerprint(),
+            settings: b.engine.settings_print(&cloud, &root),
+            skipped_too_large: vec![(PathBuf::from("big.bin"), 9)],
+            skipped_symlinks: vec![PathBuf::from("link")],
+            listing: listing.clone(),
+            status: RootStatus::Synced,
+            main: None,
+            skipped: false,
+        };
+        let clean = Observed {
+            staging: mark.staging.clone(),
+            settings: mark.settings.clone(),
+            changed: false,
+            skipped_too_large: mark.skipped_too_large.clone(),
+            skipped_symlinks: mark.skipped_symlinks.clone(),
+            listing: listing.clone(),
+            consumed_covers: repo.consumed_covers(&listing, &key, &cloud.base, &own_id),
+            has_journal: false,
+        };
+        assert!(can_skip(Some(&mark), &clean), "every condition holds");
+        assert!(!can_skip(None, &clean), "no mark");
+        let retrying = CleanMark {
+            status: RootStatus::Retrying,
+            ..mark.clone()
+        };
+        assert!(!can_skip(Some(&retrying), &clean), "C7 last status");
+
+        fs::write(staging(&b).join(project::PROJECT_IGNORE_FILE), b"x\n").unwrap();
+        let moved = repo.staging_fingerprint();
+        let mut renamed = mark.settings.clone();
+        renamed.device_name.push('!');
+        // b's own bundle, as if it had published once and then lost it.
+        let owned = CleanMark {
+            listing: cloud::Listing {
+                manifest: true,
+                entries: [
+                    listing.entries.clone(),
+                    vec![cloud::ListedBundle {
+                        device: own_id.clone(),
+                        seq: 1,
+                        is_stub: false,
+                    }],
+                ]
+                .concat(),
+            },
+            ..mark.clone()
+        };
+        assert!(!can_skip(Some(&owned), &clean), "C9 own bundle gone");
+        let mut unlisted = listing.clone();
+        unlisted.manifest = false;
+        let unlisted_mark = CleanMark {
+            listing: unlisted.clone(),
+            ..mark.clone()
+        };
+        let mut peer_gone = listing.clone();
+        peer_gone.entries.clear();
+        let broken = [
+            (
+                "C1 newer peer bundle",
+                Observed {
+                    consumed_covers: covers(peer(2, false)),
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C2 newer peer stub",
+                Observed {
+                    consumed_covers: covers(peer(2, true)),
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C3 staging moved",
+                Observed {
+                    staging: moved,
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C5 live changed",
+                Observed {
+                    changed: true,
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C5 too-large list",
+                Observed {
+                    skipped_too_large: Vec::new(),
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C5 symlink list",
+                Observed {
+                    skipped_symlinks: Vec::new(),
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C6 settings",
+                Observed {
+                    settings: renamed,
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C7 journal",
+                Observed {
+                    has_journal: true,
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C9 peer bundle gone",
+                Observed {
+                    listing: peer_gone,
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C9 manifest gone",
+                Observed {
+                    listing: unlisted.clone(),
+                    ..clean.clone()
+                },
+            ),
+        ];
+        for (why, seen) in &broken {
+            assert!(!can_skip(Some(&mark), seen), "{why}");
+        }
+        let still_unlisted = Observed {
+            listing: unlisted,
+            ..clean.clone()
+        };
+        assert!(
+            !can_skip(Some(&unlisted_mark), &still_unlisted),
+            "C9 no manifest at all"
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::Cloud;
+use crate::cloud::{valid_device, Cloud, Listing};
 use crate::git::Git;
 use crate::mirror::{self, FileState, Snapshot, Status};
 use crate::project::{self, EntryList, Limits, ProjectFile, SensitiveMatcher};
@@ -334,15 +334,33 @@ impl Repo {
         allow_empty_first: bool,
         home_dir: &Path,
     ) -> Result<(bool, mirror::MirrorReport)> {
+        let report = self.mirror_pass(home_dir)?;
+        let committed = self.stage_and_commit(allow_empty_first, &report)?;
+        Ok((committed, report))
+    }
+
+    /// The live → staging copy of [`Repo::commit_local`], alone. Runs no
+    /// git, so an idle poll can call it before deciding to skip.
+    pub fn mirror_pass(&self, home_dir: &Path) -> Result<mirror::MirrorReport> {
         let entries = project::read(&self.staging)?.tracked();
-        let report = mirror::root_to_staging(
+        mirror::root_to_staging(
             &self.root,
             &self.staging,
             &entries,
             &self.ignore_text(home_dir),
             self.limits,
             self.reinclude_guard()?.as_ref(),
-        )?;
+        )
+    }
+
+    /// The rest of [`Repo::commit_local`] after `_report`'s mirror pass:
+    /// stage the worktree, keep local deletions in the trash, and commit.
+    /// Returns whether a commit was made.
+    pub fn stage_and_commit(
+        &self,
+        allow_empty_first: bool,
+        _report: &mirror::MirrorReport,
+    ) -> Result<bool> {
         stage_worktree(&self.git, &self.staging)?;
         // Before the commit, and an error stops it (see
         // `trash_local_deletions`). On an unborn HEAD nothing was captured
@@ -366,12 +384,12 @@ impl Repo {
             .success();
         if staged {
             self.git.ok(&["commit", "-m", &msg])?;
-            Ok((true, report))
+            Ok(true)
         } else if allow_empty_first && !self.has_main() {
             self.git.ok(&["commit", "--allow-empty", "-m", &msg])?;
-            Ok((true, report))
+            Ok(true)
         } else {
-            Ok((false, report))
+            Ok(false)
         }
     }
 
@@ -1060,6 +1078,69 @@ impl Repo {
         self.staging.join(".git").join("dotlore-apply.json")
     }
 
+    /// Whether an apply journal is on disk. A stat only: no parse and no
+    /// spawn. An error other than NotFound counts as present, so the caller
+    /// takes the [`Repo::pending_tx`] path that reports it.
+    pub fn has_journal(&self) -> bool {
+        match fs::symlink_metadata(self.journal_path()) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    /// Stat keys of the staging files the idle skip watches (C3): the index,
+    /// `HEAD`, `main` (loose and packed), the delivery state, the committed
+    /// include-list and both ignore files. Not a full picture of `.git`:
+    /// objects and remote refs are not in it. Metadata only: no read and no
+    /// spawn.
+    pub fn staging_fingerprint(&self) -> Fingerprint {
+        let dot_git = self.staging.join(".git");
+        let paths = [
+            dot_git.join("index"),
+            dot_git.join("HEAD"),
+            dot_git.join("refs").join("heads").join("main"),
+            dot_git.join("packed-refs"),
+            self.state_path(),
+            self.staging.join(project::PROJECT_FILE),
+            self.staging.join(project::IGNORE_FILE),
+            self.staging.join(project::PROJECT_IGNORE_FILE),
+        ];
+        Fingerprint(paths.iter().map(|p| stat_key(p)).collect())
+    }
+
+    /// Whether this provider's `consumed` already covers every other
+    /// device's bundle in `listing`, stubs included. Only the slot of
+    /// `provider_key` counts: a missing slot or device is 0, so a provider
+    /// switch never inherits another provider's acknowledgements. Own
+    /// entries and invalid device ids are skipped, as in
+    /// [`Repo::fetch_bundles`]. A file read only; an unreadable state or a
+    /// slot that belongs to another path answers `false`, so the full cycle
+    /// runs and reports it.
+    pub fn consumed_covers(
+        &self,
+        listing: &Listing,
+        provider_key: &str,
+        base: &Path,
+        own_device: &str,
+    ) -> bool {
+        let Ok(state) = self.load_state() else {
+            return false;
+        };
+        let consumed = match state.providers.get(provider_key) {
+            None => None,
+            Some(slot) if slot.path == base => Some(&slot.consumed),
+            Some(_) => return false,
+        };
+        listing
+            .entries
+            .iter()
+            .filter(|b| b.device != own_device && valid_device(&b.device))
+            .all(|b| {
+                let seen = consumed.and_then(|c| c.get(&b.device)).copied();
+                b.seq <= seen.unwrap_or(0)
+            })
+    }
+
     /// The live file a staging entry maps to.
     fn live_path(&self, rel: &Path) -> Result<PathBuf> {
         if !plain_rel(rel) {
@@ -1644,6 +1725,33 @@ struct Journal {
     attempts: u32,
 }
 
+/// See [`Repo::staging_fingerprint`]: one stat key per watched file, `None`
+/// when it is absent or cannot be stat'ed.
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct Fingerprint(Vec<Option<StatKey>>);
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+struct StatKey {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+/// The stat key of `path` itself (never a symlink's target).
+fn stat_key(path: &Path) -> Option<StatKey> {
+    let m = fs::symlink_metadata(path).ok()?;
+    let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+    Some(StatKey {
+        dev: m.dev(),
+        ino: m.ino(),
+        size: m.size(),
+        mtime_ns: ns(m.mtime(), m.mtime_nsec()),
+        ctime_ns: ns(m.ctime(), m.ctime_nsec()),
+    })
+}
+
 /// Per-provider delivery state, kept out of the cloud and out of config.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Eq, Debug)]
 struct State {
@@ -1748,11 +1856,6 @@ pub(crate) fn valid_slug(s: &str) -> bool {
         && !s.contains("--")
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// Device ids come out of cloud directory names and go into ref names.
-fn valid_device(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// Raw `git log` output of the non-merge commits selected by `args`, with
@@ -2449,6 +2552,32 @@ mod tests {
         assert_eq!(trash_files(fx.home.path()), kept, "nothing more is kept");
     }
 
+    /// The idle skip compares this fingerprint after a mirror pass, so a
+    /// staging git write must change it and a quiet mirror pass must not.
+    #[test]
+    fn staging_fingerprint_moves_with_git_writes_only() {
+        let fx = fixture();
+        fx.write("CLAUDE.md", b"one\n");
+        assert!(fx.commit());
+        let clean = fx.repo.staging_fingerprint();
+        assert_eq!(fx.repo.staging_fingerprint(), clean, "nothing ran");
+        let report = fx.repo.mirror_pass(fx.home.path()).unwrap();
+        assert!(!report.changed);
+        assert_eq!(
+            fx.repo.staging_fingerprint(),
+            clean,
+            "a quiet mirror pass writes no git state"
+        );
+
+        fs::write(fx.root.path().join("CLAUDE.md"), b"two\n").unwrap();
+        assert!(fx.repo.mirror_pass(fx.home.path()).unwrap().changed);
+        fx.repo.git.ok(&["add", "--", "CLAUDE.md"]).unwrap();
+        let staged = fx.repo.staging_fingerprint();
+        assert_ne!(staged, clean, "git add rewrites the index");
+        fx.repo.git.ok(&["commit", "-m", "local test"]).unwrap();
+        assert_ne!(fx.repo.staging_fingerprint(), staged, "a commit moves main");
+    }
+
     /// Every file under `<home>/trash/proj-claude`, as `(<day>/<pass>/<rel>,
     /// bytes)`, sorted.
     fn trash_files(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -2858,6 +2987,36 @@ mod tests {
                 .get(ID_A),
             Some(&1)
         );
+    }
+
+    /// Bug regression (provider switch): the idle skip must read only the
+    /// current provider's `consumed`. The new provider's slot does not exist
+    /// yet, so the peer's seq-1 bundle there is new, even though the old
+    /// provider's slot acknowledged a higher seq for the same device.
+    #[test]
+    fn consumed_covers_reads_only_the_current_providers_slot() {
+        let (fx, b, _bh) = two_devices();
+        let cloud = fx.cloud();
+        let key = provider_key(&cloud);
+        let old = Cloud {
+            base: PathBuf::from("/old/provider/dotlore"),
+        };
+        let mut state = State::default();
+        state.providers.insert(
+            provider_key(&old),
+            ProviderState {
+                path: old.base.clone(),
+                consumed: BTreeMap::from([(ID_A.to_string(), 5)]),
+                own_next_seq: 0,
+            },
+        );
+        b.save_state(&state).unwrap();
+
+        let listing = cloud.bundle_listing("proj-claude");
+        assert!(!b.consumed_covers(&listing, &key, &cloud.base, ID_B));
+
+        b.fetch_bundles(&cloud, FetchMode::Normal).unwrap();
+        assert!(b.consumed_covers(&listing, &key, &cloud.base, ID_B));
     }
 
     /// An unreadable bundle stops that device's chain for the pass without

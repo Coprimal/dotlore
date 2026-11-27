@@ -55,6 +55,9 @@ use crate::repo::Repo;
 
 /// Floor: a cycle runs at least this often even with no watch events.
 pub const POLL: Duration = Duration::from_secs(30);
+/// Every clean mark is dropped at least this often, so even an idle root gets
+/// a full cycle on this period.
+const FULL_SWEEP: Duration = Duration::from_secs(600);
 /// Quiet period since the last watch event.
 pub const QUIET: Duration = Duration::from_secs(2);
 /// Hard cap since the first pending watch event.
@@ -135,12 +138,18 @@ pub fn run(
     // Anchors of the two debounce deadlines; `None` means nothing is pending.
     let mut first: Option<Instant> = None;
     let mut last: Option<Instant> = None;
+    let mut last_sweep = Instant::now();
 
     // The `Config` the caller built the engine from may already be stale, so
     // the watch set comes from the cycle rather than the other way round.
     on_cycle(true);
     let (status, wanted, filters) = cycle(&engine, &mut on_root);
     rebuild(&tx, &wanted, &filters, &mut watcher, &mut watching);
+    clear_marks(&engine);
+    // The `wanted` set the watcher was last built for. Compared instead of
+    // `watching`, which leaves out unwatchable paths: retrying one of those
+    // every cycle must not drop the clean marks every cycle.
+    let mut built_for = wanted;
     let mut filtering = filters;
     on_status(status);
     on_cycle(false);
@@ -164,6 +173,8 @@ pub fn run(
             deadline = deadline.min(t + CAP);
         }
         let now = Instant::now();
+        // A user's Sync Now or Reload always runs a full cycle.
+        let mut full = false;
         // Checked before the receive, not only through a timeout: under a
         // continuous event stream `recv_timeout` would keep returning events
         // and the cap would never come due.
@@ -178,15 +189,28 @@ pub fn run(
                 // Quit is only ever seen between cycles, because a cycle runs
                 // on this thread: the bounded operation has completed.
                 Ok(Event::Control(Cmd::Quit)) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(Event::Control(Cmd::SyncNow | Cmd::Reload)) => {}
+                Ok(Event::Control(Cmd::SyncNow | Cmd::Reload)) => full = true,
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
 
+        // Checked on every cycle, not only on the poll: under a steady event
+        // stream cycles run on the cap and the poll never comes due.
+        if last_sweep.elapsed() >= FULL_SWEEP {
+            last_sweep = Instant::now();
+            full = true;
+        }
+        if full {
+            clear_marks(&engine);
+        }
         on_cycle(true);
         let (status, wanted, filters) = cycle(&engine, &mut |_| {});
         if wanted != watching || filters != filtering {
+            if wanted != built_for || filters != filtering {
+                clear_marks(&engine);
+            }
             rebuild(&tx, &wanted, &filters, &mut watcher, &mut watching);
+            built_for = wanted;
             filtering = filters;
         }
         on_status(status);
@@ -195,6 +219,15 @@ pub fn run(
         last = None;
         next_poll = Instant::now() + POLL;
     }
+}
+
+/// Drop every root's clean mark, so its next cycle is a full one. Its own
+/// statement at each call site: the guard must be gone before a cycle locks.
+fn clear_marks(engine: &SharedEngine) {
+    engine
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear_marks();
 }
 
 /// One cycle plus the watch set and event filters the refreshed config asks

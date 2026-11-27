@@ -2554,3 +2554,179 @@ fn settings_sync_between_two_devices() {
         "settings import rewrote B's existing include-list"
     );
 }
+
+// --- idle skip (phase 3): no missed change ----------------------------------
+
+/// Run two idle cycles: the first sets each root's clean mark, the second
+/// must skip on it. Every missed-change test starts here, so its "not
+/// skipped" assertion means the change broke a mark that was in use.
+fn idle_until_skipping(dev: &mut Device) {
+    for _ in 0..2 {
+        for (slug, st) in statuses(dev) {
+            assert_eq!(st, RootStatus::Synced, "{slug} on {}", dev.id8());
+        }
+    }
+    for root in &dev.engine.cfg.roots {
+        assert!(
+            dev.engine.last_cycle_skipped(&root.slug),
+            "{} did not skip an idle cycle on {}",
+            root.slug,
+            dev.id8()
+        );
+    }
+}
+
+/// A device's own `*.bundle` files for `SLUG` in its own cloud view.
+fn own_bundles(dev: &Device) -> Vec<PathBuf> {
+    let dir = dev.cloud_dir().join(SLUG).join("devices").join(dev.id());
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "bundle"))
+        .collect()
+}
+
+/// Makes a file unreadable until dropped, so a failing assertion never
+/// leaves a mode-000 file behind.
+struct Unreadable(PathBuf, fs::Permissions);
+
+impl Unreadable {
+    fn new(path: PathBuf) -> Unreadable {
+        let original = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        Unreadable(path, original)
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, self.1.clone());
+    }
+}
+
+#[test]
+fn an_idle_device_skips_git_work() {
+    let (_a, mut b) = standard_start();
+    idle_until_skipping(&mut b);
+}
+
+#[test]
+fn a_peer_edit_is_applied_by_an_idle_device_without_sync_now() {
+    let (mut a, mut b) = standard_start();
+    idle_until_skipping(&mut b);
+
+    edit_line(&a, "CLAUDE.md", 1, "line 1 from A");
+    a.engine.sync_all().unwrap();
+    sync_cloud(&[&a, &b]);
+
+    assert_synced(&mut b);
+    assert!(
+        !b.engine.last_cycle_skipped(SLUG),
+        "a new peer bundle was skipped"
+    );
+    assert_eq!(read(&b, "CLAUDE.md"), read(&a, "CLAUDE.md"));
+}
+
+#[test]
+fn a_peer_bundle_unreadable_at_first_is_fetched_once_readable() {
+    let (mut a, mut b) = standard_start();
+    idle_until_skipping(&mut b);
+
+    edit_line(&a, "CLAUDE.md", 1, "line 1 from A");
+    a.engine.sync_all().unwrap();
+    sync_cloud(&[&a, &b]);
+    let bundle = b
+        .cloud_dir()
+        .join(SLUG)
+        .join("devices")
+        .join(a.id())
+        .join("000002.bundle");
+    assert!(bundle.is_file(), "expected A seq 2 at {}", bundle.display());
+
+    // Two cycles: the second has a mark whose listing already names the
+    // unreadable bundle, so only the unconsumed seq stops it skipping.
+    let guard = Unreadable::new(bundle);
+    for _ in 0..2 {
+        assert_synced(&mut b);
+        assert_ne!(read(&b, "CLAUDE.md"), read(&a, "CLAUDE.md"));
+    }
+
+    drop(guard);
+    assert_synced(&mut b);
+    assert!(
+        !b.engine.last_cycle_skipped(SLUG),
+        "a bundle that became readable was skipped"
+    );
+    assert_eq!(read(&b, "CLAUDE.md"), read(&a, "CLAUDE.md"));
+}
+
+/// The journal is produced by a real merge, which also rewrites staging
+/// state, so this guards the journal path end to end rather than C7 alone.
+#[test]
+fn an_apply_journal_forces_a_full_cycle() {
+    let (mut a, mut b) = standard_start();
+    idle_until_skipping(&mut b);
+
+    edit_line(&a, "CLAUDE.md", 1, "line 1 from A");
+    a.engine.sync_all().unwrap();
+    sync_cloud(&[&a, &b]);
+    edit_line(&b, "CLAUDE.md", 20, "line 20 from B");
+    crash_after_merge(&b);
+    let journal = journal_path(&b, SLUG);
+    assert!(journal.is_file(), "no journal was written");
+
+    assert_synced(&mut b);
+    assert!(
+        !b.engine.last_cycle_skipped(SLUG),
+        "a cycle skipped over a pending journal"
+    );
+    assert!(!journal.exists(), "the journal outlived the cycle");
+    let t = text(&b, "CLAUDE.md");
+    assert!(t.contains("line 1 from A"), "{t}");
+    assert!(t.contains("line 20 from B"), "{t}");
+}
+
+#[test]
+fn a_local_edit_after_a_skipped_cycle_is_published() {
+    let (mut a, mut b) = standard_start();
+    idle_until_skipping(&mut b);
+    let published = bundle_count(&b);
+
+    edit_line(&b, "CLAUDE.md", 20, "line 20 from B");
+    assert_synced(&mut b);
+    assert!(
+        !b.engine.last_cycle_skipped(SLUG),
+        "a local edit was skipped"
+    );
+    assert!(bundle_count(&b) > published, "B published nothing");
+
+    sync_cloud(&[&a, &b]);
+    a.engine.sync_all().unwrap();
+    assert_eq!(read(&a, "CLAUDE.md"), read(&b, "CLAUDE.md"));
+    assert!(text(&a, "CLAUDE.md").contains("line 20 from B"));
+}
+
+#[test]
+fn lost_own_bundles_are_republished_by_an_idle_device() {
+    let (_a, mut b) = standard_start();
+    edit_line(&b, "CLAUDE.md", 20, "line 20 from B");
+    assert_synced(&mut b);
+    assert!(!own_bundles(&b).is_empty(), "B published nothing");
+    idle_until_skipping(&mut b);
+
+    // No `sync_cloud` from here on: A's view would copy B's bundles back.
+    for p in own_bundles(&b) {
+        fs::remove_file(p).unwrap();
+    }
+    assert_synced(&mut b);
+    assert!(
+        !b.engine.last_cycle_skipped(SLUG),
+        "a cycle skipped with this device's bundles gone"
+    );
+    assert!(
+        !own_bundles(&b).is_empty(),
+        "B did not republish its bundles"
+    );
+}
