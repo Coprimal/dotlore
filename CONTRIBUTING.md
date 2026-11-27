@@ -80,6 +80,49 @@ Unplug and replug: macOS mounts the volume at `/Volumes/Thi2TB` again. The path 
 
 `node_modules` stays on the internal disk. pnpm hardlinks it from its store, so a copy on another volume would take more space, not less. `~/.tauri` holds updater signing keys, not a cache.
 
+### Idle benchmark
+
+Two dev tools measure Dotlore at rest. Neither ships in the app.
+
+- **`idle_bench`** (`src-tauri/examples/idle_bench.rs`) times the engine alone, with no app or UI.
+  - `seed --out <dir> --shape f1|f3 --scale N [--devices D]` builds a synthetic fixture: `<dir>/home` (the `DOTLORE_HOME`), `<dir>/user` (the `HOME`, with a fake `~/.claude` root), `<dir>/provider` (the cloud folder) and, per extra device, `<dir>/dev<k>/home` and `<dir>/dev<k>/user`. F1 has the shape of a real install: 35 roots and about 9064 tracked files at scale 1. F3 has 3 × the files per root. `--devices` defaults to 2. `seed` refuses a non-empty `--out`.
+  - `cycles --out <dir> -k K` times one first `sync_all`, then K idle ones, and one `tracked_files` pass over all roots. It writes `<dir>/cycles.json` with `tracked_total`, `first_ms`, `idle_ms_median`, `idle_ms_max` and `tracked_files_ms`.
+- **`pnpm bench:idle`** (`scripts/bench-idle.sh`) measures the whole `dotlore` process and prints one markdown row: the fixture shape, scale, devices and tracked total, the load average, the closing `sample` length (`sample s`), C_self, C_all, CPU-s per poll, RSS min/max/end, T_range (thread count, max minus min), T_blk (threads inside `tracked_files`), P_mirror (`root_to_staging` ÷ `sync_root` samples), P_chain (`open_chain` + `inspect` ÷ non-idle daemon-thread samples) and WebContent RSS.
+  - `--app <bin> --fixture <dir>` launches the app on the fixture. After `--warmup` seconds (default 120) it reads `ps` every 5 s for `--window` seconds (default 300), then runs `sample` for one daemon period, 30 s plus `idle_ms_median` from `cycles.json` rounded up to whole seconds (40 s fallback for `--attach`, marked `*` in the `sample s` column), for the T_blk, P_mirror and P_chain frames.
+  - `--attach <pid>` measures an app that is already running. Its C_all is `n/a`.
+  - `--close-window` closes the main window after the warm-up. Without Accessibility permission the window state is `N/A`.
+  - `--record <file> --label <text>` appends the row to a file.
+
+**Fixture isolation.** Seed a fixture, then time it, from the repo root:
+
+```sh
+cargo run --release --manifest-path src-tauri/Cargo.toml --example idle_bench -- seed --out "$TMPDIR/dotlore-bench/F1" --shape f1 --scale 1 --devices 2
+cargo run --release --manifest-path src-tauri/Cargo.toml --example idle_bench -- cycles --out "$TMPDIR/dotlore-bench/F1" -k 10
+pnpm bench:idle --app "$BENCH_BIN" --fixture "$TMPDIR/dotlore-bench/F1"
+```
+
+`BENCH_BIN` is the bench build below. `--app` runs the app with `DOTLORE_HOME=<dir>/home HOME=<dir>/user`. The script never seeds: it exits non-zero when `fixture.json` or `cycles.json` is missing, when their scales differ, or when `devices` is not 2, and names the `idle_bench` step to run. Never run a dev or bench build against your real home. Measure the installed app on your real data only with `--attach`.
+
+**How C_all is measured.** `ps -S` does not count reaped children on macOS, so `ps` misses the `git` processes the engine spawns. `--app` therefore launches the app twice on the same fixture under `/usr/bin/time -l`, which does count them. Run A lasts the warm-up; run B lasts the warm-up, the window and the `sample`. For each run, children = time's user + sys minus the app's own `ps -o time=` read just before TERM. Then `C_all = C_self + (children_B − children_A) / span × 100`, with span = real_B − real_A, so the startup cost cancels out. Each row records the load average.
+
+**Bench build.** Build a host-arch release bundle:
+
+```sh
+(cd src-tauri && ../node_modules/.bin/tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}')
+BENCH_BIN=/Volumes/Thi2TB/cargo-target/dotlore/release/bundle/macos/Dotlore.app/Contents/MacOS/dotlore
+```
+
+Do not use `pnpm build`: `scripts/build.sh` ignores its arguments, builds `universal-apple-darwin`, and needs the updater signing key.
+
+**PASS** ("idle near zero"), read from the F1 window-open row (the F3 window-open row only for scaling):
+
+- `C_all(F1) < 2.0`
+- `RSS_max < 150` MB
+- `T_range ≤ 5` and `T_blk ≤ 2`
+- Scaling: `C_all(F3) ≤ 1.5 × C_all(F1)`, or `C_all(F3) − C_all(F1) < 0.3`
+
+`--close-window` and `--attach` rows are for information only.
+
 ## Website and updates
 
 The repository moved from `dinhanhthi/dotlore` to `Coprimal/dotlore` after 0.9.6.

@@ -1,0 +1,553 @@
+#!/usr/bin/env bash
+#
+# Idle benchmark of a running Dotlore: one markdown row of CPU, RSS and thread
+# figures, measured on a seeded fixture (or an already running app).
+#
+#   pnpm bench:idle --app <bin> --fixture <dir> [--warmup S] [--window S]
+#                   [--close-window] [--record <file> --label <text>]
+#   pnpm bench:idle --attach <pid> [--fixture <dir>] [--window S] ...
+#
+# --app launches <bin> twice under /usr/bin/time -l with
+# DOTLORE_HOME=<dir>/home HOME=<dir>/user. Run A lives for the warm-up only;
+# run B for the warm-up, the sampled window and a closing `sample` of one
+# daemon period for T_blk, P_mirror and P_chain: 30 s plus the fixture's
+# idle_ms_median (cycles.json), rounded up, as the next poll starts 30 s after
+# a cycle ends. Without a usable idle_ms_median (--attach with no fixture) it
+# samples 40 s and the `sample s` column gets a `*`. C_self comes from
+# `ps -o time=` deltas during run B's window only. Each run's children
+# CPU is its user+sys (which counts reaped git children) minus the app's own
+# CPU read just before TERM, so the app's startup cost cancels out:
+# C_all = C_self + (children_B - children_A) / (real_B - real_A).
+# --attach measures a running app without launching anything, so it has no
+# C_all.
+#
+# The fixture comes from `idle_bench seed` and `idle_bench cycles`
+# (src-tauri/examples/idle_bench.rs); this script never seeds one.
+#
+# Developer script: the "no shell, ever" invariant is about the engine, not
+# this.
+set -euo pipefail
+
+SEED_CMD="cargo run --release --manifest-path src-tauri/Cargo.toml --example idle_bench --"
+STEP=5
+
+app=""
+fixture_arg=""
+attach=""
+warmup=120
+window=300
+close_window=0
+record=""
+label=""
+
+die() {
+	echo "error: $*" >&2
+	exit 2
+}
+
+usage() {
+	sed -n '3,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+need_value() {
+	[ "$#" -ge 2 ] || die "$1 needs a value"
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--app)
+		need_value "$@"
+		app="$2"
+		shift 2
+		;;
+	--fixture)
+		need_value "$@"
+		fixture_arg="$2"
+		shift 2
+		;;
+	--attach)
+		need_value "$@"
+		attach="$2"
+		shift 2
+		;;
+	--warmup)
+		need_value "$@"
+		warmup="$2"
+		shift 2
+		;;
+	--window)
+		need_value "$@"
+		window="$2"
+		shift 2
+		;;
+	--close-window)
+		close_window=1
+		shift
+		;;
+	--record)
+		need_value "$@"
+		record="$2"
+		shift 2
+		;;
+	--label)
+		need_value "$@"
+		label="$2"
+		shift 2
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--)
+		shift
+		;;
+	*)
+		die "unknown argument: $1 (see --help)"
+		;;
+	esac
+done
+
+for n in "$warmup" "$window"; do
+	case "$n" in
+	'' | *[!0-9]*) die "--warmup and --window expect whole seconds" ;;
+	esac
+done
+[ "$window" -ge "$STEP" ] || die "--window must be at least $STEP seconds"
+if [ -n "$app" ] && [ -n "$attach" ]; then
+	die "--app and --attach are exclusive"
+fi
+[ -n "$app" ] || [ -n "$attach" ] || die "pass --app <bin> --fixture <dir>, or --attach <pid>"
+if [ -n "$record" ] && [ -z "$label" ]; then
+	die "--record needs --label"
+fi
+if [ -n "$app" ]; then
+	[ -x "$app" ] || die "$app is not an executable"
+	[ -n "$fixture_arg" ] || die "--app needs --fixture <dir>"
+fi
+if [ -n "$attach" ]; then
+	case "$attach" in
+	'' | *[!0-9]*) die "--attach expects a pid" ;;
+	esac
+	kill -0 "$attach" 2>/dev/null || die "no process $attach"
+fi
+
+# --- fixture ---------------------------------------------------------------
+
+seed_hint() {
+	local shape=f1
+	case "$(basename "$fixture_arg")" in
+	F3 | f3) shape=f3 ;;
+	esac
+	echo "seed it first (into an empty or new folder), from the repo root:" >&2
+	echo "  $SEED_CMD seed --out \"$fixture_arg\" --shape $shape --scale 1 --devices 2" >&2
+	echo "  $SEED_CMD cycles --out \"$fixture_arg\" -k 10" >&2
+}
+
+json_get() {
+	plutil -extract "$2" raw -o - "$1" 2>/dev/null
+}
+
+# One daemon period in whole seconds: 30 s poll plus idle_ms_median from
+# <dir>/cycles.json, rounded up. Prints nothing when the value is missing or
+# not a number.
+daemon_period() {
+	local ms
+	ms="$(json_get "$1/cycles.json" idle_ms_median)" || return 0
+	[[ "$ms" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 0
+	awk -v ms="$ms" 'BEGIN { s = ms / 1000; c = int(s); if (c < s) c++; print 30 + c }'
+}
+
+fixture=""
+shape="-"
+scale="-"
+devices="-"
+tracked="-"
+sample_s=40
+sample_col="40*"
+if [ -n "$fixture_arg" ]; then
+	if [ ! -f "$fixture_arg/fixture.json" ]; then
+		echo "error: $fixture_arg/fixture.json is missing" >&2
+		seed_hint
+		exit 1
+	fi
+	# Canonical, as the seeder stored the root paths: a /var/... HOME would
+	# make the app misread the fake ~/.claude root.
+	fixture="$(cd -P "$fixture_arg" && pwd -P)"
+	if [ ! -f "$fixture/cycles.json" ]; then
+		echo "error: $fixture/cycles.json is missing; run:" >&2
+		echo "  $SEED_CMD cycles --out \"$fixture_arg\" -k 10" >&2
+		exit 1
+	fi
+	shape="$(json_get "$fixture/fixture.json" shape)" || die "fixture.json has no shape"
+	scale="$(json_get "$fixture/fixture.json" scale)" || die "fixture.json has no scale"
+	devices="$(json_get "$fixture/fixture.json" devices)" || die "fixture.json has no devices"
+	c_scale="$(json_get "$fixture/cycles.json" scale)" || die "cycles.json has no scale"
+	c_devices="$(json_get "$fixture/cycles.json" devices)" || die "cycles.json has no devices"
+	tracked="$(json_get "$fixture/cycles.json" tracked_total)" || die "cycles.json has no tracked_total"
+	if [ "$scale" != "$c_scale" ]; then
+		echo "error: cycles.json scale $c_scale differs from fixture.json scale $scale; re-run cycles" >&2
+		exit 1
+	fi
+	if [ "$devices" != 2 ] || [ "$c_devices" != 2 ]; then
+		echo "error: devices must be 2 (fixture.json $devices, cycles.json $c_devices); re-seed" >&2
+		seed_hint
+		exit 1
+	fi
+	period="$(daemon_period "$fixture")"
+	if [ -n "$period" ]; then
+		sample_s="$period"
+		sample_col="$period"
+	else
+		echo "warning: cycles.json has no numeric idle_ms_median; sampling ${sample_s}s" >&2
+	fi
+fi
+
+# --- processes and cleanup -------------------------------------------------
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/bench-idle.XXXXXX")"
+launched=""  # app pids this script started
+time_pids="" # their /usr/bin/time parents
+helpers=""   # sample / osascript
+
+alive() {
+	kill -0 "$1" 2>/dev/null
+}
+
+# Bounded wait for a pid this shell did not necessarily start.
+wait_gone() {
+	local pid="$1" secs="$2" i=0
+	while alive "$pid" && [ "$i" -lt $((secs * 10)) ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	! alive "$pid"
+}
+
+# git children the app left behind keep running after it ends.
+fixture_procs() {
+	[ -n "$fixture" ] || return 0
+	pgrep -f "$fixture/home" || true
+}
+
+settle_children() {
+	local i=0 left
+	while [ "$i" -lt 30 ]; do
+		left="$(fixture_procs)"
+		[ -n "$left" ] || return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	left="$(fixture_procs)"
+	if [ -n "$left" ]; then
+		echo "warning: ending leftover fixture processes:" $left >&2
+		kill -TERM $left 2>/dev/null || true
+	fi
+}
+
+cleanup() {
+	local pid
+	trap - EXIT INT TERM
+	for pid in $helpers; do
+		alive "$pid" && kill -TERM "$pid" 2>/dev/null
+	done
+	for pid in $launched; do
+		if alive "$pid"; then
+			kill -TERM "$pid" 2>/dev/null || true
+			wait_gone "$pid" 10 || kill -KILL "$pid" 2>/dev/null || true
+		fi
+	done
+	for pid in $time_pids; do
+		wait_gone "$pid" 10 || kill -KILL "$pid" 2>/dev/null || true
+	done
+	[ -z "$launched" ] || settle_children
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Launch the app under /usr/bin/time; sets app_pid and time_pid.
+launch() {
+	local name="$1" i=0
+	DOTLORE_HOME="$fixture/home" HOME="$fixture/user" \
+		/usr/bin/time -l -o "$tmp/time-$name.txt" "$app" >"$tmp/app-$name.log" 2>&1 &
+	time_pid=$!
+	time_pids="$time_pids $time_pid"
+	app_pid=""
+	while [ -z "$app_pid" ] && [ "$i" -lt 100 ]; do
+		app_pid="$(pgrep -P "$time_pid" || true)"
+		[ -n "$app_pid" ] && break
+		alive "$time_pid" || early_exit "$name"
+		sleep 0.1
+		i=$((i + 1))
+	done
+	[ -n "$app_pid" ] || die "run $name: no app process under /usr/bin/time ($time_pid)"
+	launched="$launched $app_pid"
+	echo "run $name: launched app pid $app_pid (time pid $time_pid)" >&2
+}
+
+# A launch that ends on its own (an app.lock held by another instance on this
+# fixture, a crash) would make every figure garbage.
+early_exit() {
+	echo "error: run $1: the app exited early (is $fixture/home/app.lock held by another instance?)" >&2
+	tail -n 5 "$tmp/app-$1.log" >&2 || true
+	exit 1
+}
+
+# Sleep in short slices so an early exit aborts at once.
+hold() {
+	local name="$1" until=$(($(date +%s) + $2))
+	while [ "$(date +%s)" -lt "$until" ]; do
+		alive "$app_pid" || early_exit "$name"
+		sleep 1
+	done
+	alive "$app_pid" || early_exit "$name"
+}
+
+# Read the app's own CPU, TERM it and wait for time's report; sets real,
+# self (the app alone) and children (user+sys minus self).
+# Not for $(...): `wait` only works on this shell's own children.
+finish() {
+	local name="$1" times cpu
+	self="$(cpu_secs "$app_pid")" || early_exit "$name"
+	[ -n "$self" ] || early_exit "$name"
+	kill -TERM "$app_pid" 2>/dev/null || true
+	wait_gone "$app_pid" 30 || kill -KILL "$app_pid" 2>/dev/null || true
+	wait "$time_pid" || true
+	times="$(awk '/ real / && / user / && / sys/ { r = $1; c = $3 + $5 } END { if (r != "") print r, c }' \
+		"$tmp/time-$name.txt")"
+	[ -n "$times" ] || die "run $name: no times in /usr/bin/time output"
+	read -r real cpu <<<"$times"
+	children="$(awk -v c="$cpu" -v s="$self" 'BEGIN { printf "%.2f", c - s }')"
+	echo "run $name: real ${real}s, user+sys ${cpu}s, self ${self}s, children ${children}s" >&2
+	case "$children" in
+	-*)
+		echo "warning: run $name: children CPU was negative ($children s); clamped to 0" >&2
+		children=0
+		;;
+	esac
+}
+
+load_avg() {
+	sysctl -n vm.loadavg | awk '{ print $2 }'
+}
+
+webcontent_pids() {
+	{ pgrep -f 'MacOS/com\.apple\.WebKit\.WebContent' || true; } | sort
+}
+
+cpu_secs() {
+	ps -o time= -p "$1" | awk -F: '{ s = 0; for (i = 1; i <= NF; i++) s = s * 60 + $i; printf "%.2f\n", s }'
+}
+
+threads() {
+	ps -M -p "$1" | awk 'END { print NR - 1 }'
+}
+
+close_main_window() {
+	local pid="$1" out="$tmp/osascript.txt" helper i=0
+	osascript -e "tell application \"System Events\"
+		set p to first process whose unix id is $pid
+		if (count of windows of p) is 0 then return \"none\"
+		click (first button of window 1 of p whose subrole is \"AXCloseButton\")
+		return \"closed\"
+	end tell" >"$out" 2>&1 &
+	helper=$!
+	helpers="$helpers $helper"
+	while alive "$helper" && [ "$i" -lt 150 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if alive "$helper"; then
+		kill -TERM "$helper" 2>/dev/null || true
+		echo "window-closed: N/A (osascript timed out)" >&2
+		return 1
+	fi
+	wait "$helper" || true
+	if [ "$(cat "$out")" = closed ]; then
+		echo "window-closed: yes" >&2
+		return 0
+	fi
+	echo "window-closed: N/A ($(head -n 1 "$out"))" >&2
+	return 1
+}
+
+# --- runs ------------------------------------------------------------------
+
+if [ -n "$app" ]; then
+	others="$(pgrep -x dotlore || true)"
+	if [ -n "$others" ]; then
+		echo "warning: another dotlore is running (pids" $others"); its load adds noise" >&2
+	fi
+	if [ -n "$(fixture_procs)" ]; then
+		die "processes still use $fixture/home:" $(fixture_procs)
+	fi
+
+	echo "run A: warm-up ${warmup}s" >&2
+	launch A
+	hold A "$warmup"
+	finish A
+	real_a="$real" self_a="$self" children_a="$children"
+	settle_children
+
+	web_before="$(webcontent_pids)"
+	load="$(load_avg)"
+	echo "run B: warm-up ${warmup}s, window ${window}s, load average $load" >&2
+	launch B
+	hold B "$warmup"
+	pid="$app_pid"
+else
+	pid="$attach"
+	load="$(load_avg)"
+	echo "attach: pid $pid, window ${window}s, load average $load" >&2
+fi
+
+window_state=open
+if [ "$close_window" -eq 1 ]; then
+	if close_main_window "$pid"; then
+		window_state=closed
+	else
+		window_state=N/A
+	fi
+fi
+if [ -n "$app" ]; then
+	web_new="$(comm -13 <(echo "$web_before") <(webcontent_pids) | tr '\n' ' ')"
+fi
+
+# Deadline-based, so a slow `ps` under load does not stretch the window.
+samples="$tmp/samples.txt"
+: >"$samples"
+start=$(date +%s)
+i=0
+while [ $((i * STEP)) -le "$window" ]; do
+	target=$((start + i * STEP))
+	now=$(date +%s)
+	[ "$now" -ge "$target" ] || sleep $((target - now))
+	alive "$pid" || {
+		echo "error: app $pid exited during the window" >&2
+		exit 1
+	}
+	echo "$(date +%s) $(cpu_secs "$pid") $(ps -o rss= -p "$pid" | tr -d ' ') $(threads "$pid")" >>"$samples"
+	i=$((i + 1))
+done
+
+web_rss="n/a"
+if [ -n "$app" ] && [ -n "${web_new// /}" ]; then
+	web_rss="$(ps -o rss= -p "$(echo $web_new | tr ' ' ',')" 2>/dev/null |
+		awk '{ s += $1; n++ } END { if (n) printf "%.1f", s / 1024; else print "n/a" }')" || web_rss="n/a"
+fi
+
+echo "sample: ${sample_s} s of pid $pid" >&2
+sample "$pid" "$sample_s" -file "$tmp/sample.txt" >/dev/null 2>&1 &
+helper=$!
+helpers="$helpers $helper"
+wait "$helper" || die "sample $pid failed"
+
+if [ -n "$app" ]; then
+	finish B
+	real_b="$real" self_b="$self" children_b="$children"
+	settle_children
+	errors="$(grep -c '^dotlore:' "$tmp/app-B.log" || true)"
+	if [ "$errors" -gt 0 ]; then
+		echo "warning: run B logged $errors dotlore: line(s); the row may be invalid:" >&2
+		grep '^dotlore:' "$tmp/app-B.log" | head -n 5 >&2
+	fi
+fi
+
+# --- figures ---------------------------------------------------------------
+
+# t cpu rss threads -> c_self rss_min rss_max rss_end t_range span
+read -r c_self rss_min rss_max rss_end t_range span <<<"$(awk '
+	NR == 1 { t0 = $1; c0 = $2; mn = $3; mx = $3; tmn = $4; tmx = $4 }
+	{ t1 = $1; c1 = $2; r = $3
+	  if ($3 < mn) mn = $3; if ($3 > mx) mx = $3
+	  if ($4 < tmn) tmn = $4; if ($4 > tmx) tmx = $4 }
+	END {
+		span = t1 - t0
+		cs = span > 0 ? sprintf("%.2f", (c1 - c0) / span * 100) : "n/a"
+		printf "%s %.1f %.1f %.1f %d %d\n", cs, mn / 1024, mx / 1024, r / 1024, tmx - tmn, span
+	}' "$samples")"
+echo "window: ${span}s measured over $(wc -l <"$samples" | tr -d ' ') samples" >&2
+
+c_all="n/a"
+cpu_poll="n/a"
+if [ -n "$app" ]; then
+	read -r c_all cpu_poll d_real <<<"$(awk -v cs="$c_self" -v ra="$real_a" -v ka="$children_a" \
+		-v rb="$real_b" -v kb="$children_b" 'BEGIN {
+		d = rb - ra
+		if (d <= 0 || cs == "n/a") { print "n/a n/a " d; exit }
+		c = cs + (kb - ka) / d * 100
+		printf "%.2f %.2f %.2f\n", c, c * 30 / 100, d
+	}')"
+	echo "C_all: self_A=${self_a}s self_B=${self_b}s children_A=${children_a}s children_B=${children_b}s" \
+		"span real_B - real_A = ${d_real}s" >&2
+fi
+
+# Call graph only: counts are inclusive, so a frame counts only when no
+# ancestor on its path matched the same pattern. Symbols are Rust v0-mangled
+# (length-prefixed names); the demangled form is matched too.
+read -r t_blk n_sync n_rts n_chain d_total d_idle d_chain n_daemon <<<"$(awk '
+	function m(s, re1, re2) { return s ~ re1 || s ~ re2 }
+	function end_thread() {
+		if (!th) return
+		if (has_tf) tblk++
+		if (is_daemon) { nd++; dt += total; di += t_recv; dc += t_chain }
+		th = 0
+	}
+	/^Call graph:/ { on = 1; next }
+	on && (/^Total number in stack/ || /^[[:space:]]*$/) { end_thread(); on = 0; next }
+	!on { next }
+	{
+		if (!match($0, /^[ +!:|]*[0-9]+ /)) next
+		len = RLENGTH
+		pre = substr($0, 1, len)
+		sub(/[0-9]+ $/, "", pre)
+		# Depth is where the count starts: counts differ in width.
+		col = length(pre)
+		n = substr($0, col + 1, len - col) + 0
+		s = substr($0, len + 1)
+		if (pre !~ /\+/ && s ~ /^Thread_/) {
+			end_thread()
+			th = 1; total = n; has_tf = 0; is_daemon = 0; t_recv = 0; t_chain = 0
+			d_sync = d_rts = d_chain = d_recv = 0
+			next
+		}
+		if (d_sync && col <= d_sync) d_sync = 0
+		if (d_rts && col <= d_rts) d_rts = 0
+		if (d_chain && col <= d_chain) d_chain = 0
+		if (d_recv && col <= d_recv) d_recv = 0
+		if (m(s, "(^|[^0-9])13tracked_files", "::tracked_files([^a-z0-9_]|$)")) has_tf = 1
+		if (m(s, "(^|[^0-9])6daemon3run", "daemon::run([^a-z0-9_]|$)")) is_daemon = 1
+		if (!d_sync && m(s, "(^|[^0-9])9sync_root", "::sync_root([^a-z0-9_]|$)")) { ns += n; d_sync = col }
+		if (!d_rts && m(s, "(^|[^0-9])15root_to_staging", "::root_to_staging([^a-z0-9_]|$)")) { nr += n; d_rts = col }
+		if (!d_chain && (m(s, "6mirror10open_chain", "mirror::open_chain([^a-z0-9_]|$)") ||
+			m(s, "6mirror7inspect", "mirror::inspect([^a-z0-9_]|$)"))) { nc += n; t_chain += n; d_chain = col }
+		if (!d_recv && m(s, "(^|[^0-9])12recv_timeout", "::recv_timeout([^a-z0-9_]|$)")) { t_recv += n; d_recv = col }
+	}
+	END {
+		end_thread()
+		printf "%d %d %d %d %d %d %d %d\n", tblk, ns, nr, nc, dt, di, dc, nd
+	}' "$tmp/sample.txt")"
+echo "sample frames: sync_root=$n_sync root_to_staging=$n_rts open_chain+inspect=$n_chain (daemon thread $d_chain)" \
+	"daemon_threads=$n_daemon daemon_total=$d_total daemon_idle(recv_timeout)=$d_idle tracked_files_threads=$t_blk" >&2
+
+read -r p_mirror p_chain <<<"$(awk -v s="$n_sync" -v r="$n_rts" -v t="$d_total" -v i="$d_idle" -v c="$d_chain" 'BEGIN {
+	pm = s > 0 ? sprintf("%.2f", r / s) : "n/a"
+	pc = t - i > 0 ? sprintf("%.2f", c / (t - i)) : "n/a"
+	print pm, pc
+}')"
+
+header="| label | shape | scale | devices | tracked | window | load | sample s | C_self % | C_all % | CPU-s/poll | RSS min MB | RSS max MB | RSS end MB | T_range | T_blk | P_mirror | P_chain | WebContent MB |"
+sep="|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+row="| ${label:--} | $shape | $scale | $devices | $tracked | $window_state | $load | $sample_col | $c_self | $c_all | $cpu_poll | $rss_min | $rss_max | $rss_end | $t_range | $t_blk | $p_mirror | $p_chain | $web_rss |"
+
+echo "$header" >&2
+echo "$row"
+if [ -n "$record" ]; then
+	last="$(grep -v '^[[:space:]]*$' "$record" 2>/dev/null | tail -n 1 || true)"
+	case "$last" in
+	\|*) echo "$row" >>"$record" ;;
+	*) printf '\n%s\n%s\n%s\n' "$header" "$sep" "$row" >>"$record" ;;
+	esac
+	echo "recorded in $record" >&2
+fi
