@@ -6,7 +6,7 @@
 //! taken on an async worker that then awaits would stall the daemon's next
 //! cycle (and deadlock if that cycle tried to take the same lock).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Sender};
@@ -36,6 +36,9 @@ pub struct RootRow {
     pub status: RootStatus,
     /// Configured on this device. Cloud-only rows stay `false`.
     pub linked: bool,
+    /// The root's change key after its last cycle. `None` means no
+    /// information, not "unchanged".
+    pub rev: Option<String>,
 }
 
 impl RootRow {
@@ -52,6 +55,7 @@ impl RootRow {
             is_agent: root.is_agent(home_dir),
             status,
             linked: true,
+            rev: None,
         }
     }
 
@@ -65,6 +69,7 @@ impl RootRow {
                 is_agent: false,
                 status,
                 linked: false,
+                rev: None,
             },
         }
     }
@@ -85,6 +90,11 @@ pub struct AppState {
     /// The tray's Settings row built the window; its page opens Settings on
     /// mount, since the `dotlore://open-settings` event beat its listener.
     pub open_settings: AtomicBool,
+    /// Published files the provider confirmed uploaded, keyed by path, inode
+    /// and length. Bundles are immutable, so a confirmed key stays true; a
+    /// re-created file has a new inode and is asked again. In an `Arc` so a
+    /// clone moves into `cloud_upload`'s blocking task.
+    pub uploaded: Arc<Mutex<HashSet<(PathBuf, u64, u64)>>>,
 }
 
 /// Registry key for one open resolution. `\0` cannot appear in a slug.
@@ -101,6 +111,7 @@ impl AppState {
             cmd_tx: Mutex::new(None),
             snapshots: Mutex::new(HashMap::new()),
             open_settings: AtomicBool::new(false),
+            uploaded: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -272,7 +283,13 @@ fn payload_from(
             StatusPayload {
                 roots: rows
                     .into_iter()
-                    .map(|(slug, st)| RootRow::from_cycle(&e.cfg, &e.home_dir, slug, st))
+                    .map(|(slug, st)| {
+                        let rev = e.change_key(&slug);
+                        RootRow {
+                            rev,
+                            ..RootRow::from_cycle(&e.cfg, &e.home_dir, slug, st)
+                        }
+                    })
                     .collect(),
                 error: None,
             }

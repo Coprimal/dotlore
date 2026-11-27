@@ -252,11 +252,27 @@ export function mergeRootsBySlug(
  */
 export function overlayStatuses(rows: RootRow[], live: RootRow[]): RootRow[] {
   if (live.length === 0) return rows;
-  const bySlug = new Map(live.map((row) => [row.slug, row.status]));
+  const bySlug = new Map(live.map((row) => [row.slug, row]));
   return rows.map((row) => {
-    const status = row.linked ? bySlug.get(row.slug) : undefined;
-    return status ? { ...row, status } : row;
+    const next = row.linked ? bySlug.get(row.slug) : undefined;
+    // A rev-less payload (`notify`) carries no information: keep the last rev.
+    return next
+      ? { ...row, status: next.status, rev: next.rev ?? row.rev }
+      : row;
   });
+}
+
+/** The linked slugs whose rev moved since their counts were loaded. */
+export function revsToReload(
+  loadedAt: Record<string, string>,
+  rows: RootRow[],
+): string[] {
+  return rows
+    .filter(
+      (row) =>
+        row.linked && typeof row.rev === "string" && row.rev !== loadedAt[row.slug],
+    )
+    .map((row) => row.slug);
 }
 
 export type CloudDiscovery =

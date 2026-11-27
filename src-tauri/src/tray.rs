@@ -125,12 +125,16 @@ impl TrayView {
     }
 
     /// Take a status event's fields and keep the update row, which only the
-    /// updater's event sets.
-    fn apply_status(&mut self, status: TrayView) {
-        *self = TrayView {
-            update: self.update.take(),
+    /// updater's event sets. Returns whether the view changed, so an idle
+    /// tick does not rebuild the menu.
+    fn apply_status(&mut self, status: TrayView) -> bool {
+        let next = TrayView {
+            update: self.update.clone(),
             ..status
         };
+        let changed = *self != next;
+        *self = next;
+        changed
     }
 }
 
@@ -225,8 +229,11 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
         let mut view = view.lock().unwrap_or_else(PoisonError::into_inner);
         let next = TrayView::from_status_json(event.payload(), git_missing, no_provider);
         let before = view.dot();
-        view.apply_status(next);
-        refresh(&app_handle, &tray_handle, &view);
+        // `view` is what the menu was last built from (`build` seeds it), so
+        // an unchanged status leaves the menu as it is.
+        if view.apply_status(next) {
+            refresh(&app_handle, &tray_handle, &view);
+        }
         if view.dot() != before {
             set_icon(&tray_handle, &view);
         }
@@ -516,14 +523,14 @@ mod tests {
             update: Some("0.3.0".into()),
             ..view()
         };
-        shared.apply_status(TrayView::from_status_json(
-            r#"{"roots":[],"error":"cycle failed"}"#,
-            false,
-            true,
-        ));
+        let tick =
+            || TrayView::from_status_json(r#"{"roots":[],"error":"cycle failed"}"#, false, true);
+        assert!(shared.apply_status(tick()), "a new error changes the view");
         assert_eq!(shared.update.as_deref(), Some("0.3.0"));
         assert_eq!(shared.error.as_deref(), Some("cycle failed"));
         assert!(shared.no_provider);
+        // Guard: an unchanged tick must not rebuild the menu.
+        assert!(!shared.apply_status(tick()), "the same tick is no change");
     }
 
     #[test]

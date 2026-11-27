@@ -424,7 +424,8 @@ export type HistoryPanelProps = {
 };
 
 export function HistoryPanel({ slug, rel, onBack }: HistoryPanelProps) {
-  const { locked, setBanner, refreshRoots, cycleGen } = useRoots();
+  const { roots, locked, setBanner, refreshRoots } = useRoots();
+  const rev = roots.find((row) => row.slug === slug)?.rev;
   /** The deleted file opened from the list when `rel` is `null`. */
   const [opened, setOpened] = useState<OpenedFile | null>(null);
   const current = currentRel(slug, rel, opened);
@@ -478,7 +479,7 @@ export function HistoryPanel({ slug, rel, onBack }: HistoryPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [slug, current, cycleGen, retries]);
+  }, [slug, current, rev, retries]);
 
   const version = versions?.find((item) => item.commit === selected) ?? null;
   const previewCommit = version && !version.deleted ? version.commit : null;

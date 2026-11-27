@@ -290,7 +290,6 @@ export function FileTree() {
     seeding,
     locked,
     resolvingRel,
-    cycleGen,
     showHistory,
   } = useRoots();
   const syncing = useSyncing();
@@ -403,8 +402,8 @@ export function FileTree() {
       const next = await loadTree();
       commitTree(started, next);
     })();
-    // `cycleGen`: a cycle can change files while the status stays Synced.
-  }, [loadTree, commitTree, statusKey, cycleGen, selectedSlug, root?.linked, seedingItem]);
+    // `root?.rev`: a cycle can change files while the status stays Synced.
+  }, [loadTree, commitTree, statusKey, root?.rev, selectedSlug, root?.linked, seedingItem]);
 
   const currentTree = { slug: selectedSlug, linked: !!root?.linked };
   const treeReady =

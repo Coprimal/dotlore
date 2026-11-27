@@ -9,16 +9,17 @@
 //! `dotlore://status` payload and send [`Cmd::Reload`]; they do not return
 //! state alongside the result.
 
+use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::raw::c_char as libc_c_char;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::PoisonError;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -360,6 +361,7 @@ pub async fn provider_dir(state: State<'_, AppState>) -> Result<Option<String>, 
 #[tauri::command]
 pub async fn cloud_upload(state: State<'_, AppState>) -> Result<UploadState, String> {
     let home = state.home.clone();
+    let cache = state.uploaded.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_cfg(&home)?;
         let Some(provider) = cfg.provider_dir else {
@@ -369,10 +371,53 @@ pub async fn cloud_upload(state: State<'_, AppState>) -> Result<UploadState, Str
             base: engine::cloud_folder(&provider),
         };
         let slugs: Vec<String> = cfg.roots.into_iter().map(|r| r.slug).collect();
-        Ok(cloud.upload_state(&slugs, &cfg.device_id, crate::upload_mac::is_uploaded))
+        Ok(cloud.upload_state(&slugs, &cfg.device_id, |p| {
+            cached_upload_probe(&cache, p, crate::upload_mac::is_uploaded)
+        }))
     })
     .await
     .map_err(front_msg)?
+}
+
+/// `probe` behind the confirmed-upload cache. Only a fresh `Some(true)` is
+/// kept; `Some(false)` and `None` are asked again next time. The file is
+/// stat'ed before the probe, so a swap in between cannot cache the new inode
+/// on the old file's answer. Without metadata there is no key: probe, keep
+/// nothing.
+fn cached_upload_probe(
+    cache: &Mutex<HashSet<(PathBuf, u64, u64)>>,
+    path: &Path,
+    probe: impl Fn(&Path) -> Option<bool>,
+) -> Option<bool> {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return probe(path);
+    };
+    let key = (path.to_path_buf(), md.ino(), md.len());
+    if cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&key)
+    {
+        return Some(true);
+    }
+    let answer = probe(path);
+    if answer == Some(true) {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
+    }
+    answer
+}
+
+/// Forget every confirmed upload: the cloud folder they lived in moved or
+/// was wiped.
+fn clear_upload_cache(state: &AppState) {
+    state
+        .uploaded
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
 }
 
 /// Open the provider's `dotlore` folder in Finder, or the provider itself
@@ -651,14 +696,16 @@ pub async fn set_provider(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let switched = tauri::async_runtime::spawn_blocking(move || {
         let _serialized = existing
             .as_ref()
             .map(|e| e.lock().unwrap_or_else(PoisonError::into_inner));
         engine::configure_provider(&home, &home_dir, Path::new(&dir)).map_err(front_err)
     })
-    .await
-    .map_err(front_msg)??;
+    .await;
+    // Even on error: a failed move may have changed the provider already.
+    clear_upload_cache(&state);
+    switched.map_err(front_msg)??;
 
     // First run has no engine: `Engine::new` bails without a provider, so
     // setup's `start_runtime` was a no-op. Reload alone would go nowhere.
@@ -851,8 +898,10 @@ pub async fn wipe_cloud_data(
             .wipe_cloud_data()
             .map_err(front_err)
     })
-    .await
-    .map_err(front_msg)??;
+    .await;
+    // Even on error: a wipe that failed partway has still deleted files.
+    clear_upload_cache(&state);
+    let report = report.map_err(front_msg)??;
     notify(&app, &state)?;
     Ok(wipe_report_dto(report))
 }
@@ -3039,5 +3088,44 @@ mod tests {
         assert_eq!(pass.files.len(), 1);
         assert_eq!(pass.files[0].rel, "a.md");
         assert_eq!(pass.files[0].status, Some(TrashStatus::NotInProject));
+    }
+
+    #[test]
+    fn upload_cache_reprobes_a_recreated_file() {
+        let td = TempDir::new().unwrap();
+        let bundle = td.path().join("1.bundle");
+        fs::write(&bundle, b"aaaa").unwrap();
+        let cache = Mutex::new(HashSet::new());
+        let calls = std::cell::Cell::new(0);
+        let probe = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Some(true)
+        };
+        assert_eq!(cached_upload_probe(&cache, &bundle, probe), Some(true));
+        assert_eq!(cached_upload_probe(&cache, &bundle, probe), Some(true));
+        assert_eq!(calls.get(), 1);
+        // Same path, same length, new inode: a re-created file is unconfirmed.
+        let fresh = td.path().join("fresh");
+        fs::write(&fresh, b"bbbb").unwrap();
+        fs::rename(&fresh, &bundle).unwrap();
+        assert_eq!(cached_upload_probe(&cache, &bundle, probe), Some(true));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn upload_cache_never_keeps_a_not_uploaded_answer() {
+        let td = TempDir::new().unwrap();
+        let bundle = td.path().join("1.bundle");
+        fs::write(&bundle, b"aaaa").unwrap();
+        let cache = Mutex::new(HashSet::new());
+        let calls = std::cell::Cell::new(0);
+        let probe = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Some(false)
+        };
+        assert_eq!(cached_upload_probe(&cache, &bundle, probe), Some(false));
+        assert_eq!(cached_upload_probe(&cache, &bundle, probe), Some(false));
+        assert_eq!(calls.get(), 2);
+        assert!(cache.lock().unwrap().is_empty());
     }
 }

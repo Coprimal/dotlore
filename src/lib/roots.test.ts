@@ -11,6 +11,7 @@ import {
   looksLikeAgent,
   mergeRootsBySlug,
   overlayStatuses,
+  revsToReload,
   rootsWithSeeding,
 } from "./roots";
 import type { LinkableRow, RootRow } from "./types";
@@ -177,6 +178,29 @@ describe("overlayStatuses", () => {
       kind: "Conflicts",
       detail: 1,
     });
+  });
+
+  it("carries the payload's rev and keeps the previous one on a rev-less payload", () => {
+    const previous = linkedRow({ rev: "r1" });
+    expect(overlayStatuses([previous], [linkedRow({ rev: "r2" })])[0]?.rev).toBe("r2");
+    expect(overlayStatuses([previous], [linkedRow({ rev: null })])[0]?.rev).toBe("r1");
+  });
+});
+
+describe("revsToReload", () => {
+  const rows = [
+    linkedRow({ slug: "a", rev: "a1" }),
+    linkedRow({ slug: "b", rev: "b1" }),
+    linkedRow({ slug: "c", rev: null }),
+    linkedRow({ slug: "d", linked: false, rev: "d1" }),
+  ];
+
+  it("reloads nothing when every rev is unchanged", () => {
+    expect(revsToReload({ a: "a1", b: "b1" }, rows)).toEqual([]);
+  });
+
+  it("reloads only the linked root whose rev moved", () => {
+    expect(revsToReload({ a: "a1", b: "b0" }, rows)).toEqual(["b"]);
   });
 });
 

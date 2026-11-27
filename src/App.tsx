@@ -60,6 +60,7 @@ import {
   emptyTrackedStats,
   folderName,
   overlayStatuses,
+  revsToReload,
   RootsContext,
   rootsWithSeeding,
   useRoots,
@@ -98,9 +99,10 @@ function statsOf(files: { bytes: number }[]): TrackedStats {
   };
 }
 
+/** Counts per slug; `null` when `trackedFiles` failed. Never rejects. */
 async function loadTrackedCounts(
   roots: RootRow[],
-): Promise<Record<string, TrackedStats>> {
+): Promise<Record<string, TrackedStats | null>> {
   const entries = await Promise.all(
     roots.map(async (row) => {
       if (!row.linked) return [row.slug, emptyTrackedStats] as const;
@@ -108,7 +110,7 @@ async function loadTrackedCounts(
         const files = await trackedFiles(row.slug);
         return [row.slug, statsOf(files)] as const;
       } catch {
-        return [row.slug, emptyTrackedStats] as const;
+        return [row.slug, null] as const;
       }
     }),
   );
@@ -194,12 +196,43 @@ export function App() {
     getWorkSnapshot,
   );
 
-  const trackedGen = useRef(0);
-  const refreshTrackedCounts = useCallback(async () => {
-    const generation = ++trackedGen.current;
-    const trackedBySlug = await loadTrackedCounts(rootsRef.current);
-    if (generation !== trackedGen.current) return;
-    setState((current) => ({ ...current, trackedBySlug }));
+  /** The rev each slug's counts were queued at; a failed load drops its entry. */
+  const loadedAtRef = useRef<Record<string, string>>({});
+  const pendingCounts = useRef(new Map<string, RootRow>());
+  const countsTail = useRef<Promise<void>>(Promise.resolve());
+  const countsNext = useRef<Promise<void> | null>(null);
+  /**
+   * Single-flight count loads: one batch runs at a time, and rows queued while
+   * it runs join the one batch scheduled after it. Resolves when the batch
+   * holding `rows` has merged.
+   */
+  const queueCounts = useCallback((rows: RootRow[]): Promise<void> => {
+    for (const row of rows) pendingCounts.current.set(row.slug, row);
+    if (countsNext.current) return countsNext.current;
+    const next = countsTail.current.then(async () => {
+      countsNext.current = null;
+      const batch = [...pendingCounts.current.values()];
+      pendingCounts.current.clear();
+      const loaded = await loadTrackedCounts(batch);
+      for (const [slug, stats] of Object.entries(loaded)) {
+        // Let the next status push retry a failed load.
+        if (stats === null) delete loadedAtRef.current[slug];
+      }
+      setState((current) => {
+        const known = new Set(current.roots.map((row) => row.slug));
+        const merged: Record<string, TrackedStats> = {};
+        for (const [slug, stats] of Object.entries(current.trackedBySlug)) {
+          if (known.has(slug)) merged[slug] = stats;
+        }
+        for (const [slug, stats] of Object.entries(loaded)) {
+          if (known.has(slug)) merged[slug] = stats ?? emptyTrackedStats;
+        }
+        return { ...current, trackedBySlug: merged };
+      });
+    });
+    countsNext.current = next;
+    countsTail.current = next;
+    return next;
   }, []);
 
   const refreshCombined = useCallback(async () => {
@@ -233,6 +266,11 @@ export function App() {
     const discovered = applied.roots;
     setState((current) => {
       if (generation !== discoveryGen.current) return current;
+      // `listRoots` rows carry no rev: keep the last one seen per slug.
+      const revs = new Map(current.roots.map((row) => [row.slug, row.rev]));
+      const withRevs = discovered.map((row) =>
+        row.linked ? { ...row, rev: row.rev ?? revs.get(row.slug) } : row,
+      );
       const selected = discovered.find(
         (row) => row.slug === current.selectedSlug,
       );
@@ -254,7 +292,7 @@ export function App() {
       return applyDiscoveredHistory(
         {
           ...current,
-          roots: overlayStatuses(discovered, liveRef.current),
+          roots: overlayStatuses(withRevs, liveRef.current),
           error,
           selectedSlug:
             stillSelected || seedingSelected ? current.selectedSlug : null,
@@ -264,10 +302,8 @@ export function App() {
         discovered,
       );
     });
-    const trackedBySlug = await loadTrackedCounts(discovered);
-    if (generation !== discoveryGen.current) return;
-    setState((current) => ({ ...current, trackedBySlug }));
-  }, []);
+    await queueCounts(discovered);
+  }, [queueCounts]);
 
   useEffect(() => {
     let cancelled = false;
@@ -293,6 +329,13 @@ export function App() {
 
     const unlisten = listenStatus((payload) => {
       liveRef.current = payload.roots;
+      // Record the rev at queue time so a cycle landing mid-load is not lost.
+      const changed = new Set(revsToReload(loadedAtRef.current, payload.roots));
+      const reload = payload.roots.filter((row) => changed.has(row.slug));
+      for (const row of reload) {
+        if (row.rev) loadedAtRef.current[row.slug] = row.rev;
+      }
+      if (reload.length > 0) void queueCounts(reload);
       setState((current) => ({
         ...current,
         error: payload.error ?? discoveryErrorRef.current,
@@ -300,10 +343,9 @@ export function App() {
       }));
     });
 
+    // Counts reload from `listenStatus`, only for roots whose rev moved.
     const unlistenCycle = listenCycle((cycling) => {
       setState((current) => applyCycle(current, cycling));
-      // A cycle can untrack, add or resize files; the footer and cards show these totals.
-      if (!cycling) void refreshTrackedCounts();
     });
 
     return () => {
@@ -311,7 +353,7 @@ export function App() {
       void unlisten.then((stop) => stop());
       void unlistenCycle.then((stop) => stop());
     };
-  }, [refreshCombined, refreshTrackedCounts]);
+  }, [refreshCombined, queueCounts]);
 
   const setResolverDirty = useCallback((dirty: boolean) => {
     dirtyRef.current = dirty;

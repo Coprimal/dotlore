@@ -23,6 +23,8 @@ export type RootRow = {
   is_agent: boolean;
   linked: boolean;
   status: RootStatus;
+  /** Opaque per-root change key; `null` or absent means no information. */
+  rev?: string | null;
 };
 
 /** Mirrors `commands::LinkableRow` (snake_case fields, no rename). */

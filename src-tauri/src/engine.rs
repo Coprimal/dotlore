@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -371,6 +372,19 @@ fn lines_owned(lines: &[&str]) -> Vec<String> {
     lines.iter().copied().map(str::to_string).collect()
 }
 
+/// What a cycle saw besides its status, for the root's change key.
+#[derive(Default)]
+struct CycleFacts {
+    /// The `refs/heads/main` oid: the cycle's own read before capture, then
+    /// the one `root_status_at` does at its end. `None` when absent or when
+    /// the cycle returned before reading it.
+    main: Option<String>,
+    skipped_too_large: Vec<(PathBuf, u64)>,
+    skipped_symlinks: Vec<PathBuf>,
+    /// The live capture ran and succeeded this cycle.
+    captured: bool,
+}
+
 /// The sync engine for one state directory.
 pub struct Engine {
     pub home: PathBuf,
@@ -384,6 +398,13 @@ pub struct Engine {
     /// Set when a cycle's apply wrote trash copies; the next `settle` takes
     /// it and prunes the trash to its cap under the lock it already holds.
     trash_written: AtomicBool,
+    /// Per-slug change key, set after every cycle of that slug: an opaque
+    /// hash of what the UI shows for the root (see [`Engine::change_key`]).
+    /// In memory only. Not `Config::root_revs`, the builtin migration rev.
+    change_keys: std::collections::HashMap<String, String>,
+    /// Bumped and mixed into the key of a root whose cycle ended before the
+    /// live capture with a non-synced status, so its key moves every cycle.
+    stuck_cycles: u64,
 }
 
 impl Engine {
@@ -401,6 +422,8 @@ impl Engine {
             cfg,
             pending_adds: Vec::new(),
             trash_written: AtomicBool::new(false),
+            change_keys: std::collections::HashMap::new(),
+            stuck_cycles: 0,
         })
     }
 
@@ -543,6 +566,8 @@ impl Engine {
             },
         )?;
         self.cancel_add_root(&seed.slug);
+        // Provisional until the root's first real cycle replaces it.
+        self.set_change_key(&seed.slug, &RootStatus::Checking, &CycleFacts::default());
         Ok(())
     }
 
@@ -753,6 +778,7 @@ impl Engine {
         if let Some(removed) = tracked {
             self.cfg.roots.retain(|r| r.slug != slug);
             self.cfg.root_revs.remove(slug);
+            self.change_keys.remove(slug);
             if is_catalog_agent(&self.home_dir, &removed.path)
                 && !self
                     .cfg
@@ -832,6 +858,13 @@ impl Engine {
         self.reload(&g)?;
         let cloud = self.cloud();
         self.recover_root_locked(&g, &cloud, slug)
+    }
+
+    /// The root's change key from its last cycle in this process, or `None`
+    /// before its first one. Equal keys mean its status, `main`, skipped
+    /// files and the settings that shape its file rows are all unchanged.
+    pub fn change_key(&self, slug: &str) -> Option<String> {
+        self.change_keys.get(slug).cloned()
     }
 
     /// Every unresolved conflict in a root's staging repo.
@@ -2133,6 +2166,7 @@ impl Engine {
         // The registration is preserved: recovery is not remove + re-link.
         let root = self.root_cfg(slug)?;
         if git::which_git().is_none() {
+            self.set_change_key(slug, &RootStatus::GitMissing, &CycleFacts::default());
             return Ok(RootStatus::GitMissing);
         }
         let staging = self.home.join("repos").join(slug);
@@ -2207,15 +2241,50 @@ impl Engine {
     }
 
     /// The cycle, with any failure turned into `Error` so the journal and the
-    /// pinned objects survive for the next attempt.
-    fn run_cycle(&self, cloud: &Cloud, root: &Root, mode: FetchMode) -> RootStatus {
-        match self.cycle(cloud, root, mode) {
+    /// pinned objects survive for the next attempt. Records the root's
+    /// change key whatever the outcome.
+    fn run_cycle(&mut self, cloud: &Cloud, root: &Root, mode: FetchMode) -> RootStatus {
+        let mut facts = CycleFacts::default();
+        let status = match self.cycle(cloud, root, mode, &mut facts) {
             Ok(s) => s,
             Err(e) => RootStatus::Error(format!("{e:#}")),
-        }
+        };
+        self.set_change_key(&root.slug, &status, &facts);
+        status
     }
 
-    fn cycle(&self, cloud: &Cloud, root: &Root, mode: FetchMode) -> Result<RootStatus> {
+    /// Hash `status`, `facts` and the settings that shape the root's file
+    /// rows into its change key. No git, no I/O.
+    fn set_change_key(&mut self, slug: &str, status: &RootStatus, facts: &CycleFacts) {
+        let mut too_large = facts.skipped_too_large.clone();
+        too_large.sort();
+        let mut symlinks = facts.skipped_symlinks.clone();
+        symlinks.sort();
+        let mut h = DefaultHasher::new();
+        serde_json::to_string(status)
+            .unwrap_or_default()
+            .hash(&mut h);
+        facts.main.as_deref().unwrap_or("").hash(&mut h);
+        too_large.hash(&mut h);
+        symlinks.hash(&mut h);
+        self.max_file_mb().hash(&mut h);
+        self.sensitive_patterns().hash(&mut h);
+        // Nothing above came from the live folder, yet the UI still lists it.
+        if !facts.captured && !matches!(status, RootStatus::Synced | RootStatus::Conflicts(_)) {
+            self.stuck_cycles += 1;
+            self.stuck_cycles.hash(&mut h);
+        }
+        self.change_keys
+            .insert(slug.to_string(), format!("{:016x}", h.finish()));
+    }
+
+    fn cycle(
+        &self,
+        cloud: &Cloud,
+        root: &Root,
+        mode: FetchMode,
+        facts: &mut CycleFacts,
+    ) -> Result<RootStatus> {
         if git::which_git().is_none() {
             return Ok(RootStatus::GitMissing);
         }
@@ -2238,7 +2307,8 @@ impl Engine {
         cloud.write_device_name(&root.slug, &self.cfg.device_id, &self.cfg.device_name)?;
         // The cloud lost this slug under us: list it again so other devices
         // can link it; `publish` then sends the whole history.
-        if repo.has_main() && !cloud.has_bundles(&root.slug, &self.cfg.device_id)? {
+        facts.main = repo.git.rev("refs/heads/main");
+        if facts.main.is_some() && !cloud.has_bundles(&root.slug, &self.cfg.device_id)? {
             cloud.write_manifest_once(&Manifest {
                 slug: root.slug.clone(),
                 display_name: root
@@ -2282,7 +2352,10 @@ impl Engine {
             if repo.wrote_trash() {
                 self.trash_written.store(true, Ordering::Relaxed);
             }
-            captured?;
+            let (_, report) = captured?;
+            facts.skipped_too_large = report.skipped_too_large;
+            facts.skipped_symlinks = report.skipped_symlinks;
+            facts.captured = true;
         }
         // Decided against durable `main`, before anything is merged, so the
         // answer does not depend on this transaction succeeding or on the
@@ -2299,7 +2372,7 @@ impl Engine {
             None if repo.has_main() => {
                 if ahead.is_empty() {
                     repo.publish(cloud)?;
-                    return root_status(&repo);
+                    return root_status_at(&repo, &mut facts.main);
                 }
                 (repo.begin_tx(&key, "HEAD", conflict::resolve_index)?, ahead)
             }
@@ -2331,7 +2404,7 @@ impl Engine {
         }
         tx.finalize(&repo)?;
         repo.publish(cloud)?;
-        root_status(&repo)
+        root_status_at(&repo, &mut facts.main)
     }
 
     // --- small shared pieces ----------------------------------------------
@@ -2595,6 +2668,8 @@ pub fn configure_provider(
             cfg,
             pending_adds: Vec::new(),
             trash_written: AtomicBool::new(false),
+            change_keys: std::collections::HashMap::new(),
+            stuck_cycles: 0,
         };
         let src_cloud = e.cloud();
         for slug in e
@@ -2625,6 +2700,8 @@ pub fn configure_provider(
         cfg,
         pending_adds: Vec::new(),
         trash_written: AtomicBool::new(false),
+        change_keys: std::collections::HashMap::new(),
+        stuck_cycles: 0,
     };
     let dest_cloud = e.cloud();
     // The provider switch is already committed; settings are best-effort.
@@ -2718,7 +2795,13 @@ fn stall_message(slug: &str, blocked: &[PathBuf]) -> Option<String> {
 }
 
 fn root_status(repo: &Repo) -> Result<RootStatus> {
-    if !repo.has_main() {
+    root_status_at(repo, &mut None)
+}
+
+/// [`root_status`], keeping the `main` oid its one read found in `main`.
+fn root_status_at(repo: &Repo, main: &mut Option<String>) -> Result<RootStatus> {
+    *main = repo.git.rev("refs/heads/main");
+    if main.is_none() {
         return Ok(RootStatus::Pending);
     }
     match open_conflicts(repo)?
@@ -3370,6 +3453,63 @@ mod tests {
             RootStatus::Synced
         );
         assert_eq!(cloud.list_bundles("proj-claude").len(), 1);
+    }
+
+    #[test]
+    fn the_change_key_moves_only_when_what_the_ui_shows_moves() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        write(&a, "docs/a.md", b"a\n");
+        add(&mut a);
+        let main = |a: &Dev| {
+            let root = a.engine.root_cfg("proj-claude").unwrap();
+            a.engine.repo_for(&root).unwrap().git.rev("refs/heads/main")
+        };
+
+        a.engine.sync_root("proj-claude").unwrap();
+        let idle = a.engine.change_key("proj-claude").unwrap();
+        a.engine.sync_root("proj-claude").unwrap();
+        assert_eq!(a.engine.change_key("proj-claude").unwrap(), idle);
+
+        write(&a, "CLAUDE.md", b"two, longer\n");
+        a.engine.sync_root("proj-claude").unwrap();
+        let edited = a.engine.change_key("proj-claude").unwrap();
+        assert_ne!(edited, idle);
+
+        // Neither the status nor `main` moves: only the skip list does.
+        let before = main(&a);
+        let live = a.root.path().join("docs/a.md");
+        let elsewhere = a.home.path().join("elsewhere.md");
+        fs::write(&elsewhere, b"a\n").unwrap();
+        fs::remove_file(&live).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &live).unwrap();
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+        assert_eq!(main(&a), before);
+        let linked = a.engine.change_key("proj-claude").unwrap();
+        assert_ne!(linked, edited);
+
+        // Stuck before capture: nothing in the key comes from the live
+        // folder, so it moves every cycle to keep live edits visible.
+        let provider_dir = cloud_of(&a).base.parent().unwrap().to_path_buf();
+        fs::remove_dir_all(&provider_dir).unwrap();
+        let mut stuck = Vec::new();
+        for _ in 0..2 {
+            let status = a.engine.sync_root("proj-claude").unwrap();
+            assert!(matches!(status, RootStatus::Error(_)), "{status:?}");
+            stuck.push(a.engine.change_key("proj-claude").unwrap());
+        }
+        assert_ne!(stuck[0], stuck[1]);
+
+        fs::remove_dir_all(a.root.path()).unwrap();
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::RootMissing
+        );
+        assert_ne!(a.engine.change_key("proj-claude").unwrap(), linked);
     }
 
     #[test]
