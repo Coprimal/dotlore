@@ -342,15 +342,46 @@ impl Repo {
     /// The live → staging copy of [`Repo::commit_local`], alone. Runs no
     /// git, so an idle poll can call it before deciding to skip.
     pub fn mirror_pass(&self, home_dir: &Path) -> Result<mirror::MirrorReport> {
+        self.mirror_pass_with(home_dir, None)
+    }
+
+    /// [`Repo::mirror_pass`] that skips reading files `cache` saw unchanged
+    /// (see [`mirror::root_to_staging_cached`]). Writes the same.
+    pub fn mirror_pass_cached(
+        &self,
+        home_dir: &Path,
+        cache: &mut mirror::StatCache,
+    ) -> Result<mirror::MirrorReport> {
+        self.mirror_pass_with(home_dir, Some(cache))
+    }
+
+    fn mirror_pass_with(
+        &self,
+        home_dir: &Path,
+        cache: Option<&mut mirror::StatCache>,
+    ) -> Result<mirror::MirrorReport> {
         let entries = project::read(&self.staging)?.tracked();
-        mirror::root_to_staging(
-            &self.root,
-            &self.staging,
-            &entries,
-            &self.ignore_text(home_dir),
-            self.limits,
-            self.reinclude_guard()?.as_ref(),
-        )
+        let ignore = self.ignore_text(home_dir);
+        let guard = self.reinclude_guard()?;
+        match cache {
+            Some(cache) => mirror::root_to_staging_cached(
+                &self.root,
+                &self.staging,
+                &entries,
+                &ignore,
+                self.limits,
+                guard.as_ref(),
+                cache,
+            ),
+            None => mirror::root_to_staging(
+                &self.root,
+                &self.staging,
+                &entries,
+                &ignore,
+                self.limits,
+                guard.as_ref(),
+            ),
+        }
     }
 
     /// The rest of [`Repo::commit_local`] after `_report`'s mirror pass:

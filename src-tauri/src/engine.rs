@@ -493,6 +493,13 @@ pub struct Engine {
     /// dropped by every other cycle, an error, a remove and
     /// [`Engine::clear_marks`].
     marks: std::collections::HashMap<String, CleanMark>,
+    /// Per-slug stat cache of the daemon's mirror pass, with the C6 print it
+    /// was filled under. In memory only: used and kept by every
+    /// [`Engine::sync_root`] / [`Engine::sync_all`] cycle, errors included
+    /// (each entry is checked against both files' stat). Dropped by
+    /// [`Engine::clear_marks`], a remove, a recover, a wipe, any other cycle
+    /// of the slug, and when the print differs.
+    stat_caches: std::collections::HashMap<String, (SettingsPrint, mirror::StatCache)>,
 }
 
 impl Engine {
@@ -513,6 +520,7 @@ impl Engine {
             change_keys: std::collections::HashMap::new(),
             stuck_cycles: 0,
             marks: std::collections::HashMap::new(),
+            stat_caches: std::collections::HashMap::new(),
         })
     }
 
@@ -862,6 +870,7 @@ impl Engine {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
         self.marks.remove(slug);
+        self.stat_caches.remove(slug);
         let tracked = self.cfg.roots.iter().find(|r| r.slug == slug).cloned();
         let listed = (tracked.is_none() || forget)
             && self.cloud().slug_dir(slug)?.join("manifest.json").is_file();
@@ -906,6 +915,7 @@ impl Engine {
             bail!("an add is in progress");
         }
         self.marks.clear();
+        self.stat_caches.clear();
 
         // The cloud goes first: with a manifest left behind, the re-add
         // below would link instead of seeding.
@@ -964,9 +974,11 @@ impl Engine {
         self.marks.get(slug).is_some_and(|m| m.skipped)
     }
 
-    /// Drop every clean mark, so each root's next cycle is a full one.
+    /// Drop every clean mark, so each root's next cycle is a full one, and
+    /// every stat cache, so its mirror pass reads every file again.
     pub fn clear_marks(&mut self) {
         self.marks.clear();
+        self.stat_caches.clear();
     }
 
     /// Every unresolved conflict in a root's staging repo.
@@ -2258,7 +2270,19 @@ impl Engine {
         if let Err(e) = self.migrate_root(g, &root) {
             eprintln!("dotlore: migrate {slug}: {e:#}");
         }
-        let (status, facts) = self.run_cycle_from(cloud, &root, FetchMode::Normal, mark.as_ref());
+        let print = self.settings_print(cloud, &root);
+        let mut cache = match self.stat_caches.remove(slug) {
+            Some((was, cache)) if was == print => cache,
+            _ => mirror::StatCache::default(),
+        };
+        let (status, facts) = self.run_cycle_from(
+            cloud,
+            &root,
+            FetchMode::Normal,
+            mark.as_ref(),
+            Some(&mut cache),
+        );
+        self.stat_caches.insert(slug.to_string(), (print, cache));
         self.settle(g, slug, &status)?;
         match mark {
             Some(mut mark) if facts.skipped => {
@@ -2326,6 +2350,7 @@ impl Engine {
         slug: &str,
     ) -> Result<RootStatus> {
         self.marks.remove(slug);
+        self.stat_caches.remove(slug);
         // The registration is preserved: recovery is not remove + re-link.
         let root = self.root_cfg(slug)?;
         if git::which_git().is_none() {
@@ -2409,10 +2434,12 @@ impl Engine {
     /// clean mark.
     fn run_cycle(&mut self, cloud: &Cloud, root: &Root, mode: FetchMode) -> RootStatus {
         self.marks.remove(&root.slug);
-        self.run_cycle_from(cloud, root, mode, None).0
+        self.stat_caches.remove(&root.slug);
+        self.run_cycle_from(cloud, root, mode, None, None).0
     }
 
-    /// [`Engine::run_cycle`] that may skip on `mark`, returning the facts.
+    /// [`Engine::run_cycle`] that may skip on `mark` and reads the live root
+    /// through `cache` when given, returning the facts.
     /// A skip fills `facts` from the mark, so the change key comes out
     /// bit-identical and the stuck counter does not move.
     fn run_cycle_from(
@@ -2421,9 +2448,10 @@ impl Engine {
         root: &Root,
         mode: FetchMode,
         mark: Option<&CleanMark>,
+        cache: Option<&mut mirror::StatCache>,
     ) -> (RootStatus, CycleFacts) {
         let mut facts = CycleFacts::default();
-        let status = match self.cycle(cloud, root, mode, mark, &mut facts) {
+        let status = match self.cycle(cloud, root, mode, mark, cache, &mut facts) {
             Ok(s) => s,
             Err(e) => RootStatus::Error(format!("{e:#}")),
         };
@@ -2462,6 +2490,7 @@ impl Engine {
         root: &Root,
         mode: FetchMode,
         mark: Option<&CleanMark>,
+        cache: Option<&mut mirror::StatCache>,
         facts: &mut CycleFacts,
     ) -> Result<RootStatus> {
         if git::which_git().is_none() {
@@ -2492,7 +2521,10 @@ impl Engine {
         let report = if journal {
             None
         } else {
-            let report = repo.mirror_pass(&self.home_dir)?;
+            let report = match cache {
+                Some(cache) => repo.mirror_pass_cached(&self.home_dir, cache)?,
+                None => repo.mirror_pass(&self.home_dir)?,
+            };
             if let Some(mark) = mark {
                 let seen = self.observe(&repo, cloud, &key, root, &report);
                 if can_skip(Some(mark), &seen) {
@@ -2909,6 +2941,7 @@ pub fn configure_provider(
             change_keys: std::collections::HashMap::new(),
             stuck_cycles: 0,
             marks: std::collections::HashMap::new(),
+            stat_caches: std::collections::HashMap::new(),
         };
         let src_cloud = e.cloud();
         for slug in e
@@ -2942,6 +2975,7 @@ pub fn configure_provider(
         change_keys: std::collections::HashMap::new(),
         stuck_cycles: 0,
         marks: std::collections::HashMap::new(),
+        stat_caches: std::collections::HashMap::new(),
     };
     let dest_cloud = e.cloud();
     // The provider switch is already committed; settings are best-effort.
