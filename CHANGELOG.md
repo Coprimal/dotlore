@@ -1,3 +1,14 @@
+## v0.9.8 (2026-11-29)
+
+### Sync
+
+- **A file that iCloud evicted from this Mac is no longer published as deleted.** When iCloud Drive offloads a file to save space, Dotlore keeps it as it was instead of treating the missing local copy as a deletion and syncing that to your other Macs. [#2ecbe244](https://github.com/Coprimal/dotlore/commit/2ecbe244)
+- **Idle projects cost far less CPU and disk.** A cycle skips the git work and the file scan for a project with no changes, the mirror pass is cheaper, the tracked counts reload only for projects that changed, and the periodic checks of different projects are staggered instead of landing together. [#994fffa1](https://github.com/Coprimal/dotlore/commit/994fffa1) [#d8de4955](https://github.com/Coprimal/dotlore/commit/d8de4955) [#ae637a51](https://github.com/Coprimal/dotlore/commit/ae637a51) [#c1e5cacf](https://github.com/Coprimal/dotlore/commit/c1e5cacf) [#08f314dd](https://github.com/Coprimal/dotlore/commit/08f314dd) [#63d567a3](https://github.com/Coprimal/dotlore/commit/63d567a3)
+
+### Platform
+
+- **Install with Homebrew.** `brew install --cask coprimal/tap/dotlore` installs the latest release; the cask is updated after each release. [#9041fcd1](https://github.com/Coprimal/dotlore/commit/9041fcd1)
+
 ## v0.9.7 (2026-11-18)
 
 ### Platform
