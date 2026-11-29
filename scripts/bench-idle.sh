@@ -518,8 +518,14 @@ read -r t_blk n_sync n_rts n_chain d_total d_idle d_chain n_daemon <<<"$(awk '
 		if (d_recv && col <= d_recv) d_recv = 0
 		if (m(s, "(^|[^0-9])13tracked_files", "::tracked_files([^a-z0-9_]|$)")) has_tf = 1
 		if (m(s, "(^|[^0-9])6daemon3run", "daemon::run([^a-z0-9_]|$)")) is_daemon = 1
-		if (!d_sync && m(s, "(^|[^0-9])9sync_root", "::sync_root([^a-z0-9_]|$)")) { ns += n; d_sync = col }
-		if (!d_rts && m(s, "(^|[^0-9])15root_to_staging", "::root_to_staging([^a-z0-9_]|$)")) { nr += n; d_rts = col }
+		# The daemon calls sync_root_watched; sync_root is its wrapper.
+		if (!d_sync && (m(s, "(^|[^0-9])9sync_root", "::sync_root([^a-z0-9_]|$)") ||
+			m(s, "17sync_root_watched", "::sync_root_watched([^a-z0-9_]|$)"))) { ns += n; d_sync = col }
+		# root_to_staging* is inlined in release builds: count the mirror
+		# pass by its outer frames too (outermost match only, as above).
+		if (!d_rts && (m(s, "(^|[^0-9])15root_to_staging", "::root_to_staging([^a-z0-9_]|$)") ||
+			m(s, "6mirror11mirror_root", "mirror::mirror_root([^a-z0-9_]|$)") ||
+			m(s, "4Repo16mirror_pass_with", "Repo::mirror_pass_with([^a-z0-9_]|$)"))) { nr += n; d_rts = col }
 		if (!d_chain && (m(s, "6mirror10open_chain", "mirror::open_chain([^a-z0-9_]|$)") ||
 			m(s, "6mirror7inspect", "mirror::inspect([^a-z0-9_]|$)"))) { nc += n; t_chain += n; d_chain = col }
 		if (!d_recv && m(s, "(^|[^0-9])12recv_timeout", "::recv_timeout([^a-z0-9_]|$)")) { t_recv += n; d_recv = col }
@@ -528,7 +534,7 @@ read -r t_blk n_sync n_rts n_chain d_total d_idle d_chain n_daemon <<<"$(awk '
 		end_thread()
 		printf "%d %d %d %d %d %d %d %d\n", tblk, ns, nr, nc, dt, di, dc, nd
 	}' "$tmp/sample.txt")"
-echo "sample frames: sync_root=$n_sync root_to_staging=$n_rts open_chain+inspect=$n_chain (daemon thread $d_chain)" \
+echo "sample frames: sync_root=$n_sync mirror_pass=$n_rts open_chain+inspect=$n_chain (daemon thread $d_chain)" \
 	"daemon_threads=$n_daemon daemon_total=$d_total daemon_idle(recv_timeout)=$d_idle tracked_files_threads=$t_blk" >&2
 
 read -r p_mirror p_chain <<<"$(awk -v s="$n_sync" -v r="$n_rts" -v t="$d_total" -v i="$d_idle" -v c="$d_chain" 'BEGIN {

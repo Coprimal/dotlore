@@ -386,6 +386,17 @@ struct CycleFacts {
     /// The cycle skipped all git work on its root's clean mark; the fields
     /// above are the mark's.
     skipped: bool,
+    /// The skip was a watcher skip: not even the mirror pass ran.
+    watch_skipped: bool,
+}
+
+/// A root's watcher dirty generation and the all-generation, as the daemon
+/// read them right before the root's cycle. Passed only for a root its
+/// watcher fully covers; a cycle without one never watcher-skips.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WatchGen {
+    pub slug: u64,
+    pub all: u64,
 }
 
 /// The inputs of a cycle that live outside staging (C6). Any difference
@@ -423,6 +434,12 @@ struct CleanMark {
     main: Option<String>,
     /// The root's last cycle was a skip. Not compared by [`can_skip`].
     skipped: bool,
+    /// That skip was a watcher skip. Not compared either.
+    watch_skipped: bool,
+    /// The generations read before the last cycle that ended clean, `None`
+    /// when the watcher did not cover it or a peer bundle or stub was still
+    /// unconsumed (C1, C2). Overwritten by every such cycle.
+    watch: Option<WatchGen>,
 }
 
 /// What a cycle sees after its mirror pass, for [`can_skip`].
@@ -466,6 +483,35 @@ fn can_skip(mark: Option<&CleanMark>, seen: &Observed) -> bool {
         // have had nothing to do.
         && seen.listing == mark.listing
         && seen.listing.manifest
+}
+
+/// Whether a cycle may skip its root whole: no mirror pass, no listing, no
+/// git. Only when the watcher covered the root and saw nothing since the
+/// mark's clean cycle, and staging and the settings are still the mark's,
+/// which catches a write behind the watcher's back (another process,
+/// `migrate_root`). The caller has already found no journal. No I/O.
+fn can_watch_skip(
+    mark: &CleanMark,
+    watch: Option<WatchGen>,
+    staging: &repo::Fingerprint,
+    settings: &SettingsPrint,
+) -> bool {
+    watch.is_some()
+        && mark.watch == watch
+        && matches!(mark.status, RootStatus::Synced | RootStatus::Conflicts(_))
+        && mark.staging == *staging
+        && mark.settings == *settings
+}
+
+/// Fill `facts` from `mark` for a skipped cycle, so its change key comes out
+/// bit-identical, and return the status it re-emits.
+fn skip_on(mark: &CleanMark, facts: &mut CycleFacts) -> RootStatus {
+    facts.main = mark.main.clone();
+    facts.skipped_too_large = mark.skipped_too_large.clone();
+    facts.skipped_symlinks = mark.skipped_symlinks.clone();
+    facts.captured = true;
+    facts.skipped = true;
+    mark.status.clone()
 }
 
 /// The sync engine for one state directory.
@@ -747,10 +793,18 @@ impl Engine {
 
     /// One full cycle for one root.
     pub fn sync_root(&mut self, slug: &str) -> Result<RootStatus> {
+        self.sync_root_watched(slug, None)
+    }
+
+    /// [`Engine::sync_root`] that may skip the root whole when `watch`
+    /// equals the generations its clean mark recorded. `watch` must be read
+    /// before the call: an event after the read then moves the generation
+    /// past the recorded one.
+    pub fn sync_root_watched(&mut self, slug: &str, watch: Option<WatchGen>) -> Result<RootStatus> {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
         let cloud = self.cloud();
-        self.sync_root_locked(&g, &cloud, slug)
+        self.sync_root_locked(&g, &cloud, slug, watch)
     }
 
     /// Reload config under the home lock and list the registered roots, so a
@@ -773,7 +827,7 @@ impl Engine {
         let slugs: Vec<String> = self.cfg.roots.iter().map(|r| r.slug.clone()).collect();
         let mut out = Vec::new();
         for slug in slugs {
-            let status = self.sync_root_locked(&g, &cloud, &slug)?;
+            let status = self.sync_root_locked(&g, &cloud, &slug, None)?;
             out.push((slug, status));
         }
         Ok(out)
@@ -972,6 +1026,11 @@ impl Engine {
     /// on its clean mark.
     pub fn last_cycle_skipped(&self, slug: &str) -> bool {
         self.marks.get(slug).is_some_and(|m| m.skipped)
+    }
+
+    /// Whether that skip was a watcher skip, with no mirror pass either.
+    pub fn last_cycle_watch_skipped(&self, slug: &str) -> bool {
+        self.marks.get(slug).is_some_and(|m| m.watch_skipped)
     }
 
     /// Drop every clean mark, so each root's next cycle is a full one, and
@@ -2263,7 +2322,13 @@ impl Engine {
     /// The only cycle that may skip on a clean mark, and the only one that
     /// sets one. The mark is taken out first, so any early return or error
     /// leaves the root without one.
-    fn sync_root_locked(&mut self, g: &HomeLock, cloud: &Cloud, slug: &str) -> Result<RootStatus> {
+    fn sync_root_locked(
+        &mut self,
+        g: &HomeLock,
+        cloud: &Cloud,
+        slug: &str,
+        watch: Option<WatchGen>,
+    ) -> Result<RootStatus> {
         let mark = self.marks.remove(slug);
         let root = self.root_cfg(slug)?;
         // Best-effort: a failure here must not stop the root's sync.
@@ -2280,16 +2345,23 @@ impl Engine {
             &root,
             FetchMode::Normal,
             mark.as_ref(),
+            watch,
             Some(&mut cache),
         );
         self.stat_caches.insert(slug.to_string(), (print, cache));
         self.settle(g, slug, &status)?;
         match mark {
+            // Either skip is a clean finish against `watch`: a watcher skip
+            // already holds it, and a C1-C9 skip's mirror pass ran after
+            // the read. Without this, a publish echo would end watcher skips
+            // until the next sweep.
             Some(mut mark) if facts.skipped => {
                 mark.skipped = true;
+                mark.watch_skipped = facts.watch_skipped;
+                mark.watch = watch;
                 self.marks.insert(slug.to_string(), mark);
             }
-            _ => self.mark_clean(cloud, &root, &status, facts),
+            _ => self.mark_clean(cloud, &root, &status, facts, watch),
         }
         Ok(status)
     }
@@ -2297,8 +2369,17 @@ impl Engine {
     /// Record `root`'s clean mark after a full cycle and its settle: after
     /// the last git write and the publish, so neither moves it. Nothing for
     /// a status other than Synced or Conflicts, a cycle that did not capture
-    /// the live root, or a slug with no manifest in the cloud.
-    fn mark_clean(&mut self, cloud: &Cloud, root: &Root, status: &RootStatus, facts: CycleFacts) {
+    /// the live root, or a slug with no manifest in the cloud. `watch` is
+    /// the pair read before the cycle, never one read now, and is dropped
+    /// while another device's bundle or stub is not consumed yet.
+    fn mark_clean(
+        &mut self,
+        cloud: &Cloud,
+        root: &Root,
+        status: &RootStatus,
+        facts: CycleFacts,
+        watch: Option<WatchGen>,
+    ) {
         if !matches!(status, RootStatus::Synced | RootStatus::Conflicts(_)) || !facts.captured {
             return;
         }
@@ -2312,6 +2393,14 @@ impl Engine {
         if !listing.manifest {
             return;
         }
+        // C1, C2: an unconsumed peer bundle or stub keeps the root off the
+        // watcher skip, so each poll's full cycle asks brctl for it again.
+        let covers = repo.consumed_covers(
+            &listing,
+            &provider_key(cloud),
+            &cloud.base,
+            &self.cfg.device_id,
+        );
         let mut skipped_too_large = facts.skipped_too_large;
         skipped_too_large.sort();
         let mut skipped_symlinks = facts.skipped_symlinks;
@@ -2325,6 +2414,8 @@ impl Engine {
             status: status.clone(),
             main: facts.main,
             skipped: false,
+            watch_skipped: false,
+            watch: watch.filter(|_| covers),
         };
         self.marks.insert(root.slug.clone(), mark);
     }
@@ -2435,11 +2526,12 @@ impl Engine {
     fn run_cycle(&mut self, cloud: &Cloud, root: &Root, mode: FetchMode) -> RootStatus {
         self.marks.remove(&root.slug);
         self.stat_caches.remove(&root.slug);
-        self.run_cycle_from(cloud, root, mode, None, None).0
+        self.run_cycle_from(cloud, root, mode, None, None, None).0
     }
 
-    /// [`Engine::run_cycle`] that may skip on `mark` and reads the live root
-    /// through `cache` when given, returning the facts.
+    /// [`Engine::run_cycle`] that may skip on `mark` (whole, when `watch`
+    /// allows) and reads the live root through `cache` when given,
+    /// returning the facts.
     /// A skip fills `facts` from the mark, so the change key comes out
     /// bit-identical and the stuck counter does not move.
     fn run_cycle_from(
@@ -2448,10 +2540,11 @@ impl Engine {
         root: &Root,
         mode: FetchMode,
         mark: Option<&CleanMark>,
+        watch: Option<WatchGen>,
         cache: Option<&mut mirror::StatCache>,
     ) -> (RootStatus, CycleFacts) {
         let mut facts = CycleFacts::default();
-        let status = match self.cycle(cloud, root, mode, mark, cache, &mut facts) {
+        let status = match self.cycle(cloud, root, mode, mark, watch, cache, &mut facts) {
             Ok(s) => s,
             Err(e) => RootStatus::Error(format!("{e:#}")),
         };
@@ -2490,6 +2583,7 @@ impl Engine {
         root: &Root,
         mode: FetchMode,
         mark: Option<&CleanMark>,
+        watch: Option<WatchGen>,
         cache: Option<&mut mirror::StatCache>,
         facts: &mut CycleFacts,
     ) -> Result<RootStatus> {
@@ -2521,6 +2615,14 @@ impl Engine {
         let report = if journal {
             None
         } else {
+            // The watcher skip first: it saves the mirror pass too.
+            if let Some(mark) = mark.filter(|_| watch.is_some()) {
+                let staging = repo.staging_fingerprint();
+                if can_watch_skip(mark, watch, &staging, &self.settings_print(cloud, root)) {
+                    facts.watch_skipped = true;
+                    return Ok(skip_on(mark, facts));
+                }
+            }
             let report = match cache {
                 Some(cache) => repo.mirror_pass_cached(&self.home_dir, cache)?,
                 None => repo.mirror_pass(&self.home_dir)?,
@@ -2528,12 +2630,7 @@ impl Engine {
             if let Some(mark) = mark {
                 let seen = self.observe(&repo, cloud, &key, root, &report);
                 if can_skip(Some(mark), &seen) {
-                    facts.main = mark.main.clone();
-                    facts.skipped_too_large = mark.skipped_too_large.clone();
-                    facts.skipped_symlinks = mark.skipped_symlinks.clone();
-                    facts.captured = true;
-                    facts.skipped = true;
-                    return Ok(mark.status.clone());
+                    return Ok(skip_on(mark, facts));
                 }
             }
             Some(report)
@@ -2951,7 +3048,7 @@ pub fn configure_provider(
             .map(|r| r.slug.clone())
             .collect::<Vec<_>>()
         {
-            match e.sync_root_locked(&g, &src_cloud, &slug)? {
+            match e.sync_root_locked(&g, &src_cloud, &slug, None)? {
                 RootStatus::Synced | RootStatus::Conflicts(_) => {}
                 other => bail!(
                     "cannot switch provider: {slug} is {other:?} on the current provider; \
@@ -2994,7 +3091,7 @@ pub fn configure_provider(
             is_agent: root.is_agent(home_dir),
         })?;
         dest_cloud.write_device_name(&root.slug, &e.cfg.device_id, &e.cfg.device_name)?;
-        let status = e.sync_root_locked(&g, &dest_cloud, &root.slug)?;
+        let status = e.sync_root_locked(&g, &dest_cloud, &root.slug, None)?;
         out.push((root.slug, status));
     }
     Ok(out)
@@ -3838,6 +3935,8 @@ mod tests {
             status: RootStatus::Synced,
             main: None,
             skipped: false,
+            watch_skipped: false,
+            watch: None,
         };
         let clean = Observed {
             staging: mark.staging.clone(),
@@ -3969,6 +4068,144 @@ mod tests {
             !can_skip(Some(&unlisted_mark), &still_unlisted),
             "C9 no manifest at all"
         );
+    }
+
+    /// A clean cycle that saw an unconsumed peer stub leaves a mark the
+    /// watcher may never skip on: only the C1-C9 path, which fails C2, keeps
+    /// asking brctl for it every poll.
+    #[test]
+    fn a_pending_peer_stub_is_never_watcher_skipped() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let mut b = device(provider.path(), 'b');
+        let b_root = b.root.path().to_path_buf();
+        b.engine.link_root("proj-claude", &b_root).unwrap();
+        b.engine.sync_root("proj-claude").unwrap();
+
+        let seen = WatchGen { slug: 1, all: 0 };
+        for _ in 0..2 {
+            b.engine
+                .sync_root_watched("proj-claude", Some(seen))
+                .unwrap();
+        }
+        assert!(
+            b.engine.last_cycle_watch_skipped("proj-claude"),
+            "control: an idle watched root skips"
+        );
+
+        let a_dir = cloud_of(&b)
+            .slug_dir("proj-claude")
+            .unwrap()
+            .join("devices")
+            .join("a".repeat(32));
+        fs::write(a_dir.join(".000002.bundle.icloud"), b"").unwrap();
+        let event = WatchGen { slug: 2, all: 0 };
+        assert_eq!(
+            b.engine
+                .sync_root_watched("proj-claude", Some(event))
+                .unwrap(),
+            RootStatus::Synced
+        );
+        b.engine
+            .sync_root_watched("proj-claude", Some(event))
+            .unwrap();
+        assert!(!b.engine.last_cycle_watch_skipped("proj-claude"));
+        assert!(
+            !b.engine.last_cycle_skipped("proj-claude"),
+            "a full cycle asks brctl again"
+        );
+    }
+
+    /// The watcher skip's engine-side guards, for changes FSEvents never
+    /// reports. Each row breaks one condition with the generations held
+    /// equal. The journal is checked by the caller, not here.
+    #[test]
+    fn can_watch_skip_needs_the_pair_and_every_guard() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let cloud = cloud_of(&a);
+        let root = a.engine.root_cfg("proj-claude").unwrap();
+        let repo = a.engine.repo_for(&root).unwrap();
+        let staging_now = repo.staging_fingerprint();
+        let settings = a.engine.settings_print(&cloud, &root);
+        let pair = WatchGen { slug: 3, all: 1 };
+        let mark = CleanMark {
+            staging: staging_now.clone(),
+            settings: settings.clone(),
+            skipped_too_large: Vec::new(),
+            skipped_symlinks: Vec::new(),
+            listing: cloud.bundle_listing("proj-claude"),
+            status: RootStatus::Synced,
+            main: None,
+            skipped: false,
+            watch_skipped: false,
+            watch: Some(pair),
+        };
+        assert!(can_watch_skip(&mark, Some(pair), &staging_now, &settings));
+        let conflicts = CleanMark {
+            status: RootStatus::Conflicts(1),
+            ..mark.clone()
+        };
+        assert!(can_watch_skip(
+            &conflicts,
+            Some(pair),
+            &staging_now,
+            &settings
+        ));
+
+        // A write behind the watcher's back.
+        fs::write(staging(&a).join(project::PROJECT_IGNORE_FILE), b"x\n").unwrap();
+        let moved = repo.staging_fingerprint();
+        assert_ne!(moved, staging_now);
+        let mut renamed = settings.clone();
+        renamed.device_name.push('!');
+        let unwatched = CleanMark {
+            watch: None,
+            ..mark.clone()
+        };
+        let retrying = CleanMark {
+            status: RootStatus::Retrying,
+            ..mark.clone()
+        };
+        let rows = [
+            (
+                "pair differs",
+                &mark,
+                Some(WatchGen { slug: 4, all: 1 }),
+                &staging_now,
+                &settings,
+            ),
+            (
+                "mark has no pair",
+                &unwatched,
+                Some(pair),
+                &staging_now,
+                &settings,
+            ),
+            (
+                "no pair either side",
+                &unwatched,
+                None,
+                &staging_now,
+                &settings,
+            ),
+            ("staging moved", &mark, Some(pair), &moved, &settings),
+            ("settings differ", &mark, Some(pair), &staging_now, &renamed),
+            (
+                "last status",
+                &retrying,
+                Some(pair),
+                &staging_now,
+                &settings,
+            ),
+        ];
+        for (why, m, watch, staging, settings) in rows {
+            assert!(!can_watch_skip(m, watch, staging, settings), "{why}");
+        }
     }
 
     #[test]

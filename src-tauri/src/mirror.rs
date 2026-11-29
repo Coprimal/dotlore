@@ -128,10 +128,12 @@ fn ns(secs: i64, nsec: i64) -> i128 {
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 /// Per-root memory of file pairs [`root_to_staging_cached`] found identical:
-/// rel → (live key, staging key), both taken before the bytes were compared
-/// (the staging one after the write on a copy). When both keys still match,
-/// neither file is read. In memory only; any doubt is a miss and a byte
-/// compare, exactly as [`root_to_staging`] does.
+/// rel → (live key, staging key), both taken before the bytes were compared.
+/// Only a byte compare that finds them equal records a pair; a copy records
+/// nothing, so the next settled pass compares and records it. When the
+/// walk's live key and a staging `lstat` still match, neither file is opened
+/// or read. In memory only; any doubt is a miss and a byte compare, exactly
+/// as [`root_to_staging`] does.
 #[derive(Debug, Default)]
 pub struct StatCache {
     entries: HashMap<PathBuf, (StatKey, StatKey)>,
@@ -203,8 +205,9 @@ fn mirror_root(
         bail!("tracked root {} is not a directory", root.display());
     }
 
-    // Rel paths of regular files the include-list wants copied into staging.
-    let mut want: HashMap<PathBuf, u64> = HashMap::new();
+    // Rel paths of regular files the include-list wants copied into staging,
+    // with the walk's size and no-follow stat key.
+    let mut want: HashMap<PathBuf, (u64, Option<StatKey>)> = HashMap::new();
     // Paths the walk could not look inside (symlinks, undecodable names). We
     // know nothing about what the root holds there, so staging keeps whatever
     // it has at or under them: deleting it would publish a deletion of data
@@ -229,12 +232,12 @@ fn mirror_root(
     fs::create_dir_all(staging)?;
     let keep: HashSet<&Path> = want.keys().map(PathBuf::as_path).collect();
     report.changed = delete_stale(staging, Path::new(""), &keep, &opaque, entries)?;
-    for rel in want.keys() {
+    for (rel, &(_, walked)) in &want {
         // `delete_stale` ran above with `keep` built from `want`, which holds
         // `rel`, so a skipped entry keeps whatever staging already has.
         let dst = staging.join(rel);
         let copied = match cache.as_deref_mut() {
-            Some(cache) => copy_if_changed_cached(root, rel, &dst, Some(cache))?,
+            Some(cache) => copy_if_changed_cached(root, rel, &dst, walked, Some(cache))?,
             None => copy_if_changed(root, rel, &dst)?,
         };
         match copied {
@@ -583,8 +586,9 @@ pub(crate) fn build_ignore(root: &Path, ignore_text: &str) -> Result<Gitignore> 
 /// Walk the directory `rel`, opened from the open `parent` directory (from
 /// the root when `None`). Each entry is opened from its already-open parent
 /// with `O_NOFOLLOW` rather than from the root, so only the directory fds of
-/// the current path are held. `want` maps each wanted file to the size its
-/// no-follow `fstat` gave.
+/// the current path are held. `want` maps each wanted file to the size and
+/// stat key its no-follow `fstat` gave (no key when it was looked up again
+/// from the root).
 fn walk(
     root: &Path,
     parent: Option<&File>,
@@ -592,7 +596,7 @@ fn walk(
     entries: &EntryList,
     ignore: &Gitignore,
     limits: Limits,
-    want: &mut HashMap<PathBuf, u64>,
+    want: &mut HashMap<PathBuf, (u64, Option<StatKey>)>,
     opaque: &mut HashSet<PathBuf>,
     report: &mut MirrorReport,
 ) -> Result<()> {
@@ -620,7 +624,8 @@ fn walk(
             continue;
         }
         let child = rel.join(&name);
-        match inspect_at(root, &dir, &child)? {
+        let (node, key) = inspect_at(root, &dir, &child)?;
+        match node {
             Node::Missing => {}
             Node::Opaque => mark_opaque(&child, opaque, report),
             Node::File { len } => {
@@ -638,7 +643,7 @@ fn walk(
                     continue;
                 }
                 if entries.contains_rel(&child) {
-                    want.insert(child, len);
+                    want.insert(child, (len, key));
                 }
             }
             Node::Dir => {
@@ -683,7 +688,7 @@ pub(crate) fn list_live(
     limits: Limits,
     guard: Option<&ReincludeGuard>,
 ) -> Result<Vec<(PathBuf, u64, bool)>> {
-    let mut want: HashMap<PathBuf, u64> = HashMap::new();
+    let mut want: HashMap<PathBuf, (u64, Option<StatKey>)> = HashMap::new();
     let mut opaque: HashSet<PathBuf> = HashSet::new();
     let mut report = MirrorReport::default();
     let ignore = build_ignore(root, ignore_text)?;
@@ -702,7 +707,7 @@ pub(crate) fn list_live(
     // Sizes are the walk's own no-follow `fstat`s: no second pass.
     let mut out: Vec<_> = want
         .into_iter()
-        .map(|(rel, len)| (rel, len, false))
+        .map(|(rel, (len, _))| (rel, len, false))
         .collect();
     for (rel, len) in report.skipped_too_large {
         if entries.contains_rel(&rel) && !guard.is_some_and(|g| g.blocks(&rel)) {
@@ -798,21 +803,40 @@ fn under_opaque(rel: &Path, opaque: &HashSet<PathBuf>) -> bool {
 /// tree before this loop runs: an entry swapped for a symlink inside that
 /// window would otherwise be read through and its target's bytes published.
 fn copy_if_changed(root: &Path, rel: &Path, dst: &Path) -> Result<Option<bool>> {
-    copy_if_changed_cached(root, rel, dst, None)
+    copy_if_changed_cached(root, rel, dst, None, None)
 }
 
-/// [`copy_if_changed`] that skips both reads on a full `cache` hit. The live
-/// key is the `fstat` of the same no-follow handle the bytes come from, taken
-/// before they are read: a write after it moves the key, so the next pass
-/// misses. The entry is taken out first and put back only on success. With
-/// no cache this is the plain byte compare and copy.
+/// [`copy_if_changed`] that skips both opens and reads on a full `cache`
+/// hit: `walked`, the walk's no-follow `fstat` of the live file (opened from
+/// its held parent fd under the root), equals the recorded live key, and an
+/// `lstat` of `dst` equals the recorded staging key. A write to the file or
+/// a swap of the file itself moves ino or ctime, so a later walk misses. A
+/// swap of an ancestor leaves the key alone, but the next walk starts from
+/// the root and goes opaque there. Either way a hit reads and writes
+/// nothing, so a swap after the walk is harmless. A miss
+/// drops the entry and runs the uncached compare and copy, which records the
+/// pair only when the bytes already match. With no cache this is the plain
+/// byte compare and copy.
 fn copy_if_changed_cached(
     root: &Path,
     rel: &Path,
     dst: &Path,
+    walked: Option<StatKey>,
     mut cache: Option<&mut StatCache>,
 ) -> Result<Option<bool>> {
-    let seen = cache.as_deref_mut().and_then(|c| c.entries.remove(rel));
+    if let Some(cache) = cache.as_deref_mut() {
+        if let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) {
+            if l == walked
+                && fs::symlink_metadata(dst).is_ok_and(|d| d.is_file() && StatKey::of(&d) == s)
+            {
+                return Ok(Some(false));
+            }
+        }
+        cache.entries.remove(rel);
+    }
+    // File bytes only ever come from this from-root, no-follow chain open,
+    // never from the walk's handle or any other path; its `fstat`, taken
+    // before the read, is the live key a compare records.
     let mut src = match open_chain(root, rel, false) {
         Ok(f) => f,
         Err(_) => return Ok(None),
@@ -822,13 +846,6 @@ fn copy_if_changed_cached(
         return Ok(None);
     }
     let live = StatKey::of(&md);
-    if let (Some(cache), Some((l, s))) = (cache.as_deref_mut(), seen) {
-        let staged = fs::symlink_metadata(dst).ok().filter(|d| d.is_file());
-        if l == live && staged.is_some_and(|d| StatKey::of(&d) == s) {
-            cache.entries.insert(rel.to_path_buf(), (l, s));
-            return Ok(Some(false));
-        }
-    }
     let executable = is_exec(md.permissions().mode());
     let mut bytes = Vec::new();
     src.read_to_end(&mut bytes)
@@ -850,10 +867,6 @@ fn copy_if_changed_cached(
     }
     fs::write(dst, &bytes).with_context(|| format!("writing {}", dst.display()))?;
     fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
-    // A failed stat only leaves the entry out: the copy itself succeeded.
-    if let (Some(_), Ok(dmd)) = (&cache, fs::symlink_metadata(dst)) {
-        record(cache, rel, live, &dmd);
-    }
     Ok(Some(true))
 }
 
@@ -967,7 +980,7 @@ pub(crate) fn inspect(root: &Path, rel: &Path) -> Result<Node> {
         };
     }
     match open_chain(root, rel, false) {
-        Ok(f) => Ok(node_of(&f)?),
+        Ok(f) => Ok(node_of(&f.metadata()?)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Node::Missing),
         Err(e) if is_unsafe_open(&e) => Ok(Node::Opaque),
         Err(e) => Err(e).with_context(|| format!("inspecting {}", root.join(rel).display())),
@@ -978,30 +991,33 @@ pub(crate) fn inspect(root: &Path, rel: &Path) -> Result<Node> {
 /// no-follow fd of its parent, instead of from the root. A name gone from
 /// `dir` is looked up again from the root exactly as [`inspect`] does: `dir`
 /// may itself have been unlinked and its path taken by a symlink, which must
-/// stay opaque rather than read as a deletion.
-fn inspect_at(root: &Path, dir: &File, rel: &Path) -> Result<Node> {
+/// stay opaque rather than read as a deletion. The stat key is that of the
+/// no-follow handle opened from `dir`; the from-root fallback gives none.
+fn inspect_at(root: &Path, dir: &File, rel: &Path) -> Result<(Node, Option<StatKey>)> {
     let Some(name) = rel.file_name() else {
-        return inspect(root, rel);
+        return Ok((inspect(root, rel)?, None));
     };
     replace_hook(&root.join(rel));
     match openat_child(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) {
-        Ok(f) => Ok(node_of(&f)?),
-        Err(e) if e.kind() == ErrorKind::NotFound => inspect(root, rel),
-        Err(e) if is_unsafe_open(&e) => Ok(Node::Opaque),
+        Ok(f) => {
+            let md = f.metadata()?;
+            Ok((node_of(&md), Some(StatKey::of(&md))))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok((inspect(root, rel)?, None)),
+        Err(e) if is_unsafe_open(&e) => Ok((Node::Opaque, None)),
         Err(e) => Err(e).with_context(|| format!("inspecting {}", root.join(rel).display())),
     }
 }
 
 /// The kind of an entry from the `fstat` of its no-follow handle.
-fn node_of(f: &File) -> io::Result<Node> {
-    let md = f.metadata()?;
-    Ok(if md.is_dir() {
+fn node_of(md: &fs::Metadata) -> Node {
+    if md.is_dir() {
         Node::Dir
     } else if md.is_file() {
         Node::File { len: md.len() }
     } else {
         Node::Opaque
-    })
+    }
 }
 
 // Darwin / Linux open(2) flags. Dotlore is Mac-only; Linux values keep
@@ -2201,25 +2217,44 @@ mod tests {
         );
         assert_eq!(fs::read(staging.join("a.md")).unwrap(), b"device B data");
 
-        // With a warm stat cache: the swap is caught at the no-follow open,
-        // before any cached key is trusted, and the entry is dropped.
+        // With a warm stat cache, filled by a compare of equal bytes.
         let td2 = TempDir::new().unwrap();
         let (root2, staging2) = dirs(&td2);
         put(&root2.join("a.md"), "live");
+        put(&staging2.join("a.md"), "live");
         let mut cache = warm_cache();
         let rel = Path::new("a.md");
+        let dst = staging2.join(rel);
+        let walked = Some(StatKey::of(&fs::symlink_metadata(root2.join(rel)).unwrap()));
         assert_eq!(
-            copy_if_changed_cached(&root2, rel, &staging2.join(rel), Some(&mut cache)).unwrap(),
-            Some(true)
+            copy_if_changed_cached(&root2, rel, &dst, walked, Some(&mut cache)).unwrap(),
+            Some(false)
         );
-        assert!(cache.entries.contains_key(rel));
+        let entry = cache.entries[rel];
         replace_with_symlink(&root2.join(rel), &secret);
+
+        // Swapped after the walk took its key: a hit opens and reads
+        // nothing, so staging stays exactly as it was.
         assert_eq!(
-            copy_if_changed_cached(&root2, rel, &staging2.join(rel), Some(&mut cache)).unwrap(),
+            copy_if_changed_cached(&root2, rel, &dst, walked, Some(&mut cache)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"live");
+        // The next pass's walk sees the symlink: skipped, entry dropped.
+        let rep = cached(&root2, &staging2, &["a.md"], &mut cache);
+        assert!(rep.skipped_symlinks.iter().any(|p| p == rel));
+        assert!(!cache.entries.contains_key(rel));
+        assert_eq!(fs::read(&dst).unwrap(), b"live");
+
+        // A miss is caught at the copy's own no-follow open, before any
+        // byte is read, and the entry is dropped.
+        cache.entries.insert(rel.to_path_buf(), entry);
+        assert_eq!(
+            copy_if_changed_cached(&root2, rel, &dst, None, Some(&mut cache)).unwrap(),
             None
         );
         assert!(!cache.entries.contains_key(rel));
-        assert_eq!(fs::read(staging2.join(rel)).unwrap(), b"live");
+        assert_eq!(fs::read(&dst).unwrap(), b"live");
     }
 
     /// A cache that records every key, as if each file were older than the
@@ -2290,6 +2325,8 @@ mod tests {
         let dst = staging.join("a.md");
         let mut cache = warm_cache();
         assert!(cached(&root, &staging, &["a.md"], &mut cache).changed);
+        assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
+        assert!(cache.entries.contains_key(Path::new("a.md")));
 
         fs::write(&dst, "evil").unwrap();
         assert!(cached(&root, &staging, &["a.md"], &mut cache).changed);
@@ -2297,6 +2334,7 @@ mod tests {
 
         // The cache is really consulted: with both keys matching, a hit
         // reads neither file, so a differing staging copy is left alone.
+        assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
         fs::write(&dst, "evil").unwrap();
         cache.entries.get_mut(Path::new("a.md")).unwrap().1 =
             StatKey::of(&fs::symlink_metadata(&dst).unwrap());
@@ -2325,6 +2363,54 @@ mod tests {
         .unwrap();
         assert!(!rep.changed);
         assert!(cache.entries.is_empty());
+    }
+
+    /// The compare path is the only one that fills the cache: equal live and
+    /// staging bytes, both settled, are recorded and report no change.
+    #[test]
+    fn equal_bytes_fill_the_stat_cache_through_the_compare() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("a.md"), "same");
+        put(&staging.join("a.md"), "same");
+        let mut cache = warm_cache();
+        assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
+        assert!(cache.entries.contains_key(Path::new("a.md")));
+    }
+
+    /// A hit is decided from the walk's own `fstat`: the live file is not
+    /// opened again from the root. The replace hook fires once per no-follow
+    /// open of the path, so the walk alone is one fire and the copy's
+    /// from-root chain a second.
+    #[test]
+    fn a_stat_cache_hit_does_not_reopen_the_live_file() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("a.md"), "same");
+        put(&staging.join("a.md"), "same");
+        let mut cache = warm_cache();
+        let opens = Rc::new(Cell::new(0usize));
+        let pass = |cache: &mut StatCache| {
+            let (opens, path) = (opens.clone(), root.join("a.md"));
+            opens.set(0);
+            let rep = with_replace_hook(
+                move |p| {
+                    if p == path.as_path() {
+                        opens.set(opens.get() + 1);
+                    }
+                },
+                || cached(&root, &staging, &["a.md"], cache),
+            );
+            assert!(!rep.changed);
+        };
+        pass(&mut cache);
+        assert_eq!(opens.get(), 2, "a miss opens from the root");
+        assert!(cache.entries.contains_key(Path::new("a.md")));
+        pass(&mut cache);
+        assert_eq!(opens.get(), 1, "a hit must not open from the root");
+        assert!(cache.entries.contains_key(Path::new("a.md")));
     }
 
     /// F4: the delete arm — a clean delete, a drifted path that must survive,
@@ -2794,6 +2880,56 @@ mod tests {
             b"keep-me"
         );
         assert!(!staging_holds(&staging4, SENTINEL));
+
+        // The same rename swap under a warm stat cache. The moved file keeps
+        // its ino and ctime, so the walk's key from the held fd hits: nothing
+        // is opened or read, and staging is left as it was. The next pass's
+        // walk from the root finds the symlink and goes opaque.
+        let td5 = TempDir::new().unwrap();
+        let (root5, staging5) = dirs(&td5);
+        put(&root5.join("docs/sub/deep/a.md"), "keep-me");
+        put(&staging5.join("docs/sub/deep/a.md"), "keep-me");
+        let outside5 = td5.path().join("outside");
+        put(
+            &outside5.join("deep/a.md"),
+            std::str::from_utf8(SENTINEL).unwrap(),
+        );
+        let mut cache = warm_cache();
+        assert!(!cached(&root5, &staging5, &["docs/"], &mut cache).changed);
+        assert!(cache.entries.contains_key(Path::new("docs/sub/deep/a.md")));
+        let moved = td5.path().join("moved");
+        let sub = root5.join("docs/sub");
+        let deep = root5.join("docs/sub/deep");
+        let rep5 = with_replace_hook(
+            move |p| {
+                if p == deep.as_path() && fs::symlink_metadata(&sub).unwrap().is_dir() {
+                    fs::rename(&sub, &moved).unwrap();
+                    symlink(&outside5, &sub).unwrap();
+                }
+            },
+            || cached(&root5, &staging5, &["docs/"], &mut cache),
+        );
+        assert!(!rep5.changed);
+        // A hit keeps the entry; a miss would have dropped it.
+        assert!(cache.entries.contains_key(Path::new("docs/sub/deep/a.md")));
+        assert_eq!(
+            fs::read(staging5.join("docs/sub/deep/a.md")).unwrap(),
+            b"keep-me"
+        );
+        assert!(!staging_holds(&staging5, SENTINEL));
+        let rep6 = cached(&root5, &staging5, &["docs/"], &mut cache);
+        assert!(
+            rep6.skipped_symlinks
+                .iter()
+                .any(|p| p.starts_with("docs/sub")),
+            "the pass after the swap must skip it, got {rep6:?}"
+        );
+        assert!(cache.entries.is_empty());
+        assert_eq!(
+            fs::read(staging5.join("docs/sub/deep/a.md")).unwrap(),
+            b"keep-me"
+        );
+        assert!(!staging_holds(&staging5, SENTINEL));
     }
 
     /// Listing must not follow a symlink planted after `inspect` returned

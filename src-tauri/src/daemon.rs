@@ -29,6 +29,13 @@
 //! inner root that tracks it is not, the vote comes out ignored. It lasts
 //! until the inner root has a staging repo, and [`POLL`] bounds it to 30 s.
 //!
+//! The same callback bumps a per-slug dirty generation ([`DirtyGens`])
+//! before it wakes the daemon. A root whose clean mark recorded the
+//! generations its cycle now reads, and that the watcher fully covers, is
+//! skipped whole, mirror pass included. Every doubt dirties all roots, and
+//! `FULL_SWEEP` drops every mark, so a change FSEvents never reports is
+//! delayed by at most that, never lost.
+//!
 //! The engine lock is never held across a wait, nor across a whole cycle: it
 //! is taken once per root. [`Engine::sync_root`] takes the one home lock
 //! itself and reloads `config.json` (and with it the provider) under that
@@ -38,9 +45,9 @@
 //! the same code — after every cycle the watch set is re-derived from the
 //! refreshed config and the watchers are rebuilt when it moved.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -49,7 +56,7 @@ use anyhow::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::engine::{Engine, RootStatus};
+use crate::engine::{Engine, RootStatus, WatchGen};
 use crate::project::{EntryList, ProjectFile};
 use crate::repo::Repo;
 
@@ -78,6 +85,8 @@ pub type SharedEngine = Arc<Mutex<Engine>>;
 /// swallowing a path the user just started tracking.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct RootFilter {
+    /// The root's slug, so its events dirty its generation.
+    slug: String,
     ignore: String,
     /// `None` is unconstrained (ignore text only). `Some` is the committed
     /// include-list, even when empty — an empty list still has to rebuild
@@ -87,9 +96,81 @@ struct RootFilter {
 
 type Filters = HashMap<PathBuf, RootFilter>;
 
+/// One compiled [`RootFilter`]: canonical root, slug, ignore matcher and
+/// include-list.
+type Matcher = (PathBuf, String, Gitignore, Option<EntryList>);
+
 /// Everything one cycle produces: the per-root statuses, the paths to watch,
-/// and the filters that decide which events under them matter.
-type Cycle = (Result<Vec<(String, RootStatus)>>, Vec<PathBuf>, Filters);
+/// the filters that decide which events under them matter, and the
+/// transport dir events are attributed under.
+type Cycle = (
+    Result<Vec<(String, RootStatus)>>,
+    Vec<PathBuf>,
+    Filters,
+    PathBuf,
+);
+
+/// What one watch event dirtied.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Dirty {
+    /// These slugs, sorted and deduplicated.
+    Slugs(Vec<String>),
+    /// Every root: the event could not be placed, or it touched something
+    /// every root depends on.
+    All,
+}
+
+/// Watcher dirty generations: one per slug plus one for every root. The
+/// watcher callback bumps them before it wakes the daemon, and a root may
+/// skip its cycle whole only while both of its numbers equal the ones its
+/// clean mark recorded. In memory only, created once per [`run`] and never
+/// reset, so a pair a mark recorded can never come back.
+#[derive(Default, Debug)]
+struct DirtyGens {
+    slugs: HashMap<String, u64>,
+    all: u64,
+}
+
+impl DirtyGens {
+    fn bump(&mut self, d: &Dirty) {
+        match d {
+            Dirty::All => self.all += 1,
+            Dirty::Slugs(slugs) => {
+                for slug in slugs {
+                    *self.slugs.entry(slug.clone()).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    fn pair(&self, slug: &str) -> WatchGen {
+        WatchGen {
+            slug: self.slugs.get(slug).copied().unwrap_or(0),
+            all: self.all,
+        }
+    }
+}
+
+type Gens = Arc<Mutex<DirtyGens>>;
+
+/// Bump the all-generation, so no root watcher-skips on a pair read before.
+fn dirty_all(gens: &Gens) {
+    gens.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .bump(&Dirty::All);
+}
+
+/// What the installed watcher covers, for the watcher skip.
+#[derive(Clone, Default, Debug)]
+struct Live {
+    /// The wanted paths it actually watches.
+    paths: Vec<PathBuf>,
+    /// The slugs its callback has a compiled filter for, so their events
+    /// are attributed to them.
+    slugs: HashSet<String>,
+    /// When it was installed; `None` before the first.
+    since: Option<Instant>,
+}
 
 /// Something a UI or a signal handler asks the daemon to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,8 +187,8 @@ pub enum Cmd {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
     /// Something under a watched path changed. Carries no detail on purpose:
-    /// the debounce collapses a burst into one cycle, and a cycle looks at
-    /// every root anyway.
+    /// the debounce collapses a burst into one cycle. Which roots it dirtied
+    /// goes to [`DirtyGens`] before the send.
     Watch,
     Control(Cmd),
 }
@@ -134,7 +215,8 @@ pub fn run(
     mut on_root: impl FnMut(&[(String, RootStatus)]),
 ) {
     let mut watcher: Option<RecommendedWatcher> = None;
-    let mut watching: Vec<PathBuf> = Vec::new();
+    let mut live = Live::default();
+    let gens = Gens::default();
     // Anchors of the two debounce deadlines; `None` means nothing is pending.
     let mut first: Option<Instant> = None;
     let mut last: Option<Instant> = None;
@@ -143,11 +225,19 @@ pub fn run(
     // The `Config` the caller built the engine from may already be stale, so
     // the watch set comes from the cycle rather than the other way round.
     on_cycle(true);
-    let (status, wanted, filters) = cycle(&engine, &mut on_root);
-    rebuild(&tx, &wanted, &filters, &mut watcher, &mut watching);
+    let (status, wanted, filters, base) = cycle(&engine, &mut on_root, &gens, &live);
+    rebuild(
+        &tx,
+        &wanted,
+        &filters,
+        &base,
+        &gens,
+        &mut watcher,
+        &mut live,
+    );
     clear_marks(&engine);
     // The `wanted` set the watcher was last built for. Compared instead of
-    // `watching`, which leaves out unwatchable paths: retrying one of those
+    // `live.paths`, which leaves out unwatchable paths: retrying one of those
     // every cycle must not drop the clean marks every cycle.
     let mut built_for = wanted;
     let mut filtering = filters;
@@ -204,12 +294,20 @@ pub fn run(
             clear_marks(&engine);
         }
         on_cycle(true);
-        let (status, wanted, filters) = cycle(&engine, &mut |_| {});
-        if wanted != watching || filters != filtering {
+        let (status, wanted, filters, base) = cycle(&engine, &mut |_| {}, &gens, &live);
+        if wanted != live.paths || filters != filtering {
             if wanted != built_for || filters != filtering {
                 clear_marks(&engine);
             }
-            rebuild(&tx, &wanted, &filters, &mut watcher, &mut watching);
+            rebuild(
+                &tx,
+                &wanted,
+                &filters,
+                &base,
+                &gens,
+                &mut watcher,
+                &mut live,
+            );
             built_for = wanted;
             filtering = filters;
         }
@@ -237,15 +335,29 @@ fn clear_marks(engine: &SharedEngine) {
 /// waits for at most one root rather than the whole cycle — and the daemon
 /// never waits holding the engine. The first `Err` ends the cycle and is the
 /// status, as it is for [`Engine::sync_all`].
-fn cycle(engine: &SharedEngine, on_root: &mut impl FnMut(&[(String, RootStatus)])) -> Cycle {
+///
+/// Each root's watcher generations are read right before its sync, so an
+/// event that lands during it moves them past what its mark records.
+fn cycle(
+    engine: &SharedEngine,
+    on_root: &mut impl FnMut(&[(String, RootStatus)]),
+    gens: &Gens,
+    live: &Live,
+) -> Cycle {
     // A panic elsewhere cannot leave the engine half-written: every entry
     // point reloads config from disk under the home lock, so there is no
     // in-memory invariant a poisoned lock would be protecting.
     let lock = || engine.lock().unwrap_or_else(PoisonError::into_inner);
     // Its own statement, so the guard is dropped before the roots loop.
     // Settings are best-effort: a failure here must not stop root sync.
-    if let Err(e) = lock().sync_settings() {
-        eprintln!("dotlore: settings sync: {e:#}");
+    // Changed or unknown settings may change what any root mirrors.
+    match lock().sync_settings() {
+        Ok(false) => {}
+        Ok(true) => dirty_all(gens),
+        Err(e) => {
+            eprintln!("dotlore: settings sync: {e:#}");
+            dirty_all(gens);
+        }
     }
     // Bound first: a guard temporary would live to the end of the statement
     // and deadlock the per-root `lock()` below.
@@ -255,10 +367,14 @@ fn cycle(engine: &SharedEngine, on_root: &mut impl FnMut(&[(String, RootStatus)]
         for slug in slugs {
             let mut e = lock();
             // A UI command may have removed the root between two guards.
-            if !e.cfg.roots.iter().any(|r| r.slug == slug) {
+            let Some(root) = e.cfg.roots.iter().find(|r| r.slug == slug) else {
                 continue;
-            }
-            let status = e.sync_root(&slug)?;
+            };
+            let watch = {
+                let gens = gens.lock().unwrap_or_else(PoisonError::into_inner);
+                watch_pair(&gens, live, &slug, &root.path, &e.cloud.base)
+            };
+            let status = e.sync_root_watched(&slug, watch)?;
             drop(e);
             out.push((slug, status));
             on_root(&out);
@@ -269,7 +385,26 @@ fn cycle(engine: &SharedEngine, on_root: &mut impl FnMut(&[(String, RootStatus)]
     let e = lock();
     let wanted = wanted_paths(&e);
     let filters = watch_filters(&e);
-    (status, wanted, filters)
+    (status, wanted, filters, e.cloud.base.clone())
+}
+
+/// The generations to hand a root's cycle, or `None` when the watcher does
+/// not fully cover it: its own path and the transport dir must both be
+/// watched (a skip also skips the cloud listing), its filter compiled, and
+/// the watcher past the first [`QUIET`] after its install, while a fresh
+/// stream may still be dropping events.
+fn watch_pair(
+    gens: &DirtyGens,
+    live: &Live,
+    slug: &str,
+    root: &Path,
+    base: &Path,
+) -> Option<WatchGen> {
+    let covered = live.since.is_some_and(|t| t.elapsed() >= QUIET)
+        && live.paths.iter().any(|p| p == root)
+        && live.paths.iter().any(|p| p == base)
+        && live.slugs.contains(slug);
+    covered.then(|| gens.pair(slug))
 }
 
 /// The ignore text that decides which events under each tracked root matter.
@@ -311,6 +446,7 @@ fn watch_filters(e: &Engine) -> Filters {
         out.insert(
             canon,
             RootFilter {
+                slug: r.slug.clone(),
                 ignore: repo.ignore_text(&e.home_dir),
                 tracked: Some(file),
             },
@@ -342,26 +478,45 @@ fn wanted_paths(e: &Engine) -> Vec<PathBuf> {
 ///
 /// In that order: the two overlap for an instant, which costs duplicate events
 /// the debounce collapses, where the reverse would leave a window with nothing
-/// watching. A path that cannot be watched is left out of `watching` rather
+/// watching. A path that cannot be watched is left out of `live.paths` rather
 /// than reported — the root's own `RootMissing` status already says it — and
 /// is retried next cycle because the sets then differ.
+///
+/// The callback bumps `gens` for every event it lets through. Every rebuild
+/// also dirties all: a fresh stream drops events for a moment, so no pair
+/// read before it may still be trusted.
 fn rebuild(
     tx: &Sender<Event>,
     wanted: &[PathBuf],
     filters: &Filters,
+    base: &Path,
+    gens: &Gens,
     watcher: &mut Option<RecommendedWatcher>,
-    watching: &mut Vec<PathBuf>,
+    live: &mut Live,
 ) {
     let matchers = build_matchers(filters);
+    let slugs: HashSet<String> = matchers.iter().map(|m| m.1.clone()).collect();
+    // FSEvents reports `/private/var/...` where the config may hold `/var/...`.
+    let mut bases = vec![base.to_path_buf()];
+    bases.extend(base.canonicalize().ok().filter(|c| c != base));
     let sender = tx.clone();
+    let dirty = Arc::clone(gens);
     let made = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if !significant(&matchers, &res) {
+        let Some(d) = dirty_for(&matchers, &bases, &res) else {
             return;
-        }
+        };
+        dirty
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bump(&d);
         let _ = sender.send(Event::Watch);
     });
     let Ok(mut w) = made else {
-        // No watcher at all: the poll still drives the daemon.
+        // No new watcher: the old one (if any) keeps waking the daemon, but
+        // its filters are stale, so nothing counts as covered and the next
+        // cycle tries again.
+        *live = Live::default();
+        dirty_all(gens);
         return;
     };
     let mut ok = Vec::new();
@@ -371,14 +526,19 @@ fn rebuild(
         }
     }
     *watcher = Some(w);
-    *watching = ok;
+    *live = Live {
+        paths: ok,
+        slugs,
+        since: Some(Instant::now()),
+    };
+    dirty_all(gens);
 }
 
 /// Compile each root's ignore text once per watcher, not once per event.
 ///
 /// A text the matcher rejects drops that root from the list, which leaves it
 /// unfiltered.
-fn build_matchers(filters: &Filters) -> Vec<(PathBuf, Gitignore, Option<EntryList>)> {
+fn build_matchers(filters: &Filters) -> Vec<Matcher> {
     let mut out = Vec::new();
     for (root, filter) in filters {
         let mut b = GitignoreBuilder::new(root);
@@ -390,6 +550,7 @@ fn build_matchers(filters: &Filters) -> Vec<(PathBuf, Gitignore, Option<EntryLis
         };
         out.push((
             root.clone(),
+            filter.slug.clone(),
             gi,
             filter.tracked.as_ref().map(ProjectFile::tracked),
         ));
@@ -397,24 +558,66 @@ fn build_matchers(filters: &Filters) -> Vec<(PathBuf, Gitignore, Option<EntryLis
     out
 }
 
-/// Whether an event is worth a cycle.
+/// Whether an event is worth a cycle (`Some`), and which roots it dirties.
 ///
-/// Every failure mode answers yes: a watcher error, a rescan, an event with no
-/// paths, a path under no tracked root. Only an event whose paths are *all*
-/// ignored by every tracked root that contains them is dropped.
-fn significant(
-    matchers: &[(PathBuf, Gitignore, Option<EntryList>)],
+/// Every failure mode answers yes, for every root: a watcher error, a rescan,
+/// an event with no paths, a path under no tracked root and outside the
+/// transport dir. Only an event whose paths are *all* ignored by every
+/// tracked root that contains them is dropped. A path that counts dirties
+/// every root containing it (a nested root marks both) and, under
+/// `<base>/<slug>/`, that slug; `<base>/_settings/` and anything else the
+/// transport dir holds dirty all.
+fn dirty_for(
+    matchers: &[Matcher],
+    bases: &[PathBuf],
     res: &notify::Result<notify::Event>,
-) -> bool {
+) -> Option<Dirty> {
     let Ok(ev) = res else {
         // Errors and overflows are events too: something changed, or the
         // watcher lost track of what did. Either way, cycle.
-        return true;
+        return Some(Dirty::All);
     };
     if ev.need_rescan() || ev.paths.is_empty() {
-        return true;
+        return Some(Dirty::All);
     }
-    ev.paths.iter().any(|p| !ignored(matchers, p))
+    let mut slugs = Vec::new();
+    let mut counts = false;
+    for p in &ev.paths {
+        if ignored(matchers, p) {
+            continue;
+        }
+        counts = true;
+        let Some(owners) = owners(matchers, bases, p) else {
+            return Some(Dirty::All);
+        };
+        slugs.extend(owners);
+    }
+    slugs.sort();
+    slugs.dedup();
+    counts.then_some(Dirty::Slugs(slugs))
+}
+
+/// The slugs a counted path belongs to, or `None` when it cannot be placed
+/// on a slug at all.
+fn owners(matchers: &[Matcher], bases: &[PathBuf], p: &Path) -> Option<Vec<String>> {
+    let mut out: Vec<String> = matchers
+        .iter()
+        .filter(|(root, ..)| p.starts_with(root))
+        .map(|(_, slug, ..)| slug.clone())
+        .collect();
+    for base in bases {
+        let Ok(rel) = p.strip_prefix(base) else {
+            continue;
+        };
+        // The dir itself, `_settings`, and any name no slug can have (a
+        // provider that changed its case would otherwise dirty nothing).
+        let Some(Component::Normal(name)) = rel.components().next() else {
+            return None;
+        };
+        let name = name.to_str().filter(|n| crate::repo::valid_slug(n))?;
+        out.push(name.to_string());
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Whether *every* tracked root containing `p` ignores it.
@@ -424,13 +627,13 @@ fn significant(
 /// path says nothing about whether the other mirrors it. A path no root
 /// contains is not ignored — the transport dir reaches this and must always
 /// count.
-fn ignored(matchers: &[(PathBuf, Gitignore, Option<EntryList>)], p: &Path) -> bool {
+fn ignored(matchers: &[Matcher], p: &Path) -> bool {
     // A deleted path has no type left to read, and the answer can differ by
     // type (`!/agents/` re-includes a directory but not a file), so an unknown
     // type is ignored only when both answers agree.
     let dir = fs::symlink_metadata(p).map(|md| md.is_dir());
     let mut contained = false;
-    for (root, gi, include) in matchers {
+    for (root, _, gi, include) in matchers {
         let Ok(rel) = p.strip_prefix(root) else {
             continue;
         };
@@ -725,8 +928,20 @@ mod tests {
             )
             .unwrap();
 
-        cycle(&engine, &mut |_| {}).0.unwrap();
+        let gens = Gens::default();
+        cycle(&engine, &mut |_| {}, &gens, &Live::default())
+            .0
+            .unwrap();
         assert_eq!(Config::load(home.path()).unwrap().max_file_mb, Some(7));
+        // Imported settings change what every root mirrors.
+        assert_eq!(gens.lock().unwrap().all, 1, "no root may watcher-skip");
+
+        // A settings sync that fails may have missed a change: same answer.
+        let mut cfg = Config::load(home.path()).unwrap();
+        cfg.provider_dir = None;
+        cfg.save(home.path()).unwrap();
+        let _ = cycle(&engine, &mut |_| {}, &gens, &Live::default());
+        assert_eq!(gens.lock().unwrap().all, 2, "an Err also dirties all");
     }
 
     #[test]
@@ -777,7 +992,9 @@ mod tests {
         // The failure is real: the republish cannot create its dir.
         assert!(engine.lock().unwrap().sync_settings().is_err());
 
-        let status = cycle(&engine, &mut |_| {}).0.unwrap();
+        let status = cycle(&engine, &mut |_| {}, &Gens::default(), &Live::default())
+            .0
+            .unwrap();
         assert_eq!(status, vec![("a".to_string(), RootStatus::Synced)]);
     }
 
@@ -830,7 +1047,7 @@ mod tests {
             "the cycle did not survive the provider switch"
         );
 
-        // The watcher clause of the same regression bullet: `watching` is
+        // The watcher clause of the same regression bullet: `live` is
         // local to `run`, so the only way to observe that the rebuild after
         // the transition actually installed a watcher on the newly registered
         // root is to make the filesystem produce the event. A subdirectory,
@@ -916,14 +1133,265 @@ mod tests {
         );
     }
 
-    fn matcher(root: &str, text: &str) -> Vec<(PathBuf, Gitignore, Option<EntryList>)> {
+    /// The same skip under a real watcher: `rebuild` must produce a coverage
+    /// the engine accepts, and a real FSEvents event for a tracked file must
+    /// end it. `Event::Watch` sent by hand wakes a cycle but bumps nothing.
+    #[test]
+    fn a_real_watcher_lets_an_idle_root_skip_and_its_edit_ends_the_skip() {
+        let home = TempDir::new().unwrap();
+        let provider = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let live_file = root.path().join("CLAUDE.md");
+        fs::write(&live_file, b"one\n").unwrap();
+        let engine = engine_at(home.path(), provider.path());
+        engine
+            .lock()
+            .unwrap()
+            .add_root(root.path(), Some("a"))
+            .unwrap();
+        let (tx, srx, h) = start(&engine);
+        settle(&srx);
+        let nudge_until_skipped = || {
+            (0..4).any(|_| {
+                tx.send(Event::Watch).unwrap();
+                srx.recv_timeout(Duration::from_secs(10))
+                    .expect("no cycle after a nudge")
+                    .unwrap();
+                engine.lock().unwrap().last_cycle_watch_skipped("a")
+            })
+        };
+
+        assert!(nudge_until_skipped(), "an idle covered root never skipped");
+        fs::write(&live_file, b"two\n").unwrap();
+        srx.recv_timeout(Duration::from_secs(6))
+            .expect("a tracked edit did not wake the daemon")
+            .unwrap();
+        settle(&srx);
+        assert_eq!(
+            fs::read(home.path().join("repos/a/CLAUDE.md")).unwrap(),
+            b"two\n",
+            "the edit's cycle was skipped"
+        );
+        // The publish echo moved the generation once more; the cycle that
+        // ran on it records it, so the skip comes back.
+        assert!(nudge_until_skipped(), "the skip did not come back");
+
+        quit(&tx, h);
+    }
+
+    fn matcher(root: &str, text: &str) -> Vec<Matcher> {
         build_matchers(&Filters::from([(
             PathBuf::from(root),
             RootFilter {
+                slug: root.to_string(),
                 ignore: text.to_string(),
                 tracked: None,
             },
         )]))
+    }
+
+    /// The watcher skip trusts these generations, so every event the
+    /// mapping cannot place on a slug must dirty every root.
+    #[test]
+    fn a_watch_event_dirties_its_slugs_and_any_doubt_dirties_all() {
+        let m = build_matchers(&Filters::from([
+            (
+                PathBuf::from("/r"),
+                RootFilter {
+                    slug: "outer".into(),
+                    ignore: String::new(),
+                    tracked: None,
+                },
+            ),
+            (
+                PathBuf::from("/r/in"),
+                RootFilter {
+                    slug: "inner".into(),
+                    ignore: String::new(),
+                    tracked: None,
+                },
+            ),
+        ]));
+        let bases = [PathBuf::from("/cloud/dotlore")];
+        let ev = |paths: &[&str]| -> notify::Result<notify::Event> {
+            Ok(paths
+                .iter()
+                .fold(notify::Event::new(notify::EventKind::Any), |e, p| {
+                    e.add_path(PathBuf::from(p))
+                }))
+        };
+        let slugs = |s: &[&str]| Some(Dirty::Slugs(s.iter().map(|s| s.to_string()).collect()));
+        let rescan = Ok(notify::Event::new(notify::EventKind::Any)
+            .add_path(PathBuf::from("/r/a.md"))
+            .set_flag(notify::event::Flag::Rescan));
+        let table = [
+            ("root path", ev(&["/r/CLAUDE.md"]), slugs(&["outer"])),
+            (
+                "nested root",
+                ev(&["/r/in/a.md"]),
+                slugs(&["inner", "outer"]),
+            ),
+            (
+                "cloud slug path",
+                ev(&["/cloud/dotlore/s/devices/d/1.bundle"]),
+                slugs(&["s"]),
+            ),
+            (
+                "settings",
+                ev(&["/cloud/dotlore/_settings/d/1.json"]),
+                Some(Dirty::All),
+            ),
+            (
+                "the transport dir",
+                ev(&["/cloud/dotlore"]),
+                Some(Dirty::All),
+            ),
+            (
+                "not a slug name",
+                ev(&["/cloud/dotlore/Proj/devices/d/1.bundle"]),
+                Some(Dirty::All),
+            ),
+            ("rescan", rescan, Some(Dirty::All)),
+            (
+                "watcher error",
+                Err(notify::Error::generic("lost")),
+                Some(Dirty::All),
+            ),
+            ("empty paths", ev(&[]), Some(Dirty::All)),
+            ("unknown path", ev(&["/elsewhere/x.md"]), Some(Dirty::All)),
+            (
+                "unknown beside a root path",
+                ev(&["/r/a.md", "/elsewhere/x.md"]),
+                Some(Dirty::All),
+            ),
+            ("ignored", ev(&["/r/.git/index"]), None),
+            (
+                "ignored beside a cloud path",
+                ev(&["/r/.git/index", "/cloud/dotlore/s/x"]),
+                slugs(&["s"]),
+            ),
+        ];
+        for (what, res, want) in table {
+            assert_eq!(dirty_for(&m, &bases, &res), want, "{what}");
+        }
+    }
+
+    /// Missed-change guards for the watcher skip, through the daemon's own
+    /// cycle with a hand-built watch state, so no FSEvents timing is
+    /// involved: a covered idle root is skipped whole, a moved generation
+    /// (including one bumped after the read, mid-cycle) runs it fully and
+    /// captures the edit, and a root the watcher does not fully cover is
+    /// never watcher-skipped.
+    #[test]
+    fn a_watcher_skip_trusts_the_generations_until_one_moves() {
+        let home = TempDir::new().unwrap();
+        let provider = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let live_file = root.path().join("CLAUDE.md");
+        fs::write(&live_file, b"one\n").unwrap();
+        let engine = engine_at(home.path(), provider.path());
+        engine
+            .lock()
+            .unwrap()
+            .add_root(root.path(), Some("a"))
+            .unwrap();
+        // As `wanted_paths` lists them: the config's forms.
+        let (root_path, base) = {
+            let e = engine.lock().unwrap();
+            (e.cfg.roots[0].path.clone(), e.cloud.base.clone())
+        };
+        let gens = Gens::default();
+        let covered = Live {
+            paths: vec![root_path.clone(), base.clone()],
+            slugs: HashSet::from(["a".to_string()]),
+            since: Instant::now().checked_sub(QUIET),
+        };
+        let run = |live: &Live, on_root: &mut dyn FnMut()| {
+            let status = cycle(&engine, &mut |_| on_root(), &gens, live).0.unwrap();
+            assert_eq!(status, vec![("a".to_string(), RootStatus::Synced)]);
+            engine.lock().unwrap().last_cycle_watch_skipped("a")
+        };
+        let staged = || fs::read(home.path().join("repos/a/CLAUDE.md")).unwrap();
+        let bump = |d: Dirty| gens.lock().unwrap().bump(&d);
+
+        assert!(!run(&covered, &mut || {}), "no mark yet");
+        assert!(run(&covered, &mut || {}), "a covered idle root skips");
+
+        // An edit whose event has not come in yet is not seen: the skip
+        // really does trust the generations.
+        fs::write(&live_file, b"two\n").unwrap();
+        assert!(run(&covered, &mut || {}));
+        assert_eq!(staged(), b"one\n");
+        bump(Dirty::Slugs(vec!["a".into()]));
+        assert!(!run(&covered, &mut || {}), "a moved generation");
+        assert_eq!(staged(), b"two\n", "the full cycle captured the edit");
+
+        // An edit and its event landing during a cycle, after the read: that
+        // cycle recorded the generation it read, so the next one runs fully.
+        assert!(run(&covered, &mut || {
+            fs::write(&live_file, b"three\n").unwrap();
+            bump(Dirty::Slugs(vec!["a".into()]));
+        }));
+        assert_eq!(staged(), b"two\n");
+        assert!(!run(&covered, &mut || {}), "bumped after the read");
+        assert_eq!(staged(), b"three\n");
+
+        assert!(run(&covered, &mut || {}));
+        bump(Dirty::All);
+        assert!(!run(&covered, &mut || {}), "the all-generation moved");
+
+        let uncovered = [
+            (
+                "root not watched",
+                Live {
+                    paths: vec![base.clone()],
+                    ..covered.clone()
+                },
+            ),
+            (
+                "transport dir not watched",
+                Live {
+                    paths: vec![root_path.clone()],
+                    ..covered.clone()
+                },
+            ),
+            (
+                "no filter compiled for the slug",
+                Live {
+                    slugs: HashSet::new(),
+                    ..covered.clone()
+                },
+            ),
+            (
+                // Far ahead, so it stays inside the settle window however
+                // long the cycles before it take.
+                "watcher just installed",
+                Live {
+                    since: Some(Instant::now() + Duration::from_secs(3600)),
+                    ..covered.clone()
+                },
+            ),
+            (
+                "no watcher yet",
+                Live {
+                    since: None,
+                    ..covered.clone()
+                },
+            ),
+        ];
+        for (i, (what, live)) in uncovered.into_iter().enumerate() {
+            assert!(run(&covered, &mut || {}), "{what}: idle and covered");
+            for _ in 0..2 {
+                assert!(!run(&live, &mut || {}), "{what} was watcher-skipped");
+            }
+            let body = format!("edit {i}\n");
+            fs::write(&live_file, &body).unwrap();
+            assert!(!run(&live, &mut || {}), "{what} was watcher-skipped");
+            assert_eq!(staged(), body.as_bytes(), "{what} missed the edit");
+            // The mark it left holds no pair, so covered again is a full
+            // cycle before any skip.
+            assert!(!run(&covered, &mut || {}), "{what}: left a pair");
+        }
     }
 
     /// Nothing refuses a tracked root inside another tracked root — only
