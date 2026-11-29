@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::{valid_device, Cloud, Listing};
+use crate::cloud::{self, valid_device, Cloud, Listing};
 use crate::git::Git;
 use crate::mirror::{self, FileState, Snapshot, Status};
 use crate::project::{self, EntryList, Limits, ProjectFile, SensitiveMatcher};
@@ -381,6 +381,14 @@ impl Repo {
                 self.limits,
                 guard.as_ref(),
             ),
+        }
+    }
+
+    /// Ask iCloud to bring back the evicted live file `rel`. Best effort; an
+    /// unsafe `rel` maps to no live path and is not asked for.
+    pub fn request_download(&self, rel: &Path) {
+        if let Ok(live) = self.live_path(rel) {
+            cloud::download_stub(&live);
         }
     }
 
@@ -1101,6 +1109,7 @@ impl Repo {
             resolve_index,
             j: journal,
             blocked: Vec::new(),
+            evicted: Vec::new(),
             wrote_trash: false,
         }
     }
@@ -1221,6 +1230,12 @@ pub struct Transaction {
     /// not clear on their own. Not journalled: it is re-derived from the
     /// filesystem and the target on every pass.
     blocked: Vec<PathBuf>,
+    /// The subset of the last [`Transaction::apply`] pass's skips whose live
+    /// file macOS evicted to an iCloud placeholder. Not journalled, like
+    /// `blocked`. They clear once the file is back or the placeholder is
+    /// gone; a placeholder that never resolves needs the user, so the engine
+    /// names them.
+    evicted: Vec<PathBuf>,
     /// Set when an [`Transaction::apply`] pass on this handle displaced a live
     /// file into the trash, including the pass [`Transaction::resume`] runs
     /// and a pass that fails part-way, or when its reconcile capture kept a
@@ -1255,6 +1270,12 @@ impl Transaction {
     /// the ones a human has to clear.
     pub fn blocked(&self) -> &[PathBuf] {
         &self.blocked
+    }
+
+    /// Paths the last [`Transaction::apply`] skipped because their live file
+    /// is evicted to an iCloud placeholder `.<name>.icloud`.
+    pub fn evicted(&self) -> &[PathBuf] {
+        &self.evicted
     }
 
     /// Whether an [`Transaction::apply`] pass displaced a live file into the
@@ -1318,6 +1339,7 @@ impl Transaction {
             let mut skipped = Vec::new();
             let mut drifted = false;
             self.blocked.clear();
+            self.evicted.clear();
             // One `ls-tree` plus one `git show` per path, hoisted: the
             // expectations cannot change during a pass, and per-path they made
             // a bootstrap Link of a large root an O(n²) tree read. Recomputed
@@ -1357,6 +1379,15 @@ impl Transaction {
                     skipped.push(rel);
                     continue;
                 };
+                if current.is_none() && mirror::evicted_at(&live) {
+                    // Evicted by macOS, its bytes still in iCloud: no write
+                    // beside the placeholder, and no acknowledged delete
+                    // that its return would undo. Not blocked: the engine
+                    // asks for it back, and the journal retries next cycle.
+                    self.evicted.push(rel.clone());
+                    skipped.push(rel);
+                    continue;
+                }
 
                 if current == desired {
                     // Including after a crash between the write and its

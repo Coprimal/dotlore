@@ -50,6 +50,9 @@ pub struct MirrorReport {
     /// Regular files over `Limits.max_file_bytes`. They are opaque: not
     /// copied, and not pruned from staging.
     pub skipped_too_large: Vec<(PathBuf, u64)>,
+    /// Wanted files macOS evicted to an iCloud placeholder `.<name>.icloud`.
+    /// Opaque like too-large files: staging keeps its copy, never prunes it.
+    pub evicted: Vec<PathBuf>,
 }
 
 /// Keeps sensitive files out of capture when a project `!` line re-included
@@ -228,6 +231,12 @@ fn mirror_root(
         &mut report,
     )?;
     want.retain(|rel, _| !guard.is_some_and(|g| g.blocks(rel)));
+    // An evicted file is opaque: staging keeps its copy. A guarded one is
+    // not wanted at all, so staging drops it as it would the live file.
+    report
+        .evicted
+        .retain(|rel| !guard.is_some_and(|g| g.blocks(rel)));
+    opaque.extend(report.evicted.iter().cloned());
 
     fs::create_dir_all(staging)?;
     let keep: HashSet<&Path> = want.keys().map(PathBuf::as_path).collect();
@@ -298,6 +307,12 @@ pub fn apply_to_root(
             }
         };
 
+        // Evicted by macOS: its bytes are still in iCloud, so neither a
+        // write beside the placeholder nor a delete is ours to make yet.
+        if current.is_none() && evicted_at(&target) {
+            skipped.push(rel.clone());
+            continue;
+        }
         if &current != expected {
             skipped.push(rel.clone());
             continue;
@@ -612,6 +627,16 @@ fn walk(
         }
         Some(Ok(listed)) => listed,
     };
+    // A placeholder is staging-private and skipped below; the file it stands
+    // for is not in the listing at all.
+    for raw in &names {
+        if let Some(stub) = raw.to_str() {
+            if let Some(inner) = crate::project::icloud_placeholder(stub) {
+                let stub = rel.join(stub);
+                note_evicted(root, &dir, &stub, &rel.join(inner), entries, ignore, report)?;
+            }
+        }
+    }
     for raw in names {
         let name = match raw.into_string() {
             Ok(n) => n,
@@ -669,6 +694,36 @@ fn walk(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Record `rel`, whose iCloud placeholder `stub` sits in the open directory
+/// `dir`, as evicted when it is absent and the walk would want it as a file.
+/// Its bytes are still in iCloud: an absent file here is not a deletion.
+/// Only a regular-file placeholder counts, as in [`evicted_at`]: a symlink
+/// or a directory with that name is not one.
+fn note_evicted(
+    root: &Path,
+    dir: &File,
+    stub: &Path,
+    rel: &Path,
+    entries: &EntryList,
+    ignore: &Gitignore,
+    report: &mut MirrorReport,
+) -> Result<()> {
+    let name = rel.file_name().unwrap_or_default().to_string_lossy();
+    if protected_name(&name)
+        || name == ".DS_Store"
+        || !entries.contains_rel(rel)
+        || expects_dir(entries, rel)
+        || ignore.matched_path_or_any_parents(rel, false).is_ignore()
+        || !matches!(inspect_at(root, dir, stub)?.0, Node::File { .. })
+    {
+        return Ok(());
+    }
+    if matches!(inspect_at(root, dir, rel)?.0, Node::Missing) {
+        report.evicted.push(rel.to_path_buf());
     }
     Ok(())
 }
@@ -1269,6 +1324,19 @@ fn current_state(path: &Path) -> Result<Option<Option<FileState>>> {
         }))),
         Ok(_) => Ok(None),
     }
+}
+
+/// True when an iCloud placeholder `.<name>.icloud` (a regular file) sits
+/// beside `target`. The caller has already found `target` itself absent:
+/// macOS evicted it, and its bytes are still in iCloud.
+pub(crate) fn evicted_at(target: &Path) -> bool {
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return false;
+    };
+    let mut stub = OsString::from(".");
+    stub.push(name);
+    stub.push(".icloud");
+    fs::symlink_metadata(dir.join(stub)).is_ok_and(|md| md.is_file())
 }
 
 /// True when `target`, the tracked root itself, or any directory between
@@ -3078,6 +3146,36 @@ mod tests {
         to_staging(&root, &staging, &["docs/", "keep.md"], "");
         assert!(!staging.join("docs/a.md").exists());
         assert_eq!(fs::read(staging.join("keep.md")).unwrap(), b"keep");
+    }
+
+    /// macOS "Optimize Mac Storage" swaps a tracked file for `.x.md.icloud`:
+    /// that is not a deletion, and the placeholder is not a file to track.
+    #[test]
+    fn an_evicted_file_keeps_its_staging_copy_and_its_placeholder_is_not_tracked() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("docs/x.md"), "original");
+        put(&root.join("docs/y.md"), "gone");
+        to_staging(&root, &staging, &["docs/"], "");
+
+        fs::remove_file(root.join("docs/x.md")).unwrap();
+        put(&root.join("docs/.x.md.icloud"), "stub");
+        let rep = to_staging(&root, &staging, &["docs/"], "");
+
+        assert_eq!(fs::read(staging.join("docs/x.md")).unwrap(), b"original");
+        assert!(!staging.join("docs/.x.md.icloud").exists());
+        assert_eq!(rep.evicted, vec![PathBuf::from("docs/x.md")]);
+        assert!(!rep.changed);
+
+        // Only a regular file is a placeholder: beside a symlink of that
+        // name, a missing file is an ordinary deletion.
+        fs::remove_file(root.join("docs/y.md")).unwrap();
+        std::os::unix::fs::symlink("x.md", root.join("docs/.y.md.icloud")).unwrap();
+        let rep = to_staging(&root, &staging, &["docs/"], "");
+
+        assert_eq!(rep.evicted, vec![PathBuf::from("docs/x.md")]);
+        assert!(!staging.join("docs/y.md").exists());
+        assert!(rep.changed);
     }
 
     #[test]

@@ -649,6 +649,10 @@ fn accept_pattern(root: &Path, pattern: &str, ignore: &Gitignore) -> Result<Opti
 ///
 /// Does not include `.DS_Store`: `delete_stale` must still prune a stray
 /// Finder file from the worktree. The daemon adds that name itself.
+///
+/// An iCloud placeholder `.<name>.icloud` is one: it stands for a file macOS
+/// evicted, carries none of its bytes, and tracking it would publish the
+/// placeholder in place of the file.
 pub fn staging_private(name: &str) -> bool {
     name == ".git"
         || name == IGNORE_FILE
@@ -656,6 +660,30 @@ pub fn staging_private(name: &str) -> bool {
         || name == PROJECT_FILE
         || name.contains(".conflict-")
         || name.ends_with(".dotlore-tmp")
+        || icloud_placeholder(name).is_some()
+}
+
+/// A single plain path component: joining it onto a base can neither escape
+/// the base nor (for an absolute string) replace it.
+pub(crate) fn plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\0')
+        && Path::new(s).components().count() == 1
+}
+
+/// The `<name>` of an iCloud dataless stub `.<name>.icloud`, unchecked: a
+/// caller that builds a path from it must pass it through `plain_name`.
+pub(crate) fn stub_inner(name: &str) -> Option<&str> {
+    name.strip_prefix('.')?.strip_suffix(".icloud")
+}
+
+/// The evicted file's name when `name` is an iCloud placeholder
+/// `.<name>.icloud` whose `<name>` is a single plain component.
+pub(crate) fn icloud_placeholder(name: &str) -> Option<&str> {
+    stub_inner(name).filter(|inner| plain_name(inner))
 }
 
 /// Whether an include-list key is live or a merge tombstone.

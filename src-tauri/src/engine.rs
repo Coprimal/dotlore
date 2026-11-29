@@ -20,7 +20,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,12 @@ use crate::repo::{
 };
 use crate::settings;
 use crate::trash;
+
+/// How long one evicted live file waits before `brctl download` is asked
+/// for it again. Every poll re-walks a root with an evicted file, and a
+/// placeholder that never resolves would otherwise cost one process spawn
+/// per file per poll.
+const BRCTL_RETRY: Duration = Duration::from_secs(600);
 
 /// Where one tracked root stands after a cycle.
 ///
@@ -381,6 +388,7 @@ struct CycleFacts {
     main: Option<String>,
     skipped_too_large: Vec<(PathBuf, u64)>,
     skipped_symlinks: Vec<PathBuf>,
+    evicted: Vec<PathBuf>,
     /// The live capture ran and succeeded this cycle.
     captured: bool,
     /// The cycle skipped all git work on its root's clean mark; the fields
@@ -421,9 +429,10 @@ struct CleanMark {
     /// Taken after the cycle's last git write and its publish (C3).
     staging: repo::Fingerprint,
     settings: SettingsPrint,
-    /// Both sorted: the mirror walk pushes them in no fixed order (C5).
+    /// All sorted: the mirror walk pushes them in no fixed order (C5).
     skipped_too_large: Vec<(PathBuf, u64)>,
     skipped_symlinks: Vec<PathBuf>,
+    evicted: Vec<PathBuf>,
     /// The slug's whole [`Cloud::bundle_listing`] (C9), taken after the
     /// publish. A superset of this device's own presence: with no own bundle
     /// yet, `publish` decides on the peers' bundles, so they count too.
@@ -448,10 +457,11 @@ struct Observed {
     /// Taken after the mirror pass.
     staging: repo::Fingerprint,
     settings: SettingsPrint,
-    /// The mirror pass's report; both lists sorted.
+    /// The mirror pass's report; all lists sorted.
     changed: bool,
     skipped_too_large: Vec<(PathBuf, u64)>,
     skipped_symlinks: Vec<PathBuf>,
+    evicted: Vec<PathBuf>,
     listing: cloud::Listing,
     /// [`Repo::consumed_covers`] on the full listing: C1 and C2 at once,
     /// since it counts other-device stubs as bundles.
@@ -476,6 +486,7 @@ fn can_skip(mark: Option<&CleanMark>, seen: &Observed) -> bool {
         && !seen.changed
         && seen.skipped_too_large == mark.skipped_too_large
         && seen.skipped_symlinks == mark.skipped_symlinks
+        && seen.evicted == mark.evicted
         // C6
         && seen.settings == mark.settings
         // C9: the cloud listing is unchanged and still has the manifest, so
@@ -509,6 +520,7 @@ fn skip_on(mark: &CleanMark, facts: &mut CycleFacts) -> RootStatus {
     facts.main = mark.main.clone();
     facts.skipped_too_large = mark.skipped_too_large.clone();
     facts.skipped_symlinks = mark.skipped_symlinks.clone();
+    facts.evicted = mark.evicted.clone();
     facts.captured = true;
     facts.skipped = true;
     mark.status.clone()
@@ -546,6 +558,10 @@ pub struct Engine {
     /// [`Engine::clear_marks`], a remove, a recover, a wipe, any other cycle
     /// of the slug, and when the print differs.
     stat_caches: std::collections::HashMap<String, (SettingsPrint, mirror::StatCache)>,
+    /// When `brctl download` was last asked for each evicted live file, by
+    /// `(slug, rel)`; see [`Engine::ask_icloud`]. In memory only. A `Mutex`
+    /// because the cycle holds `&self`, as with `trash_written`.
+    icloud_asks: Mutex<std::collections::HashMap<(String, PathBuf), Instant>>,
 }
 
 impl Engine {
@@ -567,6 +583,7 @@ impl Engine {
             stuck_cycles: 0,
             marks: std::collections::HashMap::new(),
             stat_caches: std::collections::HashMap::new(),
+            icloud_asks: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -2358,7 +2375,9 @@ impl Engine {
             Some(mut mark) if facts.skipped => {
                 mark.skipped = true;
                 mark.watch_skipped = facts.watch_skipped;
-                mark.watch = watch;
+                // Same rule as `mark_clean`: a root with an evicted file keeps
+                // running its mirror pass, so `ask_icloud` keeps asking.
+                mark.watch = watch.filter(|_| mark.evicted.is_empty());
                 self.marks.insert(slug.to_string(), mark);
             }
             _ => self.mark_clean(cloud, &root, &status, facts, watch),
@@ -2395,6 +2414,7 @@ impl Engine {
         }
         // C1, C2: an unconsumed peer bundle or stub keeps the root off the
         // watcher skip, so each poll's full cycle asks brctl for it again.
+        // So does an evicted live file: its mirror pass asks for it.
         let covers = repo.consumed_covers(
             &listing,
             &provider_key(cloud),
@@ -2405,17 +2425,21 @@ impl Engine {
         skipped_too_large.sort();
         let mut skipped_symlinks = facts.skipped_symlinks;
         skipped_symlinks.sort();
+        let mut evicted = facts.evicted;
+        evicted.sort();
+        let watched = covers && evicted.is_empty();
         let mark = CleanMark {
             staging: repo.staging_fingerprint(),
             settings: self.settings_print(cloud, root),
             skipped_too_large,
             skipped_symlinks,
+            evicted,
             listing,
             status: status.clone(),
             main: facts.main,
             skipped: false,
             watch_skipped: false,
-            watch: watch.filter(|_| covers),
+            watch: watch.filter(|_| watched),
         };
         self.marks.insert(root.slug.clone(), mark);
     }
@@ -2559,6 +2583,8 @@ impl Engine {
         too_large.sort();
         let mut symlinks = facts.skipped_symlinks.clone();
         symlinks.sort();
+        let mut evicted = facts.evicted.clone();
+        evicted.sort();
         let mut h = DefaultHasher::new();
         serde_json::to_string(status)
             .unwrap_or_default()
@@ -2566,6 +2592,7 @@ impl Engine {
         facts.main.as_deref().unwrap_or("").hash(&mut h);
         too_large.hash(&mut h);
         symlinks.hash(&mut h);
+        evicted.hash(&mut h);
         self.max_file_mb().hash(&mut h);
         self.sensitive_patterns().hash(&mut h);
         // Nothing above came from the live folder, yet the UI still lists it.
@@ -2627,6 +2654,9 @@ impl Engine {
                 Some(cache) => repo.mirror_pass_cached(&self.home_dir, cache)?,
                 None => repo.mirror_pass(&self.home_dir)?,
             };
+            // Before any skip: a placeholder that is still there is asked
+            // for again once its throttle has run out.
+            self.ask_icloud(&repo, &root.slug, &report.evicted, true);
             if let Some(mark) = mark {
                 let seen = self.observe(&repo, cloud, &key, root, &report);
                 if can_skip(Some(mark), &seen) {
@@ -2675,7 +2705,10 @@ impl Engine {
                         repo.publish(cloud)?;
                         None
                     }
-                    ResumeOutcome::Pending(_) => return Ok(stalled(&root.slug, &tx)),
+                    ResumeOutcome::Pending(_) => {
+                        self.ask_icloud(&repo, &root.slug, tx.evicted(), false);
+                        return Ok(stalled(&root.slug, &tx));
+                    }
                 }
             }
             None => None,
@@ -2693,8 +2726,10 @@ impl Engine {
                 self.trash_written.store(true, Ordering::Relaxed);
             }
             let report = captured?;
+            self.ask_icloud(&repo, &root.slug, &report.evicted, true);
             facts.skipped_too_large = report.skipped_too_large;
             facts.skipped_symlinks = report.skipped_symlinks;
+            facts.evicted = report.evicted;
             facts.captured = true;
         }
         // Decided against durable `main`, before anything is merged, so the
@@ -2740,11 +2775,38 @@ impl Engine {
         }
         if !left?.is_empty() {
             // Journal intact; nothing is published until the root agrees.
+            self.ask_icloud(&repo, &root.slug, tx.evicted(), false);
             return Ok(stalled(&root.slug, &tx));
         }
         tx.finalize(&repo)?;
         repo.publish(cloud)?;
         root_status_at(&repo, &mut facts.main)
+    }
+
+    /// Ask iCloud for each of `slug`'s evicted live files `rels`, at most
+    /// once per [`BRCTL_RETRY`] per file. With `all`, `rels` is the root's
+    /// whole evicted set from a mirror pass, and files no longer in it are
+    /// forgotten, so one evicted again is asked for at once.
+    fn ask_icloud(&self, repo: &Repo, slug: &str, rels: &[PathBuf], all: bool) {
+        let now = Instant::now();
+        let mut asks = self
+            .icloud_asks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if all {
+            asks.retain(|(s, rel), _| s != slug || rels.contains(rel));
+        }
+        for rel in rels {
+            let key = (slug.to_string(), rel.clone());
+            if asks
+                .get(&key)
+                .is_some_and(|at| now.duration_since(*at) < BRCTL_RETRY)
+            {
+                continue;
+            }
+            repo.request_download(rel);
+            asks.insert(key, now);
+        }
     }
 
     /// What a cycle sees after its mirror pass: stat keys, directory
@@ -2762,12 +2824,15 @@ impl Engine {
         skipped_too_large.sort();
         let mut skipped_symlinks = report.skipped_symlinks.clone();
         skipped_symlinks.sort();
+        let mut evicted = report.evicted.clone();
+        evicted.sort();
         Observed {
             staging: repo.staging_fingerprint(),
             settings: self.settings_print(cloud, root),
             changed: report.changed,
             skipped_too_large,
             skipped_symlinks,
+            evicted,
             consumed_covers: repo.consumed_covers(&listing, key, &cloud.base, &self.cfg.device_id),
             listing,
             has_journal: repo.has_journal(),
@@ -3039,6 +3104,7 @@ pub fn configure_provider(
             stuck_cycles: 0,
             marks: std::collections::HashMap::new(),
             stat_caches: std::collections::HashMap::new(),
+            icloud_asks: Mutex::new(std::collections::HashMap::new()),
         };
         let src_cloud = e.cloud();
         for slug in e
@@ -3073,6 +3139,7 @@ pub fn configure_provider(
         stuck_cycles: 0,
         marks: std::collections::HashMap::new(),
         stat_caches: std::collections::HashMap::new(),
+        icloud_asks: Mutex::new(std::collections::HashMap::new()),
     };
     let dest_cloud = e.cloud();
     // The provider switch is already committed; settings are best-effort.
@@ -3122,13 +3189,14 @@ fn cloud_at(provider_dir: &Path) -> Cloud {
 /// A path blocked by a symlink in the live root or by a target entry that is
 /// not a regular file is re-skipped on every attempt forever: the whole root
 /// then stops committing and publishing behind a status with nothing to act
-/// on. That one is `Error` naming the paths.
+/// on. That one is `Error` naming the paths, and so is a live file evicted
+/// to an iCloud placeholder, which may never come back on its own.
 ///
 /// The root stays frozen as a whole while any path is blocked: finalizing the
 /// unblocked paths would advance `main` past a root that does not match it,
 /// which is the invariant the transaction exists to hold.
 fn stalled(slug: &str, tx: &Transaction) -> RootStatus {
-    match stall_message(slug, tx.blocked()) {
+    match stall_message(slug, tx.blocked(), tx.evicted()) {
         Some(m) => RootStatus::Error(m),
         None => RootStatus::Retrying,
     }
@@ -3142,27 +3210,56 @@ fn stalled(slug: &str, tx: &Transaction) -> RootStatus {
 /// arrive. Rebuilding the staging repo is then the only exit, so the message
 /// names it rather than promising a next sync that cannot happen.
 ///
+/// A file macOS evicted to an iCloud placeholder that does not come back
+/// (iCloud offline or signed out, or a plain `.<name>.icloud` an older
+/// Dotlore published) stalls the same way, with nothing written or deleted.
+/// Its remedy is local, so it is named on its own: open the file, or delete
+/// a leftover placeholder, and the next sync continues.
+///
 /// Separate from [`stalled`] because a `Transaction`'s blocked list can only
 /// be produced by a real apply, and this text is the part worth asserting on.
-fn stall_message(slug: &str, blocked: &[PathBuf]) -> Option<String> {
-    if blocked.is_empty() {
-        return None;
+fn stall_message(slug: &str, blocked: &[PathBuf], evicted: &[PathBuf]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !blocked.is_empty() {
+        let names = blocked
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!(
+            "cannot write {names} in the live root of {slug}: the live path is a symlink or a \
+             directory, or the peer's version of it is not a regular file. Nothing was \
+             overwritten; if it is a path you put there, move it aside and the next sync \
+             continues. If that does not apply or does not help, sync for {slug} stays stopped: \
+             while this apply stands the device never fetches, so a peer's correction cannot \
+             even arrive. Once one is published, move repos/{slug} aside under the dotlore \
+             home and run `dotlore recover {slug}`; recover on its own only re-reads the same \
+             stopped apply."
+        ));
     }
-    let names = blocked
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Some(format!(
-        "cannot write {names} in the live root of {slug}: the live path is a symlink or a \
-         directory, or the peer's version of it is not a regular file. Nothing was \
-         overwritten; if it is a path you put there, move it aside and the next sync \
-         continues. If that does not apply or does not help, sync for {slug} stays stopped: \
-         while this apply stands the device never fetches, so a peer's correction cannot \
-         even arrive. Once one is published, move repos/{slug} aside under the dotlore \
-         home and run `dotlore recover {slug}`; recover on its own only re-reads the same \
-         stopped apply."
-    ))
+    if !evicted.is_empty() {
+        let names = evicted
+            .iter()
+            .map(|p| {
+                let mut stub = std::ffi::OsString::from(".");
+                stub.push(p.file_name().unwrap_or_default());
+                stub.push(".icloud");
+                format!(
+                    "{} is offloaded to iCloud: open it in Finder to download it, or delete {} \
+                     if it is a leftover",
+                    p.display(),
+                    p.with_file_name(stub).display()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        parts.push(format!(
+            "cannot apply a peer's change in the live root of {slug}: {names}. Nothing was \
+             written or deleted; once the file is back or the placeholder is gone, the next \
+             sync continues."
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 fn root_status(repo: &Repo) -> Result<RootStatus> {
@@ -3931,6 +4028,7 @@ mod tests {
             settings: b.engine.settings_print(&cloud, &root),
             skipped_too_large: vec![(PathBuf::from("big.bin"), 9)],
             skipped_symlinks: vec![PathBuf::from("link")],
+            evicted: vec![PathBuf::from("away.md")],
             listing: listing.clone(),
             status: RootStatus::Synced,
             main: None,
@@ -3944,6 +4042,7 @@ mod tests {
             changed: false,
             skipped_too_large: mark.skipped_too_large.clone(),
             skipped_symlinks: mark.skipped_symlinks.clone(),
+            evicted: mark.evicted.clone(),
             listing: listing.clone(),
             consumed_covers: repo.consumed_covers(&listing, &key, &cloud.base, &own_id),
             has_journal: false,
@@ -4025,6 +4124,13 @@ mod tests {
                 "C5 symlink list",
                 Observed {
                     skipped_symlinks: Vec::new(),
+                    ..clean.clone()
+                },
+            ),
+            (
+                "C5 evicted list",
+                Observed {
+                    evicted: Vec::new(),
                     ..clean.clone()
                 },
             ),
@@ -4138,6 +4244,7 @@ mod tests {
             settings: settings.clone(),
             skipped_too_large: Vec::new(),
             skipped_symlinks: Vec::new(),
+            evicted: Vec::new(),
             listing: cloud.bundle_listing("proj-claude"),
             status: RootStatus::Synced,
             main: None,
@@ -6370,14 +6477,14 @@ mod tests {
         // A live path the user owns is the one case that does clear locally,
         // and it still gets the fallback for when the block is the peer's.
         let live = PathBuf::from("CLAUDE.md");
-        let unwritable = stall_message("proj-claude", &[live]).unwrap();
+        let unwritable = stall_message("proj-claude", &[live], &[]).unwrap();
         assert!(unwritable.contains("move it aside"), "{unwritable}");
         assert!(
             unwritable.contains("`dotlore recover proj-claude`"),
             "{unwritable}"
         );
 
-        assert_eq!(stall_message("proj-claude", &[]), None);
+        assert_eq!(stall_message("proj-claude", &[], &[]), None);
     }
 
     const MIB: usize = 1024 * 1024;

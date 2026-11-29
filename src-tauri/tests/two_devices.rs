@@ -2730,3 +2730,141 @@ fn lost_own_bundles_are_republished_by_an_idle_device() {
         "B did not republish its bundles"
     );
 }
+
+// --- iCloud eviction --------------------------------------------------------
+
+/// macOS "Optimize Mac Storage" swaps a live file for an iCloud placeholder
+/// `.<name>.icloud` beside it.
+fn evict(dev: &Device, dir: &str, name: &str) {
+    fs::remove_file(dev.root.path().join(dir).join(name)).unwrap();
+    write(dev, &format!("{dir}/.{name}.icloud"), b"stub");
+}
+
+/// iCloud brings an evicted file back and drops its placeholder.
+fn materialise(dev: &Device, dir: &str, name: &str, bytes: &[u8]) {
+    write(dev, &format!("{dir}/{name}"), bytes);
+    fs::remove_file(dev.root.path().join(dir).join(format!(".{name}.icloud"))).unwrap();
+}
+
+fn head_blob(dev: &Device, rel: &str) -> Option<String> {
+    let o = dev
+        .git(SLUG)
+        .run(&["show", &format!("refs/heads/main:{rel}")])
+        .unwrap();
+    o.status
+        .success()
+        .then(|| String::from_utf8(o.stdout).unwrap())
+}
+
+/// An evicted file is not a deletion: A keeps it, publishes nothing, and
+/// neither the deletion nor the placeholder ever reaches B.
+#[test]
+fn an_evicted_file_is_neither_deleted_nor_published() {
+    let (mut a, mut b) = standard_start();
+    let published = bundle_count(&a);
+
+    evict(&a, "agents", "x.md");
+    assert_synced(&mut a);
+
+    assert_eq!(head_blob(&a, "agents/x.md").as_deref(), Some("agent x\n"));
+    assert_eq!(head_blob(&a, "agents/.x.md.icloud"), None);
+    assert_eq!(bundle_count(&a), published, "A published the eviction");
+
+    sync_cloud(&[&a, &b]);
+    assert_synced(&mut b);
+    assert_eq!(read(&b, "agents/x.md"), b"agent x\n");
+    assert!(!b.root.path().join("agents/.x.md.icloud").exists());
+}
+
+/// A peer edit to an evicted file waits: A writes nothing beside the
+/// placeholder, and applies the edit once iCloud brings the file back.
+#[test]
+fn a_peer_edit_waits_for_an_evicted_file() {
+    let (mut a, mut b) = standard_start();
+    evict(&a, "agents", "x.md");
+    assert_synced(&mut a);
+    write(&b, "agents/x.md", b"agent x, edited by B\n");
+    assert_synced(&mut b);
+
+    sync_cloud(&[&a, &b]);
+    a.engine.sync_all().unwrap();
+    assert!(!a.root.path().join("agents/x.md").exists());
+    assert_eq!(read(&a, "agents/.x.md.icloud"), b"stub");
+
+    materialise(&a, "agents", "x.md", b"agent x\n");
+    dance(&mut [&mut a, &mut b]);
+    assert_eq!(read(&a, "agents/x.md"), b"agent x, edited by B\n");
+    assert_dir_eq(a.root.path(), b.root.path());
+    assert_synced(&mut a);
+    assert_synced(&mut b);
+}
+
+/// A peer delete of an evicted file waits too: acknowledging it while the
+/// file is away would bring it back as a re-add once iCloud restores it.
+#[test]
+fn a_peer_delete_waits_for_an_evicted_file() {
+    let (mut a, mut b) = standard_start();
+    evict(&a, "agents", "x.md");
+    assert_synced(&mut a);
+    fs::remove_file(b.root.path().join("agents/x.md")).unwrap();
+    assert_synced(&mut b);
+
+    sync_cloud(&[&a, &b]);
+    a.engine.sync_all().unwrap();
+    assert_eq!(read(&a, "agents/.x.md.icloud"), b"stub");
+
+    materialise(&a, "agents", "x.md", b"agent x\n");
+    dance(&mut [&mut a, &mut b]);
+    assert!(!a.root.path().join("agents/x.md").exists());
+    assert!(!b.root.path().join("agents/x.md").exists());
+    assert_dir_eq(a.root.path(), b.root.path());
+    assert_synced(&mut a);
+    assert_synced(&mut b);
+}
+
+/// A placeholder iCloud never resolves (left by an older Dotlore that
+/// published it as a plain file, or iCloud offline) stalls the apply of a
+/// peer's add, edit or delete. The status names the file and the way out,
+/// and deleting the leftover lets the next sync apply the peer's change.
+#[test]
+fn a_placeholder_that_never_resolves_is_named_and_clears_once_removed() {
+    for (name, bytes) in [
+        ("new.md", Some(b"new from A\n".as_slice())),
+        ("x.md", Some(b"agent x, edited by A\n".as_slice())),
+        ("x.md", None),
+    ] {
+        let (mut a, mut b) = standard_start();
+        let rel = format!("agents/{name}");
+        let stub = format!("agents/.{name}.icloud");
+        let _ = fs::remove_file(b.root.path().join(&rel));
+        write(&b, &stub, b"stub");
+        b.engine.sync_all().unwrap();
+        match bytes {
+            Some(bytes) => write(&a, &rel, bytes),
+            None => fs::remove_file(a.root.path().join(&rel)).unwrap(),
+        }
+        assert_synced(&mut a);
+        sync_cloud(&[&a, &b]);
+
+        // The fresh apply, then the resumed journal: both name the file.
+        for _ in 0..2 {
+            match statuses(&mut b).as_slice() {
+                [(_, RootStatus::Error(m))] => {
+                    assert!(m.contains(&rel) && m.contains(&stub), "{rel}: {m}")
+                }
+                other => panic!("{rel}: status does not name the file: {other:?}"),
+            }
+        }
+        assert!(!b.root.path().join(&rel).exists());
+
+        fs::remove_file(b.root.path().join(&stub)).unwrap();
+        dance(&mut [&mut a, &mut b]);
+        match bytes {
+            Some(bytes) => assert_eq!(read(&b, &rel), bytes, "{rel}"),
+            None => assert!(!b.root.path().join(&rel).exists()),
+        }
+        assert_dir_eq(a.root.path(), b.root.path());
+        assert_synced(&mut a);
+        assert_synced(&mut b);
+    }
+}

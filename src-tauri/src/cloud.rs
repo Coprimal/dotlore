@@ -20,6 +20,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::project::{plain_name, stub_inner};
+
 /// Per-device settings snapshots live here, beside the slug directories.
 const SETTINGS_DIR: &str = "_settings";
 
@@ -117,23 +119,6 @@ pub struct SettingsRead {
 /// The provider folder, rooted at `<provider_dir>/dotlore`.
 pub struct Cloud {
     pub base: PathBuf,
-}
-
-/// A single plain path component: joining it onto a base can neither escape
-/// the base nor (for an absolute string) replace it.
-fn plain_name(s: &str) -> bool {
-    !s.is_empty()
-        && s != "."
-        && s != ".."
-        && !s.contains('/')
-        && !s.contains('\0')
-        && Path::new(s).components().count() == 1
-}
-
-/// The `<name>` of an iCloud dataless stub `.<name>.icloud`, unchecked: a
-/// caller that builds a path from it must pass it through `plain_name`.
-fn stub_inner(name: &str) -> Option<&str> {
-    name.strip_prefix('.')?.strip_suffix(".icloud")
 }
 
 /// The seq of a bundle name: exactly six ASCII digits plus `.bundle`.
