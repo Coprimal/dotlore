@@ -28,6 +28,7 @@ Windows and Linux are planned; macOS is the current priority.
 
 - [Website](https://dotlore.coprimal.dev/): landing page
 - [Download for macOS](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg): universal DMG of the latest release
+- [Homebrew tap](https://github.com/Coprimal/homebrew-tap): `brew install --cask coprimal/tap/dotlore`
 - [Source code](https://github.com/Coprimal/dotlore): GitHub repository, MIT license
 - [README](https://github.com/Coprimal/dotlore/blob/main/README.md): features, how it works, trash, cloud folders, development
 - [Releases and changelog](https://github.com/Coprimal/dotlore/releases)

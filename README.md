@@ -19,6 +19,14 @@
 
 Dotlore syncs the AI-agent config your projects git-ignore (`.claude/`, `CLAUDE.md`, `.agents/`, `docs/`, `~/.claude`) between your own Macs. Files stay where they are: nothing is moved, symlinked, or added to your project's git history.
 
+## 📦 Install
+
+Download the [universal DMG](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg) and drag Dotlore to `/Applications`, or install it with [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask coprimal/tap/dotlore
+```
+
 ## ✨ Features
 
 - **Files stay put** — never moved, never symlinked, never added to git history.

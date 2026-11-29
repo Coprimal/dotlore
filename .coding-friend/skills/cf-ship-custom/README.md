@@ -20,7 +20,8 @@ verifies the published artifacts. `scripts/release-local.sh` builds, signs and
 notarizes, checks every artifact, and only then pushes the tag and publishes five
 assets: a universal `.dmg`, a version-less `Dotlore-universal.dmg` alias, the
 updater's `Dotlore.app.tar.gz` and its `.sig`, and the `latest.json` the in-app
-updater reads. A run takes **25-35 minutes**, almost all of it the universal Rust
+updater reads. Last, `scripts/publish-cask.sh` writes the Homebrew cask
+`Casks/dotlore.rb` to the tap `Coprimal/homebrew-tap` (`brew install --cask coprimal/tap/dotlore`). A run takes **25-35 minutes**, almost all of it the universal Rust
 build and Apple's notarization round-trip, so the model runs it in the
 background and waits for it to exit.
 
@@ -259,6 +260,7 @@ what the hook is for.
 | `SKILL.md`                 | The contract the model follows. Loaded by `load-custom-guide.sh`.                                    |
 | `scripts/bump-info.sh`     | Reads commits and tags, names the state, computes the next version. Writes nothing.                  |
 | `scripts/bump.sh`          | Writes the version into `Cargo.toml`, `Cargo.lock` and the website badge, and verifies they agree.   |
-| `scripts/release-local.sh` | `pnpm release`: builds, signs, notarizes, checks, tags, publishes the five assets, dispatches Pages. |
+| `scripts/release-local.sh` | `pnpm release`: builds, signs, notarizes, checks, tags, publishes the five assets, dispatches Pages, updates the Homebrew cask. |
+| `scripts/publish-cask.sh` | Writes the Homebrew cask to `Coprimal/homebrew-tap`; called by `release-local.sh`, safe to rerun. |
 | `.github/release-setup.md` | The local release runbook: one-time Keychain setup on this Mac, and recovery.                        |
 | `website/index.html`       | The version badge `bump.sh` rewrites between the `<!-- dotlore:version -->` markers.                 |

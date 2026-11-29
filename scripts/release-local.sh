@@ -2,7 +2,8 @@
 #
 # Release Dotlore from this Mac: build a signed + notarized universal bundle
 # through scripts/build.sh, check every artifact, push the tag, publish the
-# GitHub release (draft, upload, publish) and dispatch the website deploy.
+# GitHub release (draft, upload, publish), dispatch the website deploy and update the
+# Homebrew cask in the tap Coprimal/homebrew-tap (scripts/publish-cask.sh).
 # Nothing is tagged or published unless the build and every check pass.
 #
 # Secrets come from the login keychain and ~/.tauri, travel only as an env
@@ -93,6 +94,14 @@ case "$(git remote get-url origin)" in
 	*"$repo"*) ;;
 	*) fail "origin is not $repo" ;;
 esac
+if [ "$mode" != "build-only" ]; then
+	# The last step (scripts/publish-cask.sh) commits to the Homebrew tap: check push rights before building.
+	TAP_REPO="${TAP_REPO:-Coprimal/homebrew-tap}"
+	export TAP_REPO
+	[[ "$(gh api "repos/$TAP_REPO" --jq .permissions.push 2>/dev/null)" == "true" ]] ||
+		fail "gh has no push rights on the Homebrew tap $TAP_REPO (set TAP_REPO, or use an account that can push)"
+	[ -x scripts/publish-cask.sh ] || fail "scripts/publish-cask.sh is missing or not executable"
+fi
 
 # src-tauri/Cargo.toml [package] version is the single source of truth.
 cargo_ver="$(python3 -c 'import tomllib;print(tomllib.load(open("src-tauri/Cargo.toml","rb"))["package"]["version"])')"
@@ -344,5 +353,11 @@ latest="$(gh release view --json tagName -q .tagName)"
 
 gh workflow run pages.yml --ref main ||
 	echo "warning: could not dispatch the website deploy. Run: gh workflow run pages.yml --ref main" >&2
+
+# The release is complete: a failure below must not print the --publish-only resume hint.
+tag_pushed=0
+echo "==> homebrew cask"
+scripts/publish-cask.sh "$ver" ||
+	fail "release $tag is published, but the Homebrew cask was not updated. Run: GH_REPO=$repo TAP_REPO=$TAP_REPO scripts/publish-cask.sh $ver"
 
 echo "release: $(gh release view "$tag" --json url -q .url)"
