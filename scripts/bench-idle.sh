@@ -528,7 +528,11 @@ read -r t_blk n_sync n_rts n_chain d_total d_idle d_chain n_daemon <<<"$(awk '
 			m(s, "4Repo16mirror_pass_with", "Repo::mirror_pass_with([^a-z0-9_]|$)"))) { nr += n; d_rts = col }
 		if (!d_chain && (m(s, "6mirror10open_chain", "mirror::open_chain([^a-z0-9_]|$)") ||
 			m(s, "6mirror7inspect", "mirror::inspect([^a-z0-9_]|$)"))) { nc += n; t_chain += n; d_chain = col }
-		if (!d_recv && m(s, "(^|[^0-9])12recv_timeout", "::recv_timeout([^a-z0-9_]|$)")) { t_recv += n; d_recv = col }
+		# recv_timeout is inlined in release builds: the idle wait is then
+		# std::sync::mpmc::list::Channel<dotlore::daemon::Event>::recv.
+		if (!d_recv && (m(s, "(^|[^0-9])12recv_timeout", "::recv_timeout([^a-z0-9_]|$)") ||
+			m(s, "4mpmc4listI[A-Za-z0-9_]*7Channel[A-Za-z0-9_]*6daemon5EventE4recv([^a-z0-9_]|$)",
+				"mpmc::list::Channel<([a-z0-9_]+::)*daemon::Event>>?::recv([^a-z0-9_]|$)"))) { t_recv += n; d_recv = col }
 	}
 	END {
 		end_thread()

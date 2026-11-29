@@ -1515,6 +1515,19 @@ where
     }
 }
 
+/// Test seam: record `rel` as an identical pair at both files' current stat
+/// keys, whatever their bytes, as a stat key blind to an edit would.
+#[cfg(test)]
+impl StatCache {
+    pub(crate) fn plant(&mut self, root: &Path, staging: &Path, rel: &Path) {
+        let key = |p: PathBuf| StatKey::of(&fs::symlink_metadata(p).unwrap());
+        self.entries.insert(
+            rel.to_path_buf(),
+            (key(root.join(rel)), key(staging.join(rel))),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

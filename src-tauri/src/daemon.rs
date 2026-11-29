@@ -33,8 +33,11 @@
 //! before it wakes the daemon. A root whose clean mark recorded the
 //! generations its cycle now reads, and that the watcher fully covers, is
 //! skipped whole, mirror pass included. Every doubt dirties all roots, and
-//! `FULL_SWEEP` drops every mark, so a change FSEvents never reports is
-//! delayed by at most that, never lost.
+//! each root has its own staggered sweeps: every [`LIGHT_SWEEP`] its
+//! watcher pair is dropped, so its mirror pass and the C1-C9 check run
+//! again and a change FSEvents never reports is delayed by at most that,
+//! never lost; every [`DEEP_SWEEP`] its clean mark and stat cache are
+//! dropped for a full cycle.
 //!
 //! The engine lock is never held across a wait, nor across a whole cycle: it
 //! is taken once per root. [`Engine::sync_root`] takes the one home lock
@@ -62,9 +65,12 @@ use crate::repo::Repo;
 
 /// Floor: a cycle runs at least this often even with no watch events.
 pub const POLL: Duration = Duration::from_secs(30);
-/// Every clean mark is dropped at least this often, so even an idle root gets
-/// a full cycle on this period.
-const FULL_SWEEP: Duration = Duration::from_secs(600);
+/// Each root's watcher pair is dropped this often (a light sweep), so a
+/// change FSEvents never reports is caught by its mirror pass within it.
+const LIGHT_SWEEP: Duration = Duration::from_secs(600);
+/// Each root's clean mark and stat cache are dropped this often (a deep
+/// sweep), so even an idle root gets a full cycle that reads every file.
+const DEEP_SWEEP: Duration = Duration::from_secs(3600);
 /// Quiet period since the last watch event.
 pub const QUIET: Duration = Duration::from_secs(2);
 /// Hard cap since the first pending watch event.
@@ -220,7 +226,6 @@ pub fn run(
     // Anchors of the two debounce deadlines; `None` means nothing is pending.
     let mut first: Option<Instant> = None;
     let mut last: Option<Instant> = None;
-    let mut last_sweep = Instant::now();
 
     // The `Config` the caller built the engine from may already be stale, so
     // the watch set comes from the cycle rather than the other way round.
@@ -236,6 +241,7 @@ pub fn run(
         &mut live,
     );
     clear_marks(&engine);
+    let mut sweeps = Sweeps::new(&slugs(&engine), Instant::now());
     // The `wanted` set the watcher was last built for. Compared instead of
     // `live.paths`, which leaves out unwatchable paths: retrying one of those
     // every cycle must not drop the clean marks every cycle.
@@ -286,10 +292,7 @@ pub fn run(
 
         // Checked on every cycle, not only on the poll: under a steady event
         // stream cycles run on the cap and the poll never comes due.
-        if last_sweep.elapsed() >= FULL_SWEEP {
-            last_sweep = Instant::now();
-            full = true;
-        }
+        sweep(&engine, &mut sweeps, Instant::now());
         if full {
             clear_marks(&engine);
         }
@@ -326,6 +329,100 @@ fn clear_marks(engine: &SharedEngine) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clear_marks();
+}
+
+/// One sweep tier's per-root due times, staggered so a poll sweeps about
+/// `n / (every / POLL)` of the `n` roots, never all of them at once.
+#[derive(Debug)]
+struct Schedule {
+    every: Duration,
+    due: HashMap<String, Instant>,
+}
+
+impl Schedule {
+    /// Root `i` of `n` is first due `(i + 1) / n` of an interval after
+    /// `start`, so every root is swept within the first interval.
+    fn staggered(every: Duration, slugs: &[String], start: Instant) -> Self {
+        let n = u32::try_from(slugs.len()).unwrap_or(u32::MAX);
+        let due = (1..=n)
+            .zip(slugs)
+            .map(|(i, slug)| (slug.clone(), start + every * i / n))
+            .collect();
+        Self { every, due }
+    }
+
+    /// Whether `slug` is due at `now`. A due root moves on by whole
+    /// intervals to its first due time after `now`, so it keeps its own
+    /// phase. After a cycle stalls longer than `every / n`, every overdue
+    /// root fires on the same poll, but each keeps its phase, so later polls
+    /// are staggered again. A root seen for the first time is
+    /// due one interval from `now`; its first cycle has no mark anyway.
+    fn take(&mut self, slug: &str, now: Instant) -> bool {
+        let Some(due) = self.due.get_mut(slug) else {
+            self.due.insert(slug.to_string(), now + self.every);
+            return false;
+        };
+        if *due > now {
+            return false;
+        }
+        while *due <= now {
+            *due += self.every;
+        }
+        true
+    }
+
+    fn retain(&mut self, slugs: &[String]) {
+        self.due.retain(|slug, _| slugs.contains(slug));
+    }
+}
+
+/// The two sweep tiers. A light sweep drops a root's watcher pair, so its
+/// next cycle runs the mirror pass and the C1-C9 check: a change FSEvents
+/// missed changes the walk's stat key or the cloud listing and is caught,
+/// while an idle root reads no bytes and runs no git. A deep sweep drops the
+/// root's clean mark and stat cache, so it runs a full cycle that reads
+/// every file, for what the stat key cannot see (an unreliable ctime).
+#[derive(Debug)]
+struct Sweeps {
+    light: Schedule,
+    deep: Schedule,
+}
+
+impl Sweeps {
+    fn new(slugs: &[String], start: Instant) -> Self {
+        Self {
+            light: Schedule::staggered(LIGHT_SWEEP, slugs, start),
+            deep: Schedule::staggered(DEEP_SWEEP, slugs, start),
+        }
+    }
+}
+
+/// The engine's roots, as its last reload left them.
+fn slugs(engine: &SharedEngine) -> Vec<String> {
+    let e = engine.lock().unwrap_or_else(PoisonError::into_inner);
+    e.cfg.roots.iter().map(|r| r.slug.clone()).collect()
+}
+
+/// Apply every sweep due at `now`. What a sweep drops stays dropped until
+/// that root's next cycle, even one that never reaches it because an
+/// earlier root failed, so a due sweep is never lost. Removed roots leave
+/// the schedules; added ones join one interval out.
+fn sweep(engine: &SharedEngine, sweeps: &mut Sweeps, now: Instant) {
+    let slugs = slugs(engine);
+    sweeps.light.retain(&slugs);
+    sweeps.deep.retain(&slugs);
+    let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
+    for slug in &slugs {
+        // Both are taken so a light sweep due on the same poll is consumed
+        // too.
+        let deep = sweeps.deep.take(slug, now);
+        let light = sweeps.light.take(slug, now);
+        if deep {
+            e.clear_mark(slug);
+        } else if light {
+            e.clear_watch(slug);
+        }
+    }
 }
 
 /// One cycle plus the watch set and event filters the refreshed config asks
@@ -1392,6 +1489,107 @@ mod tests {
             // cycle before any skip.
             assert!(!run(&covered, &mut || {}), "{what}: left a pair");
         }
+    }
+
+    /// Each sweep tier is due for every root once per interval, staggered so
+    /// one poll sweeps only its share of the roots, and a root first seen
+    /// later is due a whole interval after that.
+    #[test]
+    fn sweeps_are_staggered_and_each_root_is_due_once_per_interval() {
+        let slugs: Vec<String> = (0..35).map(|i| format!("r{i}")).collect();
+        let start = Instant::now();
+        for every in [LIGHT_SWEEP, DEEP_SWEEP] {
+            let mut s = Schedule::staggered(every, &slugs, start);
+            let polls = u32::try_from(every.as_secs() / POLL.as_secs()).unwrap();
+            let cap = slugs.len().div_ceil(polls as usize) + 1;
+            let mut seen: HashMap<&str, u32> = HashMap::new();
+            for k in 1..=2 * polls {
+                let now = start + POLL * k;
+                let due: Vec<&String> = slugs.iter().filter(|x| s.take(x, now)).collect();
+                assert!(due.len() <= cap, "{every:?} poll {k}: {} due", due.len());
+                for x in due {
+                    *seen.entry(x).or_default() += 1;
+                }
+                if k % polls == 0 {
+                    for x in &slugs {
+                        let n = seen.get(x.as_str()).copied().unwrap_or(0);
+                        assert_eq!(n, k / polls, "{every:?} {x} after poll {k}");
+                    }
+                }
+            }
+            assert!(!s.take("added", start));
+            assert!(!s.take("added", start + every - Duration::from_millis(1)));
+            assert!(s.take("added", start + every));
+        }
+    }
+
+    /// The two sweep tiers on a hand-built watch state, one root at a time.
+    /// A light sweep ends that root's watcher skip for one cycle: an edit
+    /// FSEvents never reported is captured, and an idle root still takes the
+    /// C1-C9 skip. A deep sweep runs that root fully. The root not due keeps
+    /// its watcher skip.
+    #[test]
+    fn a_light_sweep_ends_one_roots_watcher_skip_and_a_deep_sweep_runs_it_fully() {
+        let home = TempDir::new().unwrap();
+        let provider = TempDir::new().unwrap();
+        let (ra, rb) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a_file = ra.path().join("CLAUDE.md");
+        fs::write(&a_file, b"one\n").unwrap();
+        fs::write(rb.path().join("CLAUDE.md"), b"b\n").unwrap();
+        let engine = engine_at(home.path(), provider.path());
+        {
+            let mut e = engine.lock().unwrap();
+            e.add_root(ra.path(), Some("a")).unwrap();
+            e.add_root(rb.path(), Some("b")).unwrap();
+        }
+        let live = {
+            let e = engine.lock().unwrap();
+            let mut paths: Vec<PathBuf> = e.cfg.roots.iter().map(|r| r.path.clone()).collect();
+            paths.push(e.cloud.base.clone());
+            Live {
+                paths,
+                slugs: HashSet::from(["a".to_string(), "b".to_string()]),
+                since: Instant::now().checked_sub(QUIET),
+            }
+        };
+        let gens = Gens::default();
+        // (last cycle skipped, last cycle watcher-skipped) for "a" and "b".
+        const FULL: (bool, bool) = (false, false);
+        const SKIP: (bool, bool) = (true, false);
+        const WATCH: (bool, bool) = (true, true);
+        let run = || {
+            let status = cycle(&engine, &mut |_| {}, &gens, &live).0.unwrap();
+            assert!(status.iter().all(|(_, s)| *s == RootStatus::Synced));
+            assert_eq!(status.len(), 2);
+            let e = engine.lock().unwrap();
+            ["a", "b"].map(|s| (e.last_cycle_skipped(s), e.last_cycle_watch_skipped(s)))
+        };
+        let staged_a = || fs::read(home.path().join("repos/a/CLAUDE.md")).unwrap();
+
+        assert_eq!(run(), [FULL, FULL]);
+        assert_eq!(run(), [WATCH, WATCH]);
+        let start = Instant::now();
+        // "a" is first due half an interval in, "b" a whole one.
+        let mut sweeps = Sweeps::new(&["a".to_string(), "b".to_string()], start);
+
+        // An edit whose event FSEvents never delivered: trusted away until
+        // the light sweep, whose mirror pass then captures it.
+        fs::write(&a_file, b"two\n").unwrap();
+        assert_eq!(run(), [WATCH, WATCH]);
+        assert_eq!(staged_a(), b"one\n");
+        sweep(&engine, &mut sweeps, start + LIGHT_SWEEP / 2);
+        assert_eq!(run(), [FULL, WATCH], "light sweep of a after an edit");
+        assert_eq!(staged_a(), b"two\n", "the missed edit was not captured");
+        assert_eq!(run(), [WATCH, WATCH]);
+
+        // An idle root: the light sweep costs a mirror pass, not git.
+        sweep(&engine, &mut sweeps, start + LIGHT_SWEEP);
+        assert_eq!(run(), [WATCH, SKIP], "light sweep of an idle b");
+        assert_eq!(run(), [WATCH, WATCH], "the C1-C9 skip re-records the pair");
+
+        // Half a deep interval in: "a" is deep-swept, "b" only light-swept.
+        sweep(&engine, &mut sweeps, start + DEEP_SWEEP / 2);
+        assert_eq!(run(), [FULL, SKIP], "deep sweep of a");
     }
 
     /// Nothing refuses a tracked root inside another tracked root — only

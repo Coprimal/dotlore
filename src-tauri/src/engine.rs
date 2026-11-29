@@ -548,15 +548,16 @@ pub struct Engine {
     stuck_cycles: u64,
     /// Per-slug clean mark of the idle skip. In memory only: set at the end
     /// of a clean [`Engine::sync_root`] / [`Engine::sync_all`] cycle and
-    /// dropped by every other cycle, an error, a remove and
-    /// [`Engine::clear_marks`].
+    /// dropped by every other cycle, an error, a remove,
+    /// [`Engine::clear_marks`] and [`Engine::clear_mark`].
+    /// [`Engine::clear_watch`] drops only its watcher pair.
     marks: std::collections::HashMap<String, CleanMark>,
     /// Per-slug stat cache of the daemon's mirror pass, with the C6 print it
     /// was filled under. In memory only: used and kept by every
     /// [`Engine::sync_root`] / [`Engine::sync_all`] cycle, errors included
     /// (each entry is checked against both files' stat). Dropped by
-    /// [`Engine::clear_marks`], a remove, a recover, a wipe, any other cycle
-    /// of the slug, and when the print differs.
+    /// [`Engine::clear_marks`], [`Engine::clear_mark`], a remove, a recover,
+    /// a wipe, any other cycle of the slug, and when the print differs.
     stat_caches: std::collections::HashMap<String, (SettingsPrint, mirror::StatCache)>,
     /// When `brctl download` was last asked for each evicted live file, by
     /// `(slug, rel)`; see [`Engine::ask_icloud`]. In memory only. A `Mutex`
@@ -1055,6 +1056,22 @@ impl Engine {
     pub fn clear_marks(&mut self) {
         self.marks.clear();
         self.stat_caches.clear();
+    }
+
+    /// Drop the root's watcher pair, so its next cycle cannot watcher-skip:
+    /// it runs the mirror pass and may still skip on C1-C9. Its clean mark
+    /// and stat cache are kept.
+    pub fn clear_watch(&mut self, slug: &str) {
+        if let Some(mark) = self.marks.get_mut(slug) {
+            mark.watch = None;
+        }
+    }
+
+    /// Drop the root's clean mark and stat cache, so its next cycle is a
+    /// full one that reads every file again.
+    pub fn clear_mark(&mut self, slug: &str) {
+        self.marks.remove(slug);
+        self.stat_caches.remove(slug);
     }
 
     /// Every unresolved conflict in a root's staging repo.
@@ -2370,8 +2387,8 @@ impl Engine {
         match mark {
             // Either skip is a clean finish against `watch`: a watcher skip
             // already holds it, and a C1-C9 skip's mirror pass ran after
-            // the read. Without this, a publish echo would end watcher skips
-            // until the next sweep.
+            // the read. Without this, a publish echo or a light sweep would
+            // end watcher skips until the next full cycle.
             Some(mut mark) if facts.skipped => {
                 mark.skipped = true;
                 mark.watch_skipped = facts.watch_skipped;
@@ -4174,6 +4191,33 @@ mod tests {
             !can_skip(Some(&unlisted_mark), &still_unlisted),
             "C9 no manifest at all"
         );
+    }
+
+    /// `clear_mark` drops the stat cache too, so the deep sweep's full cycle
+    /// reads an edit the stat key cannot see. The edit's blind key is planted.
+    #[test]
+    fn clear_mark_drops_the_stat_cache() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        a.engine.sync_root("proj-claude").unwrap();
+        a.engine.sync_root("proj-claude").unwrap();
+        assert!(a.engine.last_cycle_skipped("proj-claude"));
+
+        write(&a, "CLAUDE.md", b"two\n");
+        let rel = Path::new("CLAUDE.md");
+        let (root, staged) = (a.root.path().to_path_buf(), staging(&a));
+        let cache = &mut a.engine.stat_caches.get_mut("proj-claude").unwrap().1;
+        cache.plant(&root, &staged, rel);
+        a.engine.sync_root("proj-claude").unwrap();
+        assert!(a.engine.last_cycle_skipped("proj-claude"), "the plant hit");
+        assert_eq!(fs::read(staged.join(rel)).unwrap(), b"one\n");
+
+        a.engine.clear_mark("proj-claude");
+        a.engine.sync_root("proj-claude").unwrap();
+        assert!(!a.engine.last_cycle_skipped("proj-claude"));
+        assert_eq!(fs::read(staged.join(rel)).unwrap(), b"two\n");
     }
 
     /// A clean cycle that saw an unconsumed peer stub leaves a mark the
