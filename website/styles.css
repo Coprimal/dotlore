@@ -481,6 +481,10 @@ section h2,
   font-size: 0.875rem;
 }
 
+.note--brew {
+  font-size: 1rem;
+}
+
 .site-footer {
   border-top: 1px solid var(--border);
   color: var(--muted-foreground);
