@@ -445,6 +445,12 @@ fn cycle(
     // point reloads config from disk under the home lock, so there is no
     // in-memory invariant a poisoned lock would be protecting.
     let lock = || engine.lock().unwrap_or_else(PoisonError::into_inner);
+    // Epoch first, once per pass: a pending rejoin finishes, and the gate
+    // every root's cycle reloads is evaluated from settled state. Its own
+    // statement, so the guard is dropped before the next one.
+    if let Err(e) = lock().ensure_epoch() {
+        eprintln!("dotlore: epoch: {e:#}");
+    }
     // Its own statement, so the guard is dropped before the roots loop.
     // Settings are best-effort: a failure here must not stop root sync.
     // Changed or unknown settings may change what any root mirrors.
@@ -554,9 +560,11 @@ fn watch_filters(e: &Engine) -> Filters {
 
 /// Every tracked root plus the transport dir, minus what is not there yet.
 ///
-/// `<provider>/dotlore`, never the provider folder itself: that one may be the
-/// user's whole iCloud Drive, and watching it recursively would hold the
-/// daemon at one cycle per [`CAP`] forever.
+/// The transport dir is the cloud root (the joined epoch directory, which
+/// [`watch_pair`] looks for) and `<provider>/dotlore` above it, so a new
+/// `e-<id>` directory wakes the daemon too. Never the provider folder
+/// itself: that one may be the user's whole iCloud Drive, and watching it
+/// recursively would hold the daemon at one cycle per [`CAP`] forever.
 ///
 /// Dropping paths that do not exist is also how they get picked up later: a
 /// deleted root or a transport dir that no device has published into yet is
@@ -565,6 +573,7 @@ fn watch_filters(e: &Engine) -> Filters {
 fn wanted_paths(e: &Engine) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = e.cfg.roots.iter().map(|r| r.path.clone()).collect();
     v.push(e.cloud.base.clone());
+    v.extend(e.cloud_top_dir());
     v.retain(|p| p.exists());
     v.sort();
     v.dedup();
@@ -662,8 +671,9 @@ fn build_matchers(filters: &Filters) -> Vec<Matcher> {
 /// transport dir. Only an event whose paths are *all* ignored by every
 /// tracked root that contains them is dropped. A path that counts dirties
 /// every root containing it (a nested root marks both) and, under
-/// `<base>/<slug>/`, that slug; `<base>/_settings/` and anything else the
-/// transport dir holds dirty all.
+/// `<base>/<slug>/`, that slug; `<base>/_settings/`, an `e-<id>` epoch
+/// directory, anything else the transport dir holds and anything under
+/// `<provider>/dotlore` outside the joined epoch directory dirty all.
 fn dirty_for(
     matchers: &[Matcher],
     bases: &[PathBuf],
@@ -712,6 +722,10 @@ fn owners(matchers: &[Matcher], bases: &[PathBuf], p: &Path) -> Option<Vec<Strin
             return None;
         };
         let name = name.to_str().filter(|n| crate::repo::valid_slug(n))?;
+        // A new epoch directory beside a legacy layout, never a slug.
+        if crate::cloud::epoch_dir_id(name).is_some() {
+            return None;
+        }
         out.push(name.to_string());
     }
     (!out.is_empty()).then_some(out)
@@ -1014,9 +1028,7 @@ mod tests {
             max_file_mb: Some(7),
             ..Default::default()
         };
-        let cloud = crate::cloud::Cloud {
-            base: provider.path().join("dotlore"),
-        };
+        let cloud = crate::cloud::Cloud::new_open(provider.path().join("dotlore"));
         cloud
             .publish_settings(
                 &"b".repeat(32),

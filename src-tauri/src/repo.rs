@@ -596,11 +596,36 @@ impl Repo {
         Ok(false)
     }
 
+    /// Whether this device sent to `cloud` but nothing there carries what it
+    /// sent any more: a suspected wipe. iCloud placeholders count as present.
+    pub fn own_data_lost(&self, cloud: &Cloud) -> Result<bool> {
+        let key = provider_key(cloud);
+        match self.git.rev(&format!("refs/dotlore/sent/{key}")) {
+            Some(s) => Ok(!self.cloud_carries(cloud, &key, &s)?),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether this device ever reserved a bundle number in `cloud`: it
+    /// published there (or crashed mid-publish). A `sent` ref alone is not
+    /// that: adopting a peer's head sets it with no bundle of our own.
+    pub fn published_to(&self, cloud: &Cloud) -> Result<bool> {
+        Ok(self
+            .load_state()?
+            .providers
+            .get(&provider_key(cloud))
+            .is_some_and(|p| p.own_next_seq > 0))
+    }
+
     /// Bundle `main` into the provider folder, unless it is already there.
     ///
     /// The sequence number is reserved durably *before* the cloud is touched,
     /// so a crash mid-publish burns a number rather than risking a second,
     /// different bundle at one that is already taken.
+    ///
+    /// A closed cloud gate returns the typed [`cloud::CloudRefused`] error
+    /// (tell it apart with `downcast_ref`) before a number is reserved or a
+    /// bundle built; `sent` is left as it was.
     pub fn publish(&self, cloud: &Cloud) -> Result<Option<u64>> {
         let Some(main) = self.git.rev("refs/heads/main") else {
             return Ok(None);
@@ -624,6 +649,9 @@ impl Repo {
                 self.git.ok(&["update-ref", &sent_ref, &main])?;
                 return Ok(None);
             }
+        }
+        if !cloud.gate().is_open() {
+            return Err(anyhow::Error::new(cloud::CloudRefused));
         }
 
         let mut state = self.load_state()?;
@@ -2491,9 +2519,7 @@ mod tests {
 
     impl Fx {
         fn cloud(&self) -> Cloud {
-            Cloud {
-                base: self.provider.path().join("dotlore"),
-            }
+            Cloud::new_open(self.provider.path().join("dotlore"))
         }
         fn write(&self, rel: &str, body: &[u8]) {
             let p = self.root.path().join(rel);
@@ -2542,12 +2568,8 @@ mod tests {
 
     #[test]
     fn provider_key_separates_two_providers() {
-        let a = Cloud {
-            base: PathBuf::from("/tmp/one/dotlore"),
-        };
-        let b = Cloud {
-            base: PathBuf::from("/tmp/two/dotlore"),
-        };
+        let a = Cloud::new_open(PathBuf::from("/tmp/one/dotlore"));
+        let b = Cloud::new_open(PathBuf::from("/tmp/two/dotlore"));
         assert_ne!(provider_key(&a), provider_key(&b));
     }
 
@@ -3000,9 +3022,7 @@ mod tests {
         assert_eq!(fx.repo.publish(&fx.cloud()).unwrap(), Some(1));
 
         let other = TempDir::new().unwrap();
-        let cloud2 = Cloud {
-            base: other.path().join("dotlore"),
-        };
+        let cloud2 = Cloud::new_open(other.path().join("dotlore"));
         assert_eq!(fx.repo.publish(&cloud2).unwrap(), Some(1));
         assert!(other
             .path()
@@ -3010,6 +3030,60 @@ mod tests {
             .join(ID_A)
             .join("000001.bundle")
             .is_file());
+    }
+
+    /// A closed gate refuses before a sequence number is reserved: nothing
+    /// reaches the cloud, `sent` stays put and no number is burned.
+    #[test]
+    fn a_closed_gate_refuses_publish_without_burning_a_seq() {
+        let fx = fixture();
+        let cloud = fx.cloud();
+        fx.write("CLAUDE.md", b"one\n");
+        fx.commit();
+        assert_eq!(fx.repo.publish(&cloud).unwrap(), Some(1));
+
+        fx.write("CLAUDE.md", b"two\n");
+        fx.commit();
+        cloud.gate().set_open(false);
+        let err = fx.repo.publish(&cloud).unwrap_err();
+        assert!(err.downcast_ref::<cloud::CloudRefused>().is_some());
+        let dev = cloud
+            .slug_dir("proj-claude")
+            .unwrap()
+            .join("devices")
+            .join(ID_A);
+        let names: Vec<_> = fs::read_dir(&dev)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["000001.bundle"]);
+
+        cloud.gate().set_open(true);
+        assert_eq!(fx.repo.publish(&cloud).unwrap(), Some(2));
+    }
+
+    /// Our own bundles gone while `sent` is set is a suspected wipe; an
+    /// evicted (placeholder) bundle is still in the cloud.
+    #[test]
+    fn own_data_is_lost_only_when_our_sent_bundles_are_gone() {
+        let fx = fixture();
+        let cloud = fx.cloud();
+        assert!(!fx.repo.own_data_lost(&cloud).unwrap());
+        fx.write("CLAUDE.md", b"one\n");
+        fx.commit();
+        fx.repo.publish(&cloud).unwrap();
+        assert!(!fx.repo.own_data_lost(&cloud).unwrap());
+
+        let dev = cloud
+            .slug_dir("proj-claude")
+            .unwrap()
+            .join("devices")
+            .join(ID_A);
+        fs::rename(dev.join("000001.bundle"), dev.join(".000001.bundle.icloud")).unwrap();
+        assert!(!fx.repo.own_data_lost(&cloud).unwrap());
+
+        fs::remove_file(dev.join(".000001.bundle.icloud")).unwrap();
+        assert!(fx.repo.own_data_lost(&cloud).unwrap());
     }
 
     // --- fetch_bundles ----------------------------------------------------
@@ -3060,9 +3134,7 @@ mod tests {
         let (fx, b, _bh) = two_devices();
         let cloud = fx.cloud();
         let key = provider_key(&cloud);
-        let old = Cloud {
-            base: PathBuf::from("/old/provider/dotlore"),
-        };
+        let old = Cloud::new_open(PathBuf::from("/old/provider/dotlore"));
         let mut state = State::default();
         state.providers.insert(
             provider_key(&old),

@@ -3,17 +3,21 @@
 //! Layout: `<base>/<slug>/manifest.json` and
 //! `<base>/<slug>/devices/<device-id>/<seq:06>.bundle`, beside that device's
 //! `device.json` and one `name-<unix ms>.json` per rename, where `base` is
-//! `<provider_dir>/dotlore`. Settings snapshots live at
+//! `<provider_dir>/dotlore`, or an epoch directory `<provider_dir>/dotlore/e-<id>`
+//! beside its `epoch.json` (see [`CloudTop`]). Settings snapshots live at
 //! `<base>/_settings/<device-id>/<seq:06>.json`; `_settings` is never a slug,
 //! since an underscore cannot appear in one, and follows the same write-once
 //! rule. Nothing here is ever rewritten or deleted.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -116,9 +120,179 @@ pub struct SettingsRead {
     pub readable: Option<Vec<u8>>,
 }
 
-/// The provider folder, rooted at `<provider_dir>/dotlore`.
+/// The provider folder, rooted at `<provider_dir>/dotlore`, or at one epoch
+/// directory `<provider_dir>/dotlore/e-<id>` inside it.
 pub struct Cloud {
     pub base: PathBuf,
+    gate: CloudGate,
+}
+
+/// The switch every cloud write checks first. Clones share one state, so the
+/// engine can close the gate of every `Cloud` it handed out at once. Open by
+/// default.
+#[derive(Clone, Default, Debug)]
+pub struct CloudGate {
+    closed: Arc<AtomicBool>,
+}
+
+impl CloudGate {
+    pub fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn set_open(&self, open: bool) {
+        self.closed.store(!open, Ordering::SeqCst);
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.is_open() {
+            Ok(())
+        } else {
+            Err(anyhow::Error::new(CloudRefused))
+        }
+    }
+}
+
+/// A cloud write refused by a closed [`CloudGate`]. Callers tell it from a
+/// real failure with `err.downcast_ref::<CloudRefused>()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudRefused;
+
+impl fmt::Display for CloudRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cloud writes are paused")
+    }
+}
+
+impl std::error::Error for CloudRefused {}
+
+/// The highest `epoch.json` format this build understands.
+pub const EPOCH_FORMAT: u32 = 1;
+
+/// `epoch.json` is a few hundred bytes; anything past this is not one.
+pub const MAX_EPOCH_BYTES: u64 = 64 * 1024;
+
+/// `e-<id>/epoch.json`: written once, before anything else in the epoch
+/// directory. Untrusted: [`CloudTop::read_epoch`] validates it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Epoch {
+    pub id: String,
+    pub format: u32,
+    pub created_at: u64,
+    pub created_by: String,
+    pub recipient: Option<String>,
+    pub slugs: Vec<String>,
+}
+
+/// What an epoch directory says about its `epoch.json`. A file that does not
+/// parse or validate reads as `Absent`: it is not a usable epoch.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum EpochRead {
+    Absent,
+    Stub,
+    Present(Epoch),
+}
+
+/// The top `<provider_dir>/dotlore`, which holds the epoch directories (and
+/// the legacy layout). Not gated: only the engine's wipe and recovery write
+/// here.
+pub struct CloudTop {
+    pub base: PathBuf,
+}
+
+/// An epoch id: exactly 16 lowercase ASCII letters or digits.
+fn valid_epoch_id(id: &str) -> bool {
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// The id of an epoch directory name `e-<id>`.
+pub fn epoch_dir_id(name: &str) -> Option<&str> {
+    name.strip_prefix("e-").filter(|id| valid_epoch_id(id))
+}
+
+impl CloudTop {
+    /// `<base>/e-<id>`, for a valid id only.
+    pub fn epoch_dir(&self, id: &str) -> Result<PathBuf> {
+        if !valid_epoch_id(id) {
+            bail!("invalid epoch id {id:?}");
+        }
+        Ok(self.base.join(format!("e-{id}")))
+    }
+
+    /// Sorted names of the `e-<id>` directories. One holding a
+    /// `manifest.json` (plain or an iCloud stub) is a legacy project of that
+    /// name, never an epoch. Symlinks are not followed.
+    pub fn epoch_dirs(&self) -> Vec<String> {
+        let mut out: Vec<String> = fs::read_dir(&self.base)
+            .map(|es| {
+                es.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| epoch_dir_id(n).is_some())
+                    .filter(|n| {
+                        let dir = self.base.join(n);
+                        !dir.join("manifest.json").exists()
+                            && !dir.join(".manifest.json.icloud").exists()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    /// The `epoch.json` of `e-<id>`. A plain file wins over a stub beside it;
+    /// a stub alone is asked to download.
+    pub fn read_epoch(&self, id: &str) -> EpochRead {
+        let Ok(dir) = self.epoch_dir(id) else {
+            return EpochRead::Absent;
+        };
+        let path = dir.join("epoch.json");
+        if path.exists() {
+            return match read_epoch_file(&path).filter(|e| valid_epoch(e, id)) {
+                Some(e) => EpochRead::Present(e),
+                None => EpochRead::Absent,
+            };
+        }
+        if dir.join(".epoch.json.icloud").exists() {
+            download_stub(&path);
+            return EpochRead::Stub;
+        }
+        EpochRead::Absent
+    }
+
+    /// Writes `e-<id>/epoch.json` once; an existing file is kept as it is.
+    pub fn write_epoch_once(&self, e: &Epoch) -> Result<()> {
+        let path = self.epoch_dir(&e.id)?.join("epoch.json");
+        write_once(&path, &serde_json::to_vec(e)?)
+    }
+}
+
+/// At most one byte past the cap is read, so a huge planted file is never
+/// read in full.
+fn read_epoch_file(path: &Path) -> Option<Epoch> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_EPOCH_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_EPOCH_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The directory name is the only trustworthy id; every slug must be one a
+/// staging repo accepts. A newer `format` is not rejected here: the engine
+/// decides what an unknown format means.
+fn valid_epoch(e: &Epoch, dir_id: &str) -> bool {
+    e.id == dir_id
+        && valid_device(&e.created_by)
+        && e.slugs.iter().all(|s| crate::repo::valid_slug(s))
 }
 
 /// The seq of a bundle name: exactly six ASCII digits plus `.bundle`.
@@ -143,6 +317,19 @@ fn checked(base: &Path, name: &str) -> Result<PathBuf> {
 }
 
 impl Cloud {
+    pub fn new(base: PathBuf, gate: CloudGate) -> Self {
+        Cloud { base, gate }
+    }
+
+    /// A `Cloud` with a gate of its own that is open.
+    pub fn new_open(base: PathBuf) -> Self {
+        Cloud::new(base, CloudGate::default())
+    }
+
+    pub fn gate(&self) -> &CloudGate {
+        &self.gate
+    }
+
     pub fn slug_dir(&self, slug: &str) -> Result<PathBuf> {
         checked(&self.base, slug)
     }
@@ -211,6 +398,7 @@ impl Cloud {
 
     /// No-op when the manifest already exists.
     pub fn write_manifest_once(&self, m: &Manifest) -> Result<()> {
+        self.gate.check()?;
         let path = self.slug_dir(&m.slug)?.join("manifest.json");
         write_once(&path, &serde_json::to_vec(m)?)
     }
@@ -366,6 +554,7 @@ impl Cloud {
     /// Install `src` as `<seq:06>.bundle` without ever replacing an existing
     /// final bundle. A byte-identical final name is an idempotent retry.
     pub fn publish_bundle(&self, slug: &str, device: &str, seq: u64, src: &Path) -> Result<()> {
+        self.gate.check()?;
         // Past six digits the name no longer matches what `list_bundles`
         // accepts: the bundle would be published but invisible everywhere.
         if seq >= 1_000_000 {
@@ -433,6 +622,7 @@ impl Cloud {
     /// Writes `bytes` as `_settings/<device_id>/<seq:06>.json` once; an
     /// existing file of that name is kept as it is.
     pub fn publish_settings(&self, device_id: &str, seq: u64, bytes: &[u8]) -> Result<()> {
+        self.gate.check()?;
         // Past six digits the name no longer matches what `settings_seqs`
         // accepts: the snapshot would be published but invisible everywhere.
         if seq >= 1_000_000 {
@@ -490,6 +680,7 @@ impl Cloud {
     /// cloud file is ever rewritten. A no-op when the newest name already
     /// matches, or while that newest file is not readable yet.
     pub fn write_device_name(&self, slug: &str, device_id: &str, name: &str) -> Result<()> {
+        self.gate.check()?;
         let dir = checked(&self.slug_dir(slug)?.join("devices"), device_id)?;
         let body = serde_json::to_vec(&DeviceFile {
             name: name.to_string(),
@@ -867,9 +1058,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn cloud(td: &TempDir) -> Cloud {
-        Cloud {
-            base: td.path().join("dotlore"),
-        }
+        Cloud::new_open(td.path().join("dotlore"))
     }
 
     fn src_file(td: &TempDir, name: &str, body: &str) -> PathBuf {
@@ -1680,5 +1869,134 @@ mod tests {
         let dir = c.base.join(SETTINGS_DIR).join(&id);
         assert_eq!(dir_names(&dir), vec!["999999.json"]);
         assert_eq!(c.settings_max_seq(&id), 999_999);
+    }
+
+    fn top(td: &TempDir) -> CloudTop {
+        CloudTop {
+            base: td.path().join("dotlore"),
+        }
+    }
+
+    fn epoch(id: &str, created_at: u64) -> Epoch {
+        Epoch {
+            id: id.to_string(),
+            format: 1,
+            created_at,
+            created_by: "a".repeat(32),
+            recipient: None,
+            slugs: vec!["proj-claude".to_string()],
+        }
+    }
+
+    const ID: &str = "0123456789abcdef";
+
+    #[test]
+    fn epoch_json_is_written_once() {
+        let td = TempDir::new().unwrap();
+        let t = top(&td);
+        t.write_epoch_once(&epoch(ID, 10)).unwrap();
+        t.write_epoch_once(&epoch(ID, 99)).unwrap();
+
+        assert_eq!(t.read_epoch(ID), EpochRead::Present(epoch(ID, 10)));
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(t.base.join(format!("e-{ID}/epoch.json"))).unwrap())
+                .unwrap();
+        assert_eq!(raw["recipient"], serde_json::Value::Null);
+        assert_eq!(t.epoch_dirs(), vec![format!("e-{ID}")]);
+    }
+
+    #[test]
+    fn a_stubbed_epoch_json_reads_as_stub() {
+        let td = TempDir::new().unwrap();
+        let t = top(&td);
+        let dir = t.base.join(format!("e-{ID}"));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(t.read_epoch(ID), EpochRead::Absent);
+
+        fs::write(dir.join(".epoch.json.icloud"), "").unwrap();
+        assert_eq!(t.read_epoch(ID), EpochRead::Stub);
+    }
+
+    #[test]
+    fn an_untrusted_epoch_json_is_rejected() {
+        let td = TempDir::new().unwrap();
+        let t = top(&td);
+        let dir = t.base.join(format!("e-{ID}"));
+        fs::create_dir_all(&dir).unwrap();
+        let put = |e: &Epoch, pad: usize| {
+            let mut bytes = serde_json::to_vec(e).unwrap();
+            bytes.extend(vec![b' '; pad]);
+            fs::write(dir.join("epoch.json"), bytes).unwrap();
+        };
+
+        // A newer format still reads: the engine decides what to do with it.
+        let mut newer = epoch(ID, 1);
+        newer.format = 2;
+        put(&newer, 0);
+        assert_eq!(t.read_epoch(ID), EpochRead::Present(newer));
+
+        let mut bad_slug = epoch(ID, 1);
+        bad_slug.slugs = vec!["../x".to_string()];
+        for (e, pad) in [
+            (epoch("fedcba9876543210", 1), 0),
+            (epoch(ID, 1), MAX_EPOCH_BYTES as usize),
+            (bad_slug, 0),
+        ] {
+            put(&e, pad);
+            assert_eq!(t.read_epoch(ID), EpochRead::Absent, "{e:?} pad {pad}");
+        }
+        assert_eq!(t.read_epoch("../x"), EpochRead::Absent);
+    }
+
+    #[test]
+    fn epoch_dirs_skip_legacy_projects_and_other_names() {
+        let td = TempDir::new().unwrap();
+        let t = top(&td);
+        let other = "abcdefabcdef0000";
+        let legacy = "0000aaaabbbbcccc";
+        for name in [
+            format!("e-{ID}"),
+            format!("e-{other}"),
+            format!("e-{legacy}"),
+            "e-0123456789ABCDEF".to_string(),
+            "e-short".to_string(),
+            "proj-claude".to_string(),
+        ] {
+            fs::create_dir_all(t.base.join(name)).unwrap();
+        }
+        fs::write(t.base.join(format!("e-{legacy}/manifest.json")), "{}").unwrap();
+        fs::write(t.base.join("e-1111222233334444"), "").unwrap();
+
+        assert_eq!(
+            t.epoch_dirs(),
+            vec![format!("e-{ID}"), format!("e-{other}")]
+        );
+    }
+
+    #[test]
+    fn a_closed_gate_refuses_every_cloud_write() {
+        let td = TempDir::new().unwrap();
+        let gate = CloudGate::default();
+        let c = Cloud::new(td.path().join("dotlore"), gate.clone());
+        let src = src_file(&td, "a.bundle", "one");
+        let id = "a".repeat(32);
+        gate.set_open(false);
+
+        let refused = |r: Result<()>| {
+            assert!(r.unwrap_err().downcast_ref::<CloudRefused>().is_some());
+        };
+        refused(c.publish_bundle("s", &id, 1, &src));
+        refused(c.write_manifest_once(&Manifest {
+            slug: "s".to_string(),
+            display_name: "s".to_string(),
+            is_agent: false,
+        }));
+        refused(c.write_device_name("s", &id, "Mac"));
+        refused(c.publish_settings(&id, 1, &snapshot_bytes(1)));
+        assert!(!c.base.exists(), "a refused write left files behind");
+
+        gate.set_open(true);
+        c.publish_bundle("s", &id, 1, &src).unwrap();
+        assert_eq!(c.max_seq("s", &id), 1);
     }
 }

@@ -364,12 +364,11 @@ pub async fn cloud_upload(state: State<'_, AppState>) -> Result<UploadState, Str
     let cache = state.uploaded.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_cfg(&home)?;
-        let Some(provider) = cfg.provider_dir else {
+        let Some(provider) = cfg.provider_dir.clone() else {
             return Ok(UploadState::Unknown);
         };
-        let cloud = Cloud {
-            base: engine::cloud_folder(&provider),
-        };
+        // Read-only: the joined epoch directory, or the legacy top.
+        let cloud = Cloud::new_open(engine::cloud_root(&cfg, &provider));
         let slugs: Vec<String> = cfg.roots.into_iter().map(|r| r.slug).collect();
         Ok(cloud.upload_state(&slugs, &cfg.device_id, |p| {
             cached_upload_probe(&cache, p, crate::upload_mac::is_uploaded)

@@ -21,13 +21,13 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::{self, Cloud, Manifest};
-use crate::config::{self, Config, HomeLock, Root};
+use crate::cloud::{self, Cloud, CloudGate, CloudRefused, CloudTop, Epoch, EpochRead, Manifest};
+use crate::config::{self, Config, EpochRef, HomeLock, RejoinPending, Root};
 use crate::conflict;
 use crate::git::{self, Git};
 use crate::mirror::{self, FileState, Node};
@@ -165,6 +165,9 @@ pub struct AddSeed {
     device_name: String,
     device_id: String,
     cloud_base: PathBuf,
+    /// The gate of the `Cloud` the add started from: the engine's own, or a
+    /// wipe or rejoin re-add permit. Never a fresh open one.
+    cloud_gate: CloudGate,
     /// Exclusive lock held until drop so another process cannot archive this
     /// staging repo while [`AddSeed::materialize`] copies pattern matches.
     _reservation: File,
@@ -192,11 +195,9 @@ impl AddSeed {
         repo.limits = self.limits;
         project::write(&repo.staging, &file)?;
         fs::write(repo.staging.join(project::IGNORE_FILE), &self.ignore)?;
-        // `cloud_base` is already `<provider>/dotlore`. `cloud_at` would append
-        // another `dotlore` segment.
-        let cloud = Cloud {
-            base: self.cloud_base.clone(),
-        };
+        // `cloud_base` is already the cloud root (`<provider>/dotlore` or its
+        // joined epoch directory). `cloud_at` would append another segment.
+        let cloud = Cloud::new(self.cloud_base.clone(), self.cloud_gate.clone());
         cloud.write_manifest_once(&Manifest {
             slug: self.slug.clone(),
             display_name: self.display_name.clone(),
@@ -563,20 +564,34 @@ pub struct Engine {
     /// `(slug, rel)`; see [`Engine::ask_icloud`]. In memory only. A `Mutex`
     /// because the cycle holds `&self`, as with `trash_written`.
     icloud_asks: Mutex<std::collections::HashMap<(String, PathBuf), Instant>>,
+    /// Set by [`Engine::evaluate_epoch_locked`] when a readable `epoch.json`
+    /// has a format this build does not know: every root reports it.
+    epoch_error: Option<String>,
+    /// Set by [`Engine::evaluate_epoch_locked`] when the joined epoch's
+    /// `epoch.json` is gone and its grace has run out:
+    /// [`Engine::ensure_epoch`] recreates it from these original values.
+    recover_epoch: Option<EpochRef>,
+    /// Set by a cycle that refused because this device's own bundles are
+    /// gone; [`Engine::run_cycle_from`] persists the folder's grace start.
+    grace_wanted: AtomicBool,
 }
 
 impl Engine {
     /// Requires a configured provider folder; use [`configure_provider`]
     /// first on a fresh install.
     pub fn new(home: &Path, home_dir: &Path, cfg: Config) -> Result<Engine> {
-        let provider = cfg
-            .provider_dir
-            .clone()
-            .ok_or_else(|| anyhow!("no provider folder is configured"))?;
-        Ok(Engine {
+        Engine::assemble(home, home_dir, cfg)
+    }
+
+    /// An engine on `cfg`'s cloud root. Its write gate starts closed: the
+    /// first [`Engine::reload`] (every entry point) evaluates it.
+    fn assemble(home: &Path, home_dir: &Path, cfg: Config) -> Result<Engine> {
+        let gate = CloudGate::default();
+        gate.set_open(false);
+        let mut e = Engine {
             home: home.to_path_buf(),
             home_dir: home_dir.to_path_buf(),
-            cloud: cloud_at(&provider),
+            cloud: Cloud::new(PathBuf::new(), gate),
             cfg,
             pending_adds: Vec::new(),
             trash_written: AtomicBool::new(false),
@@ -585,7 +600,12 @@ impl Engine {
             marks: std::collections::HashMap::new(),
             stat_caches: std::collections::HashMap::new(),
             icloud_asks: Mutex::new(std::collections::HashMap::new()),
-        })
+            epoch_error: None,
+            recover_epoch: None,
+            grace_wanted: AtomicBool::new(false),
+        };
+        e.set_cloud_root()?;
+        Ok(e)
     }
 
     // --- public entry points ----------------------------------------------
@@ -597,7 +617,18 @@ impl Engine {
     /// rest of the app can keep reading other roots. The lock is taken again
     /// only to register. Those takes are sequential, not nested.
     pub fn add_root(&mut self, path: &Path, slug: Option<&str>) -> Result<AddRootReport> {
-        match self.begin_add_root(path, slug)? {
+        self.add_root_with(path, slug, None)
+    }
+
+    /// [`Engine::add_root`], writing through `permit` (a wipe's re-add
+    /// permit on the joined epoch directory) instead of the engine's cloud.
+    fn add_root_with(
+        &mut self,
+        path: &Path,
+        slug: Option<&str>,
+        permit: Option<&Cloud>,
+    ) -> Result<AddRootReport> {
+        match self.begin_add_root_with(path, slug, permit)? {
             AddRootStart::Done(report) => Ok(report),
             AddRootStart::Seed(seed) => {
                 let report = match seed.materialize() {
@@ -619,9 +650,21 @@ impl Engine {
     /// Validate, init the staging repo, and either link an existing slug or
     /// hand back an [`AddSeed`] the caller materializes without this lock.
     pub fn begin_add_root(&mut self, path: &Path, slug: Option<&str>) -> Result<AddRootStart> {
+        self.begin_add_root_with(path, slug, None)
+    }
+
+    fn begin_add_root_with(
+        &mut self,
+        path: &Path,
+        slug: Option<&str>,
+        permit: Option<&Cloud>,
+    ) -> Result<AddRootStart> {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
-        let cloud = self.cloud();
+        let cloud = match permit {
+            Some(p) => Cloud::new(p.base.clone(), p.gate().clone()),
+            None => self.cloud(),
+        };
 
         // Every rejection happens before the first byte is written anywhere.
         let path = resolve_target(path)?;
@@ -655,54 +698,16 @@ impl Engine {
                 "the manifest for {slug} exists but could not be read; retry once the \
                  provider has finished downloading it"
             ),
+            // A new project: an epoch directory's name is not a slug it may
+            // take. Re-adds of an existing slug (wipe, rejoin) are exempt.
+            None if permit.is_none() && cloud::epoch_dir_id(&slug).is_some() => {
+                bail!("{slug} is a reserved name; pick another slug")
+            }
             None => {}
         }
 
-        let reservation = Self::reserve_add(&self.home, &slug)?;
         self.pending_adds.push((slug.clone(), path.clone()));
-        let prepared = (|| -> Result<AddSeed> {
-            self.archive_stale_staging(&slug)?;
-            Repo::init(
-                &self.home,
-                &slug,
-                &path,
-                &self.cfg.device_name,
-                &self.cfg.device_id,
-            )?;
-            let display_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| slug.clone());
-            let root = Root {
-                slug: slug.clone(),
-                path: path.clone(),
-                initializing: false,
-            };
-            // Written before the first commit so both arrive with the history
-            // every other device links to. `link_root_locked` writes neither.
-            let ignore = self
-                .cfg
-                .default_ignore
-                .as_deref()
-                .unwrap_or(project::DEFAULT_NEVER_IGNORE)
-                .to_string();
-            let patterns = project::patterns_for(&root, &self.home_dir, &self.cfg);
-            Ok(AddSeed {
-                slug: slug.clone(),
-                path: path.clone(),
-                patterns,
-                ignore,
-                limits: Limits::from_config(&self.cfg),
-                display_name,
-                is_agent: root.is_agent(&self.home_dir),
-                home: self.home.clone(),
-                home_dir: self.home_dir.clone(),
-                device_name: self.cfg.device_name.clone(),
-                device_id: self.cfg.device_id.clone(),
-                cloud_base: cloud.base.clone(),
-                _reservation: reservation,
-            })
-        })();
+        let prepared = self.prepare_seed(&cloud, &slug, &path);
         match prepared {
             Ok(seed) => Ok(AddRootStart::Seed(seed)),
             Err(err) => {
@@ -710,6 +715,55 @@ impl Engine {
                 Err(err)
             }
         }
+    }
+
+    /// Init `slug`'s staging repo and hand back the seed that copies `path`'s
+    /// pattern matches and publishes them through `cloud`. Takes the add
+    /// reservation; does not register the root.
+    fn prepare_seed(&self, cloud: &Cloud, slug: &str, path: &Path) -> Result<AddSeed> {
+        let reservation = Self::reserve_add(&self.home, slug)?;
+        self.archive_stale_staging(slug)?;
+        Repo::init(
+            &self.home,
+            slug,
+            path,
+            &self.cfg.device_name,
+            &self.cfg.device_id,
+        )?;
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| slug.to_string());
+        let root = Root {
+            slug: slug.to_string(),
+            path: path.to_path_buf(),
+            initializing: false,
+        };
+        // Written before the first commit so both arrive with the history
+        // every other device links to. `link_root_locked` writes neither.
+        let ignore = self
+            .cfg
+            .default_ignore
+            .as_deref()
+            .unwrap_or(project::DEFAULT_NEVER_IGNORE)
+            .to_string();
+        let patterns = project::patterns_for(&root, &self.home_dir, &self.cfg);
+        Ok(AddSeed {
+            slug: slug.to_string(),
+            path: path.to_path_buf(),
+            patterns,
+            ignore,
+            limits: Limits::from_config(&self.cfg),
+            display_name,
+            is_agent: root.is_agent(&self.home_dir),
+            home: self.home.clone(),
+            home_dir: self.home_dir.clone(),
+            device_name: self.cfg.device_name.clone(),
+            device_id: self.cfg.device_id.clone(),
+            cloud_base: cloud.base.clone(),
+            cloud_gate: cloud.gate().clone(),
+            _reservation: reservation,
+        })
     }
 
     /// Register a root whose staging history [`AddSeed::materialize`] already
@@ -833,8 +887,15 @@ impl Engine {
         Ok(self.cfg.roots.iter().map(|r| r.slug.clone()).collect())
     }
 
-    /// One cycle for every currently registered root, under one lock.
+    /// One cycle for every currently registered root, under one lock, after
+    /// [`Engine::ensure_epoch`] (which takes the lock itself, so it runs
+    /// first).
     pub fn sync_all(&mut self) -> Result<Vec<(String, RootStatus)>> {
+        // Best-effort: the gate `reload` evaluates below still holds every
+        // write back while the epoch state is unsettled.
+        if let Err(e) = self.ensure_epoch() {
+            eprintln!("dotlore: epoch: {e:#}");
+        }
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
         let cloud = self.cloud();
@@ -864,7 +925,22 @@ impl Engine {
         self.sync_settings_locked(&g, &cloud)
     }
 
+    /// Nothing while the cloud gate is closed: settings are neither read
+    /// from an epoch this device is leaving nor written anywhere.
     fn sync_settings_locked(&mut self, g: &HomeLock, cloud: &Cloud) -> Result<bool> {
+        if !cloud.gate().is_open() {
+            return Ok(false);
+        }
+        let changed = self.import_settings_locked(g, cloud)?;
+        match self.republish_settings(cloud) {
+            Err(e) if !is_refused(&e) => Err(e),
+            _ => Ok(changed),
+        }
+    }
+
+    /// The import half of [`Engine::sync_settings_locked`]: apply every other
+    /// device's newest snapshot under `cloud`. Returns whether config changed.
+    fn import_settings_locked(&mut self, g: &HomeLock, cloud: &Cloud) -> Result<bool> {
         let trash_cap = self.trash_max_mb();
         let mut changed = false;
         for dev in cloud.settings_devices() {
@@ -888,7 +964,6 @@ impl Engine {
         if self.trash_max_mb() != trash_cap {
             self.prune_trash_locked(g);
         }
-        self.republish_settings(cloud)?;
         Ok(changed)
     }
 
@@ -968,43 +1043,125 @@ impl Engine {
         self.save(&g)
     }
 
-    /// Delete `<provider>/dotlore` for every device, then this device's
+    /// Start a new epoch `<provider>/dotlore/e-<id>/` for every device,
+    /// delete everything else in `<provider>/dotlore`, then this device's
     /// `repos/`, `recovery/` and `tmp/`, and add every registered root again
-    /// so each one re-seeds from the current patterns. `config.json` and the
-    /// lock files are kept.
+    /// so each one re-seeds from the current patterns into the new epoch.
+    /// `config.json` and the lock files are kept. See
+    /// [`Engine::wipe_cloud_data_with`].
+    pub fn wipe_cloud_data(&mut self) -> Result<WipeReport> {
+        self.wipe_cloud_data_with(cloud::EPOCH_FORMAT, None, |_| Ok(()))
+    }
+
+    /// [`Engine::wipe_cloud_data`] with the new epoch's `format` and
+    /// `recipient`, running `before_readd` on the new epoch directory (with
+    /// the re-add permit) after it is joined and before any root is added.
     ///
     /// The one scoped exception to "the cloud is immutable", reached only when
     /// the user asks for it. Never call it from a sync path. Every target is
-    /// checked before the first delete: a symlink or a non-directory stops
-    /// the wipe with nothing removed. The home lock is dropped before each
-    /// re-add because [`add_root`] locks again itself. A root that cannot be
-    /// added again is left unregistered and reported in `failed`.
-    pub fn wipe_cloud_data(&mut self) -> Result<WipeReport> {
+    /// checked before the first write: a symlink or a non-directory stops
+    /// the wipe with nothing written or removed. `e-<new>/epoch.json` is
+    /// written first, so an interrupted delete still leaves the new epoch in
+    /// place, and its `created_at` outranks every epoch known before. The
+    /// home lock is dropped before each re-add because [`add_root`] locks
+    /// again itself. A root that cannot be added again is left unregistered
+    /// and reported in `failed`.
+    pub fn wipe_cloud_data_with(
+        &mut self,
+        format: u32,
+        recipient: Option<String>,
+        before_readd: impl FnOnce(&Cloud) -> Result<()>,
+    ) -> Result<WipeReport> {
         let g = config::lock(&self.home)?;
         // `reload` already refuses a config without a provider folder.
         self.reload(&g)?;
         if !self.pending_adds.is_empty() {
             bail!("an add is in progress");
         }
+        let (provider, top) = self.provider_top()?;
+        if !provider.is_dir() {
+            bail!("provider folder {} is missing", provider.display());
+        }
         self.marks.clear();
         self.stat_caches.clear();
 
-        // The cloud goes first: with a manifest left behind, the re-add
-        // below would link instead of seeding.
-        let mut targets = vec![self.cloud().base];
+        let mut targets = vec![top.base.clone()];
         targets.extend(["repos", "recovery", "tmp"].map(|d| self.home.join(d)));
         let mut present = Vec::new();
-        for t in &targets {
+        for t in &targets[1..] {
             if removable_dir(t)? {
                 present.push(t);
             }
+        }
+        removable_dir(&top.base)?;
+
+        let key = top_key(&top.base);
+        let known = top
+            .epoch_dirs()
+            .iter()
+            .filter_map(|n| cloud::epoch_dir_id(n))
+            .filter_map(|id| match top.read_epoch(id) {
+                EpochRead::Present(e) => Some(e.created_at),
+                _ => None,
+            })
+            .chain(self.cfg.joined_epoch.get(&key).map(|j| j.created_at))
+            .chain(
+                self.cfg
+                    .rejoin_pending
+                    .get(&key)
+                    .map(|p| p.epoch.created_at),
+            )
+            .max();
+        let roots = self.cfg.roots.clone();
+        let epoch = Epoch {
+            id: new_epoch_id()?,
+            format,
+            created_at: known.map_or(unix_now(), |k| unix_now().max(k.saturating_add(1))),
+            created_by: self.cfg.device_id.clone(),
+            recipient,
+            slugs: roots
+                .iter()
+                .filter(|r| root_present(&r.path))
+                .map(|r| r.slug.clone())
+                .collect(),
+        };
+        // The new epoch goes first: with it in place, no device can mistake
+        // what follows for anything but a wipe.
+        top.write_epoch_once(&epoch)?;
+        let epoch_dir = top.epoch_dir(&epoch.id)?;
+        let keep = epoch_dir.file_name().map(|n| n.to_os_string());
+        for entry in
+            fs::read_dir(&top.base).with_context(|| format!("listing {}", top.base.display()))?
+        {
+            let entry = entry?;
+            if Some(entry.file_name()) == keep {
+                continue;
+            }
+            let p = entry.path();
+            // `symlink_metadata`: a symlink is removed, never followed.
+            let res = if fs::symlink_metadata(&p)?.is_dir() {
+                fs::remove_dir_all(&p)
+            } else {
+                fs::remove_file(&p)
+            };
+            res.with_context(|| format!("deleting {}", p.display()))?;
         }
         for t in present {
             fs::remove_dir_all(t).with_context(|| format!("deleting {}", t.display()))?;
         }
 
-        let roots = self.cfg.roots.clone();
+        // Joined before the first re-add, with nothing left that closes the
+        // gate: a wipe during a grace or a pending rejoin keeps every root.
+        self.cfg.rejoin_pending.remove(&key);
+        self.cfg.epoch_timers.remove(&key);
+        self.cfg.joined_epoch.insert(key, EpochRef::from(&epoch));
+        self.save(&g)?;
+        self.set_cloud_root()?;
+        self.cloud.gate().set_open(true);
         drop(g);
+
+        let permit = Cloud::new(epoch_dir, CloudGate::default());
+        before_readd(&permit)?;
 
         // Each root leaves the config only right before it is added again, so
         // a crash mid-loop loses at most the root in flight; the rest stay
@@ -1017,8 +1174,19 @@ impl Engine {
             self.cfg.roots.retain(|r| r.slug != root.slug);
             self.save(&g)?;
             drop(g);
-            match self.add_root(&root.path, Some(&root.slug)) {
+            match self.add_root_with(&root.path, Some(&root.slug), Some(&permit)) {
                 Ok(_) => readded.push(root.slug),
+                Err(e) if is_refused(&e) => {
+                    // The permit's gate is open, so this is not expected;
+                    // should it happen, register the root again (it left the
+                    // config above) so the next cycle retries it.
+                    let g = config::lock(&self.home)?;
+                    self.reload(&g)?;
+                    if !self.cfg.roots.iter().any(|r| r.slug == root.slug) {
+                        self.cfg.roots.push(root);
+                        self.save(&g)?;
+                    }
+                }
                 Err(e) => failed.push((root.slug, format!("{e:#}"))),
             }
         }
@@ -1939,9 +2107,8 @@ impl Engine {
                 self.trash_written.store(true, Ordering::Relaxed);
             }
             match outcome? {
-                ResumeOutcome::Finished => {
-                    repo.publish(&cloud)?;
-                }
+                // A closed gate only defers the publish to a later cycle.
+                ResumeOutcome::Finished => self.publish_unless_refused(&repo, &cloud, slug)?,
                 ResumeOutcome::Pending(_) => return Ok(ResolveOutcome::Pending),
                 // A journal is still open, so no new transaction can start.
                 // Re-show the refreshed state rather than claim a save.
@@ -1985,7 +2152,7 @@ impl Engine {
             return Ok(ResolveOutcome::Pending);
         }
         tx.finalize(&repo)?;
-        repo.publish(&cloud)?;
+        self.publish_unless_refused(&repo, &cloud, slug)?;
         let status = root_status(&repo)?;
         self.settle(&g, slug, &status)?;
         Ok(ResolveOutcome::Applied(status))
@@ -2365,6 +2532,12 @@ impl Engine {
     ) -> Result<RootStatus> {
         let mark = self.marks.remove(slug);
         let root = self.root_cfg(slug)?;
+        // A rejoin re-adds it later; its repo is not opened before then.
+        if self.epoch_error.is_none() && self.awaiting_rejoin(slug) {
+            self.stat_caches.remove(slug);
+            self.record_change_key(slug, &RootStatus::Pending, &CycleFacts::default(), false);
+            return Ok(RootStatus::Pending);
+        }
         // Best-effort: a failure here must not stop the root's sync.
         if let Err(e) = self.migrate_root(g, &root) {
             eprintln!("dotlore: migrate {slug}: {e:#}");
@@ -2585,17 +2758,41 @@ impl Engine {
         cache: Option<&mut mirror::StatCache>,
     ) -> (RootStatus, CycleFacts) {
         let mut facts = CycleFacts::default();
+        // A closed gate is a wait, not a failure: `Pending`, no clean mark
+        // (only Synced and Conflicts get one) and no stuck bump.
+        let mut refused = false;
         let status = match self.cycle(cloud, root, mode, mark, watch, cache, &mut facts) {
             Ok(s) => s,
+            Err(e) if is_refused(&e) => {
+                refused = true;
+                RootStatus::Pending
+            }
             Err(e) => RootStatus::Error(format!("{e:#}")),
         };
-        self.set_change_key(&root.slug, &status, &facts);
+        if self.grace_wanted.swap(false, Ordering::SeqCst) {
+            if let Err(e) = self.start_grace() {
+                eprintln!("dotlore: epoch grace: {e:#}");
+            }
+        }
+        self.record_change_key(&root.slug, &status, &facts, !refused);
         (status, facts)
     }
 
     /// Hash `status`, `facts` and the settings that shape the root's file
     /// rows into its change key. No git, no I/O.
     fn set_change_key(&mut self, slug: &str, status: &RootStatus, facts: &CycleFacts) {
+        self.record_change_key(slug, status, facts, true);
+    }
+
+    /// [`Engine::set_change_key`]; `stuck` false never bumps the stuck
+    /// counter (a cycle that waited on the cloud gate is not stuck).
+    fn record_change_key(
+        &mut self,
+        slug: &str,
+        status: &RootStatus,
+        facts: &CycleFacts,
+        stuck: bool,
+    ) {
         let mut too_large = facts.skipped_too_large.clone();
         too_large.sort();
         let mut symlinks = facts.skipped_symlinks.clone();
@@ -2613,7 +2810,10 @@ impl Engine {
         self.max_file_mb().hash(&mut h);
         self.sensitive_patterns().hash(&mut h);
         // Nothing above came from the live folder, yet the UI still lists it.
-        if !facts.captured && !matches!(status, RootStatus::Synced | RootStatus::Conflicts(_)) {
+        if stuck
+            && !facts.captured
+            && !matches!(status, RootStatus::Synced | RootStatus::Conflicts(_))
+        {
             self.stuck_cycles += 1;
             self.stuck_cycles.hash(&mut h);
         }
@@ -2634,6 +2834,18 @@ impl Engine {
         if git::which_git().is_none() {
             return Ok(RootStatus::GitMissing);
         }
+        if let Some(msg) = &self.epoch_error {
+            return Ok(RootStatus::Error(msg.clone()));
+        }
+        if !self
+            .home
+            .join("repos")
+            .join(&root.slug)
+            .join(".git")
+            .exists()
+        {
+            bail!("{} has no staging repo; re-link this project", root.slug);
+        }
         let repo = self.repo_for(root)?;
 
         // Before resuming anything: `mirror::apply_to_root` creates missing
@@ -2646,10 +2858,17 @@ impl Engine {
         }
         // An unmounted cloud folder (a Google account signed out) must not be
         // recreated as a plain local folder the provider never uploads.
-        let provider = cloud.base.parent().unwrap_or(&cloud.base);
+        let provider = match &self.cfg.provider_dir {
+            Some(p) => canonical(p),
+            None => cloud.base.parent().unwrap_or(&cloud.base).to_path_buf(),
+        };
         if !provider.is_dir() {
             bail!("provider folder {} is missing", provider.display());
         }
+        // Nothing is written or fetched through a closed gate, and own
+        // bundles vanishing since the gate was evaluated close it here,
+        // before this cycle's first write.
+        self.refuse_if_lost(cloud, &root.slug)?;
         cloud.write_device_name(&root.slug, &self.cfg.device_id, &self.cfg.device_name)?;
         let key = provider_key(cloud);
 
@@ -2719,6 +2938,7 @@ impl Engine {
                     // reconciliation or by the next cycle.
                     ResumeOutcome::Restart => Some(tx),
                     ResumeOutcome::Finished => {
+                        self.refuse_if_lost(cloud, &root.slug)?;
                         repo.publish(cloud)?;
                         None
                     }
@@ -2770,6 +2990,7 @@ impl Engine {
             Some(tx) => (tx, ahead),
             None if repo.has_main() => {
                 if ahead.is_empty() {
+                    self.refuse_if_lost(cloud, &root.slug)?;
                     repo.publish(cloud)?;
                     return root_status_at(&repo, &mut facts.main);
                 }
@@ -2803,6 +3024,7 @@ impl Engine {
             return Ok(stalled(&root.slug, &tx));
         }
         tx.finalize(&repo)?;
+        self.refuse_if_lost(cloud, &root.slug)?;
         repo.publish(cloud)?;
         root_status_at(&repo, &mut facts.main)
     }
@@ -2865,22 +3087,496 @@ impl Engine {
 
     // --- small shared pieces ----------------------------------------------
 
-    fn reload(&mut self, _g: &HomeLock) -> Result<()> {
+    /// Reload config, point the cloud at its root and evaluate the epoch
+    /// state, so every entry point starts from a fresh write gate.
+    fn reload(&mut self, g: &HomeLock) -> Result<()> {
+        self.reload_with(g, false)
+    }
+
+    /// [`Engine::reload`]; `full` runs signal (b)'s git check for every
+    /// root, which [`Engine::ensure_epoch`] asks for once per pass.
+    fn reload_with(&mut self, g: &HomeLock, full: bool) -> Result<()> {
         self.cfg = Config::load(&self.home)?;
+        self.set_cloud_root()?;
+        if let Err(e) = self.evaluate_epoch_locked(g, full) {
+            self.cloud.gate().set_open(false);
+            eprintln!("dotlore: epoch check: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// The one place the `cloud` field is set: the joined epoch directory
+    /// `<provider>/dotlore/e-<id>`, or `<provider>/dotlore` for a legacy
+    /// cloud. The gate handle is kept, so every `Cloud` handed out before
+    /// still follows it.
+    fn set_cloud_root(&mut self) -> Result<()> {
         let provider = self
             .cfg
             .provider_dir
             .clone()
             .ok_or_else(|| anyhow!("no provider folder is configured"))?;
-        self.cloud = cloud_at(&provider);
+        let gate = self.cloud.gate().clone();
+        self.cloud = Cloud::new(cloud_root(&self.cfg, &provider), gate);
+        Ok(())
+    }
+
+    /// The canonical provider folder and its top `<provider>/dotlore`.
+    fn provider_top(&self) -> Result<(PathBuf, CloudTop)> {
+        let provider = self
+            .cfg
+            .provider_dir
+            .as_deref()
+            .map(canonical)
+            .ok_or_else(|| anyhow!("no provider folder is configured"))?;
+        let base = provider.join("dotlore");
+        Ok((provider, CloudTop { base }))
+    }
+
+    /// `<provider>/dotlore`, the folder that holds the epoch directories,
+    /// for the daemon to watch. `None` without a provider.
+    pub fn cloud_top_dir(&self) -> Option<PathBuf> {
+        self.provider_top().ok().map(|(_, top)| top.base)
+    }
+
+    // --- epochs -------------------------------------------------------------
+
+    /// The read-only half of [`Engine::ensure_epoch`]: the decision table's
+    /// rows 1-10 for this engine's cloud folder. Sets the write gate, keeps
+    /// the folder's timers and `ignored` records, and may record a
+    /// `rejoin_pending` (or drop one whose not-yet-joined target is gone);
+    /// never runs a rejoin and never writes to the cloud.
+    /// Signal (b)'s git check runs only when `full` or while a grace runs.
+    fn evaluate_epoch_locked(&mut self, g: &HomeLock, full: bool) -> Result<()> {
+        let gate = self.cloud.gate().clone();
+        gate.set_open(false);
+        self.epoch_error = None;
+        self.recover_epoch = None;
+        let (provider, top) = self.provider_top()?;
+        // Row 1: no timer starts or advances while the provider is gone.
+        if !provider.is_dir() {
+            return Ok(());
+        }
+        let key = top_key(&top.base);
+        let now = unix_now();
+        let joined = self.cfg.joined_epoch.get(&key).cloned();
+        let before = self.cfg.epoch_timers.get(&key).cloned().unwrap_or_default();
+        let pending_before = self.cfg.rejoin_pending.get(&key).cloned();
+        let mut timers = before.clone();
+
+        let mut candidates: Vec<Epoch> = Vec::new();
+        let mut unreadable: Vec<String> = Vec::new();
+        let mut joined_read = EpochRead::Absent;
+        for name in top.epoch_dirs() {
+            let Some(id) = cloud::epoch_dir_id(&name) else {
+                continue;
+            };
+            let read = top.read_epoch(id);
+            if joined.as_ref().is_some_and(|j| j.id == id) {
+                if let EpochRead::Present(e) = &read {
+                    candidates.push(e.clone());
+                }
+                joined_read = read;
+                continue;
+            }
+            match read {
+                EpochRead::Present(e) => candidates.push(e),
+                EpochRead::Absent | EpochRead::Stub => unreadable.push(name),
+            }
+        }
+        // A record goes with its directory, or once its epoch.json reads.
+        timers.ignored.retain(|n| unreadable.contains(n));
+        timers.in_flight.retain(|n, _| unreadable.contains(n));
+        let newest = candidates
+            .iter()
+            .max_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+
+        let open = 'rows: {
+            // Row 2.
+            if candidates.iter().any(|e| e.format > cloud::EPOCH_FORMAT) {
+                self.epoch_error = Some("Update Dotlore to sync this cloud folder".to_string());
+                break 'rows false;
+            }
+            let slugs: Vec<String> = self.cfg.roots.iter().map(|r| r.slug.clone()).collect();
+            // Row 3: retarget onto a newer epoch; `ensure_epoch` finishes it.
+            // A gone target falls through: rows 4-8 decide (a newer epoch,
+            // one in flight, or the joined epoch's recovery after its grace).
+            if let Some(p) = self.cfg.rejoin_pending.get_mut(&key) {
+                if let Some(n) = newest.filter(|n| newer(n, &p.epoch)) {
+                    *p = RejoinPending {
+                        epoch: EpochRef::from(n),
+                        roots_left: slugs.clone(),
+                        first_read_at: now,
+                    };
+                }
+                if top.read_epoch(&p.epoch.id) != EpochRead::Absent {
+                    break 'rows false;
+                }
+                // Not joined yet: no staging repo was dropped, so drop the
+                // rejoin. Joined: keep it, so `roots_left` stays pending
+                // re-add (by a newer epoch's rejoin, or this one once row 8
+                // recovers it); the gate stays closed below.
+                if joined.as_ref() != Some(&p.epoch) {
+                    self.cfg.rejoin_pending.remove(&key);
+                }
+            }
+            // Row 4.
+            if let Some(n) = newest.filter(|n| joined.as_ref().is_none_or(|j| newer(n, j))) {
+                self.cfg.rejoin_pending.insert(
+                    key.clone(),
+                    RejoinPending {
+                        epoch: EpochRef::from(n),
+                        roots_left: slugs,
+                        first_read_at: now,
+                    },
+                );
+                break 'rows false;
+            }
+            // Rows 5 and 6.
+            let mut in_flight = false;
+            for name in &unreadable {
+                if timers.ignored.contains(name) {
+                    continue;
+                }
+                let since = *timers.in_flight.entry(name.clone()).or_insert(now);
+                if grace_expired(since, now) {
+                    timers.in_flight.remove(name);
+                    timers.ignored.insert(name.clone());
+                } else {
+                    in_flight = true;
+                }
+            }
+            if in_flight {
+                break 'rows false;
+            }
+            // Rows 7 and 8. A stub of the joined epoch.json is the same
+            // write-once file, so it still counts as there.
+            let epoch_lost = joined.is_some() && joined_read == EpochRead::Absent;
+            // Signal (b)'s git check (a root that never published) runs once
+            // per pass, while a grace runs (to keep its timer), and in
+            // `refuse_if_lost` with each write; never on every entry point.
+            let with_git = full || timers.suspected_wipe_since.is_some();
+            let suspected = epoch_lost
+                || self.cfg.roots.iter().any(|r| {
+                    self.own_data_gone(&self.cloud, &r.slug, with_git)
+                        .unwrap_or(false)
+                });
+            if !suspected {
+                timers.suspected_wipe_since = None;
+                break 'rows true;
+            }
+            let since = *timers.suspected_wipe_since.get_or_insert(now);
+            if !grace_expired(since, now) {
+                break 'rows false;
+            }
+            if epoch_lost {
+                self.recover_epoch = joined.clone();
+            }
+            true
+        };
+        // A pending rejoin closes the gate, whatever rows 4-8 found.
+        let open = open && !self.cfg.rejoin_pending.contains_key(&key);
+
+        let mut changed = self.cfg.rejoin_pending.get(&key) != pending_before.as_ref();
+        if timers != before {
+            if timers == config::EpochTimers::default() {
+                self.cfg.epoch_timers.remove(&key);
+            } else {
+                self.cfg.epoch_timers.insert(key, timers);
+            }
+            changed = true;
+        }
+        if changed {
+            self.save(g)?;
+        }
+        gate.set_open(open);
+        Ok(())
+    }
+
+    /// Settle this device's epoch: evaluate the gate, recreate the joined
+    /// epoch's `epoch.json` after its grace (row 8), and finish, retarget or
+    /// start a rejoin. Takes the home lock itself: call it before any
+    /// guard is held (the daemon once per pass, [`Engine::sync_all`] first).
+    pub fn ensure_epoch(&mut self) -> Result<()> {
+        let g = config::lock(&self.home)?;
+        self.reload_with(&g, true)?;
+        let (provider, top) = self.provider_top()?;
+        if !provider.is_dir() {
+            return Ok(());
+        }
+        if let Some(e) = self.recover_epoch.take() {
+            // Original identity, never a new `created_at`: a recovered epoch
+            // can never outrank a newer one.
+            top.write_epoch_once(&e.to_epoch())?;
+            self.reload(&g)?;
+        }
+        let key = top_key(&top.base);
+        if self.epoch_error.is_none() && self.cfg.rejoin_pending.contains_key(&key) {
+            self.rejoin_locked(&g, &top, &key)?;
+            self.reload(&g)?;
+        }
+        Ok(())
+    }
+
+    /// The README "Rejoin" steps 1-5 for the pending rejoin of `key`. Every
+    /// step is idempotent, so a crash or a quit resumes it on the next call.
+    fn rejoin_locked(&mut self, g: &HomeLock, top: &CloudTop, key: &str) -> Result<()> {
+        // A seed running without the lock owns its staging repo.
+        if !self.pending_adds.is_empty() {
+            return Ok(());
+        }
+        let Some(mut p) = self.cfg.rejoin_pending.get(key).cloned() else {
+            return Ok(());
+        };
+        let now = unix_now();
+        let grace_over = grace_expired(p.first_read_at, now);
+        // A gone target is never recreated here: only row 8's recovery of
+        // the joined epoch may, after the in-flight and wipe graces.
+        let listed = match top.read_epoch(&p.epoch.id) {
+            EpochRead::Present(e) => e.slugs,
+            EpochRead::Stub | EpochRead::Absent => return Ok(()),
+        };
+
+        // Step 1: no pre-epoch staging repo survives into the new epoch.
+        // `recovery/` is kept: it may hold the only copy of unpublished work.
+        for slug in &p.roots_left {
+            self.marks.remove(slug);
+            self.stat_caches.remove(slug);
+            let staging = self.home.join("repos").join(slug);
+            if removable_dir(&staging)? {
+                fs::remove_dir_all(&staging)
+                    .with_context(|| format!("deleting {}", staging.display()))?;
+            }
+        }
+        let tmp = self.home.join("tmp");
+        if removable_dir(&tmp)? {
+            fs::remove_dir_all(&tmp).with_context(|| format!("deleting {}", tmp.display()))?;
+        }
+
+        // Step 2.
+        self.cfg
+            .joined_epoch
+            .insert(key.to_string(), p.epoch.clone());
+        self.save(g)?;
+        self.set_cloud_root()?;
+        let permit = Cloud::new(top.epoch_dir(&p.epoch.id)?, CloudGate::default());
+
+        // Step 3: import only; the settings republish waits for a normal cycle.
+        if let Err(e) = self.import_settings_locked(g, &permit) {
+            eprintln!("dotlore: rejoin settings: {e:#}");
+        }
+
+        // Step 4.
+        for slug in p.roots_left.clone() {
+            let Some(root) = self.cfg.roots.iter().find(|r| r.slug == slug).cloned() else {
+                p.roots_left.retain(|s| *s != slug);
+                continue;
+            };
+            let manifest = permit.bundle_listing(&slug).manifest;
+            let readable = permit.read_manifest(&slug).is_some();
+            if manifest && !readable {
+                if !grace_over {
+                    // Still downloading; asked for by the listing above.
+                    continue;
+                }
+                // Never readable for the whole grace (bad JSON, another
+                // slug's, a stub that never downloads): a failed re-add.
+                eprintln!("dotlore: rejoin {slug}: the manifest could not be read");
+                p.roots_left.retain(|s| *s != slug);
+                self.cfg.rejoin_pending.insert(key.to_string(), p.clone());
+                self.save(g)?;
+                continue;
+            }
+            let link = if listed.contains(&slug) {
+                let arrived = readable && !permit.list_bundles(&slug).is_empty();
+                if !arrived && !grace_over {
+                    continue;
+                }
+                readable
+            } else {
+                readable
+            };
+            if let Err(e) = self.readd_root_locked(g, &permit, &root, link) {
+                eprintln!("dotlore: rejoin {slug}: {e:#}");
+            }
+            p.roots_left.retain(|s| *s != slug);
+            self.cfg.rejoin_pending.insert(key.to_string(), p.clone());
+            self.save(g)?;
+        }
+
+        // Step 5.
+        if p.roots_left.is_empty() {
+            self.cfg.rejoin_pending.remove(key);
+        } else {
+            self.cfg.rejoin_pending.insert(key.to_string(), p);
+        }
+        self.save(g)
+    }
+
+    /// Re-add a still-registered root into the joined epoch through
+    /// `permit`: link onto the epoch's history, or seed it from live. A
+    /// failure leaves the root registered without a staging repo.
+    fn readd_root_locked(
+        &mut self,
+        g: &HomeLock,
+        permit: &Cloud,
+        root: &Root,
+        link: bool,
+    ) -> Result<()> {
+        let slug = &root.slug;
+        if !root_present(&root.path) {
+            bail!("{} is missing", root.path.display());
+        }
+        let res = (|| -> Result<()> {
+            if link {
+                Repo::init(
+                    &self.home,
+                    slug,
+                    &root.path,
+                    &self.cfg.device_name,
+                    &self.cfg.device_id,
+                )?;
+                permit.write_device_name(slug, &self.cfg.device_id, &self.cfg.device_name)?;
+                let root = self.set_initializing(g, slug, true)?;
+                let status = self.run_cycle(permit, &root, FetchMode::Normal);
+                self.settle(g, slug, &status)
+            } else {
+                let seed = self.prepare_seed(permit, slug, &root.path)?;
+                seed.materialize()?;
+                self.set_initializing(g, slug, false)?;
+                self.set_change_key(slug, &RootStatus::Checking, &CycleFacts::default());
+                Ok(())
+            }
+        })();
+        if res.is_err() {
+            let staging = self.home.join("repos").join(slug);
+            if removable_dir(&staging).unwrap_or(false) {
+                let _ = fs::remove_dir_all(&staging);
+            }
+        }
+        res
+    }
+
+    /// Set a registered root's `initializing` flag and save; the root as
+    /// it now stands.
+    fn set_initializing(&mut self, g: &HomeLock, slug: &str, on: bool) -> Result<Root> {
+        let root = self
+            .cfg
+            .roots
+            .iter_mut()
+            .find(|r| r.slug == slug)
+            .ok_or_else(|| anyhow!("no tracked root with slug {slug}"))?;
+        root.initializing = on;
+        let root = root.clone();
+        self.save(g)?;
+        Ok(root)
+    }
+
+    /// A root the pending rejoin has not re-added yet: no staging repo.
+    fn awaiting_rejoin(&self, slug: &str) -> bool {
+        let Some(key) = self.cloud_top_dir().map(|t| top_key(&t)) else {
+            return false;
+        };
+        self.cfg
+            .rejoin_pending
+            .get(&key)
+            .is_some_and(|p| p.roots_left.iter().any(|s| s == slug))
+            && !self.home.join("repos").join(slug).join(".git").exists()
+    }
+
+    /// Whether none of this device's own bundles of `slug` is in `cloud` any
+    /// more (an iCloud placeholder counts as there) while it either published
+    /// there or its `sent` is carried by nothing left ([`Repo::own_data_lost`]).
+    /// The directory listing goes first, then the staging state; git (the
+    /// `sent` check) runs last, and only `with_git`.
+    /// Stricter than `own_data_lost` alone: once we published, a peer's
+    /// bundle carrying what we sent does not count, since a wipe deletes
+    /// those too, just later.
+    fn own_data_gone(&self, cloud: &Cloud, slug: &str, with_git: bool) -> Result<bool> {
+        if cloud.has_bundles(slug, &self.cfg.device_id)? {
+            return Ok(false);
+        }
+        if !self.home.join("repos").join(slug).join(".git").exists() {
+            return Ok(false);
+        }
+        let Some(root) = self.cfg.roots.iter().find(|r| r.slug == slug) else {
+            return Ok(false);
+        };
+        // Published here, or `sent` (set by adoption too) carried by nothing
+        // left in the cloud; git runs only for the second.
+        let repo = self.repo_for(root)?;
+        Ok(repo.published_to(cloud)? || (with_git && repo.own_data_lost(cloud)?))
+    }
+
+    /// Refuse a cycle's next cloud write when the gate is closed, or when
+    /// this device's own bundles of `slug` vanished (a wipe arriving file by
+    /// file) and the folder's grace has not run out: that closes the gate
+    /// and asks [`Engine::run_cycle_from`] to start the grace.
+    fn refuse_if_lost(&self, cloud: &Cloud, slug: &str) -> Result<()> {
+        if !cloud.gate().is_open() {
+            return Err(anyhow::Error::new(CloudRefused));
+        }
+        if !self.own_data_gone(cloud, slug, true)? {
+            return Ok(());
+        }
+        let since = self
+            .cloud_top_dir()
+            .and_then(|t| self.cfg.epoch_timers.get(&top_key(&t)))
+            .and_then(|t| t.suspected_wipe_since);
+        if since.is_some_and(|s| grace_expired(s, unix_now())) {
+            // Grace over and nothing newer: send the whole history again,
+            // even where a peer's bundle carries it, so this device's own
+            // bundles are back and the suspicion (and its timer) clears.
+            // Otherwise an expired timer would outlive the episode and let
+            // the next real wipe through without a grace.
+            let sent = format!("refs/dotlore/sent/{}", provider_key(cloud));
+            let git = Git::new(
+                self.home.join("repos").join(slug),
+                &self.cfg.device_name,
+                &self.cfg.device_id,
+            );
+            if git.rev(&sent).is_some() {
+                git.ok(&["update-ref", "-d", &sent])?;
+            }
+            return Ok(());
+        }
+        cloud.gate().set_open(false);
+        self.cloud.gate().set_open(false);
+        self.grace_wanted.store(true, Ordering::SeqCst);
+        Err(anyhow::Error::new(CloudRefused))
+    }
+
+    /// Publish `main` after [`Engine::refuse_if_lost`], leaving it to a
+    /// later cycle when the gate is closed or own bundles vanished.
+    fn publish_unless_refused(&mut self, repo: &Repo, cloud: &Cloud, slug: &str) -> Result<()> {
+        let res = self
+            .refuse_if_lost(cloud, slug)
+            .and_then(|()| repo.publish(cloud));
+        if self.grace_wanted.swap(false, Ordering::SeqCst) {
+            self.start_grace()?;
+        }
+        match res {
+            Err(e) if !is_refused(&e) => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Persist the folder's suspected-wipe grace start, unless one runs.
+    /// Every caller of [`Engine::run_cycle_from`] holds the home lock.
+    fn start_grace(&mut self) -> Result<()> {
+        let Some(key) = self.cloud_top_dir().map(|t| top_key(&t)) else {
+            return Ok(());
+        };
+        let timers = self.cfg.epoch_timers.entry(key).or_default();
+        if timers.suspected_wipe_since.is_none() {
+            timers.suspected_wipe_since = Some(unix_now());
+            self.cfg.save(&self.home)?;
+        }
         Ok(())
     }
 
     /// A `Cloud` of our own, so a `&mut self` method can still pass one down.
     fn cloud(&self) -> Cloud {
-        Cloud {
-            base: self.cloud.base.clone(),
-        }
+        Cloud::new(self.cloud.base.clone(), self.cloud.gate().clone())
     }
 
     fn save(&self, _g: &HomeLock) -> Result<()> {
@@ -3116,20 +3812,9 @@ pub fn configure_provider(
     }
 
     // Finish anything owed on the source before its state stops being read.
-    if let Some(src) = cfg.provider_dir.clone() {
-        let mut e = Engine {
-            home: home.to_path_buf(),
-            home_dir: home_dir.to_path_buf(),
-            cloud: cloud_at(&src),
-            cfg,
-            pending_adds: Vec::new(),
-            trash_written: AtomicBool::new(false),
-            change_keys: std::collections::HashMap::new(),
-            stuck_cycles: 0,
-            marks: std::collections::HashMap::new(),
-            stat_caches: std::collections::HashMap::new(),
-            icloud_asks: Mutex::new(std::collections::HashMap::new()),
-        };
+    if cfg.provider_dir.is_some() {
+        let mut e = Engine::assemble(home, home_dir, cfg)?;
+        e.evaluate_epoch_locked(&g, true)?;
         let src_cloud = e.cloud();
         for slug in e
             .cfg
@@ -3152,36 +3837,46 @@ pub fn configure_provider(
     cfg.provider_dir = Some(dest.clone());
     cfg.save(home)?;
 
-    let mut e = Engine {
-        home: home.to_path_buf(),
-        home_dir: home_dir.to_path_buf(),
-        cloud: cloud_at(&dest),
-        cfg,
-        pending_adds: Vec::new(),
-        trash_written: AtomicBool::new(false),
-        change_keys: std::collections::HashMap::new(),
-        stuck_cycles: 0,
-        marks: std::collections::HashMap::new(),
-        stat_caches: std::collections::HashMap::new(),
-        icloud_asks: Mutex::new(std::collections::HashMap::new()),
-    };
+    let mut e = Engine::assemble(home, home_dir, cfg)?;
+    // Before anything is written there: a destination that holds epochs
+    // gets no legacy-layout writes. Joined to its newest epoch already, it
+    // syncs on; otherwise a rejoin is recorded for `ensure_epoch` to run
+    // once this guard is released.
+    e.evaluate_epoch_locked(&g, true)?;
+    let holds_epochs = !CloudTop {
+        base: cloud_folder(&dest),
+    }
+    .epoch_dirs()
+    .is_empty();
     let dest_cloud = e.cloud();
     // The provider switch is already committed; settings are best-effort.
-    if let Err(err) = e.sync_settings_locked(&g, &dest_cloud) {
-        eprintln!("dotlore: settings sync: {err:#}");
+    if !holds_epochs {
+        if let Err(err) = e.sync_settings_locked(&g, &dest_cloud) {
+            eprintln!("dotlore: settings sync: {err:#}");
+        }
     }
     let mut out = Vec::new();
     for root in e.cfg.roots.clone() {
-        dest_cloud.write_manifest_once(&Manifest {
-            slug: root.slug.clone(),
-            display_name: root
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.slug.clone()),
-            is_agent: root.is_agent(home_dir),
-        })?;
-        dest_cloud.write_device_name(&root.slug, &e.cfg.device_id, &e.cfg.device_name)?;
+        if !holds_epochs {
+            let listed = dest_cloud
+                .write_manifest_once(&Manifest {
+                    slug: root.slug.clone(),
+                    display_name: root
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| root.slug.clone()),
+                    is_agent: root.is_agent(home_dir),
+                })
+                .and_then(|()| {
+                    dest_cloud.write_device_name(&root.slug, &e.cfg.device_id, &e.cfg.device_name)
+                });
+            // A closed gate defers these to the root's next cycle.
+            match listed {
+                Err(err) if !is_refused(&err) => return Err(err),
+                _ => {}
+            }
+        }
         let status = e.sync_root_locked(&g, &dest_cloud, &root.slug, None)?;
         out.push((root.slug, status));
     }
@@ -3202,9 +3897,60 @@ pub fn cloud_folder(provider_dir: &Path) -> PathBuf {
 }
 
 fn cloud_at(provider_dir: &Path) -> Cloud {
-    Cloud {
-        base: canonical(provider_dir).join("dotlore"),
+    Cloud::new_open(canonical(provider_dir).join("dotlore"))
+}
+
+/// The cloud root `cfg` syncs through: its joined epoch directory
+/// `<provider>/dotlore/e-<id>`, or `<provider>/dotlore` for a legacy cloud.
+pub fn cloud_root(cfg: &Config, provider_dir: &Path) -> PathBuf {
+    let top = cloud_folder(provider_dir);
+    match cfg.joined_epoch.get(&top_key(&top)) {
+        Some(j) => CloudTop { base: top.clone() }
+            .epoch_dir(&j.id)
+            .unwrap_or(top),
+        None => top,
     }
+}
+
+/// The key epoch state is stored under: the provider key of the top
+/// `<provider>/dotlore`, never of an epoch directory inside it.
+fn top_key(top: &Path) -> String {
+    provider_key(&Cloud::new_open(top.to_path_buf()))
+}
+
+/// Whether `e` orders after `than` by `(created_at, id)`.
+fn newer(e: &Epoch, than: &EpochRef) -> bool {
+    (e.created_at, &e.id) > (than.created_at, &than.id)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Whether a grace or in-flight wait started at `since` has run out.
+fn grace_expired(since: u64, now: u64) -> bool {
+    now >= since.saturating_add(config::EPOCH_GRACE_SECS)
+}
+
+/// A fresh epoch id: 16 lowercase hex digits from [`unique_id`].
+fn new_epoch_id() -> Result<String> {
+    let id: String = unique_id()
+        .chars()
+        .filter(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+        .take(16)
+        .collect();
+    if cloud::epoch_dir_id(&format!("e-{id}")).is_none() {
+        bail!("could not make an epoch id");
+    }
+    Ok(id)
+}
+
+/// A cloud write refused by a closed gate, as opposed to a real failure.
+fn is_refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<CloudRefused>().is_some()
 }
 
 /// Why an apply did not finish, as a status a user can act on.
@@ -3856,9 +4602,7 @@ mod tests {
     }
 
     fn cloud_of(dev: &Dev) -> Cloud {
-        Cloud {
-            base: dev.engine.cloud.base.clone(),
-        }
+        Cloud::new_open(dev.engine.cloud.base.clone())
     }
 
     fn staging(dev: &Dev) -> PathBuf {
@@ -5695,6 +6439,18 @@ mod tests {
         let before = cloud.max_seq("proj-claude", &a_id);
 
         fs::remove_dir_all(&cloud.base).unwrap();
+        // A suspected wipe: nothing is written until the grace ends.
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Pending
+        );
+        assert!(!cloud.base.exists(), "written during the grace");
+        let mut cfg = Config::load(a.home.path()).unwrap();
+        let timers = cfg.epoch_timers.get_mut(&top_key(&cloud.base)).unwrap();
+        assert!(timers.suspected_wipe_since.is_some(), "{timers:?}");
+        timers.suspected_wipe_since = Some(1);
+        cfg.save(a.home.path()).unwrap();
+
         assert_eq!(
             a.engine.sync_root("proj-claude").unwrap(),
             RootStatus::Synced
@@ -6491,9 +7247,7 @@ mod tests {
         assert_eq!(out, vec![("proj-claude".to_string(), RootStatus::Synced)]);
         assert_eq!(head(), before, "switching provider must not move HEAD");
 
-        let dest = Cloud {
-            base: second.path().join("dotlore"),
-        };
+        let dest = Cloud::new_open(second.path().join("dotlore"));
         let dest_manifest = dest.read_manifest("proj-claude").unwrap();
         assert_eq!(
             dest_manifest.display_name,
@@ -6507,9 +7261,7 @@ mod tests {
         assert!(!dest_manifest.is_agent);
         assert_eq!(dest.list_bundles("proj-claude").len(), 1);
         // The source keeps everything it had.
-        let src = Cloud {
-            base: first.path().join("dotlore"),
-        };
+        let src = Cloud::new_open(first.path().join("dotlore"));
         assert_eq!(src.list_bundles("proj-claude").len(), 1);
 
         // Back again: already published there, so no second bundle.
@@ -6937,6 +7689,105 @@ mod tests {
         assert_eq!(bundles[0].device, "a".repeat(32));
         assert_eq!(bundles[0].seq, 1);
         assert!(cloud_of(&a).read_manifest("proj-claude").is_some());
+
+        // Everything now lives in one new epoch directory, nothing in the
+        // legacy layout.
+        let id = assert_wiped_into_epoch(&base, &["proj-claude"]);
+        let dir = base.join(format!("e-{id}/proj-claude"));
+        assert!(dir.join("manifest.json").is_file());
+        assert!(dir
+            .join("devices")
+            .join("a".repeat(32))
+            .join("000001.bundle")
+            .is_file());
+        assert!(!base.join("proj-claude").exists());
+    }
+
+    /// `base` (the top `<provider>/dotlore`) holds exactly one `e-<id>/`
+    /// whose `epoch.json` lists `slugs`, and the engine joined it. Returns
+    /// the id.
+    fn assert_wiped_into_epoch(base: &Path, slugs: &[&str]) -> String {
+        let names: Vec<String> = fs::read_dir(base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+        let id = cloud::epoch_dir_id(&names[0])
+            .unwrap_or_else(|| panic!("not an epoch dir: {names:?}"))
+            .to_string();
+        assert!(base.join(&names[0]).join("epoch.json").is_file());
+        let EpochRead::Present(e) = (CloudTop {
+            base: base.to_path_buf(),
+        })
+        .read_epoch(&id) else {
+            panic!("unreadable epoch.json in {}", names[0]);
+        };
+        assert_eq!(e.slugs, slugs);
+        id
+    }
+
+    /// A Wipe clicked while a suspected-wipe grace runs and a rejoin is
+    /// pending still re-adds every root and clears both.
+    #[test]
+    fn wipe_cloud_data_during_a_grace_and_a_pending_rejoin_keeps_every_root() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let other = TempDir::new().unwrap();
+        fs::write(other.path().join("CLAUDE.md"), b"two\n").unwrap();
+        a.engine.add_root(other.path(), Some("other")).unwrap();
+        let base = a.engine.cloud.base.clone();
+        let key = top_key(&base);
+
+        // Own bundles gone: the grace starts and is persisted.
+        fs::remove_dir_all(base.join("proj-claude/devices")).unwrap();
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Pending
+        );
+        let mut cfg = Config::load(a.home.path()).unwrap();
+        assert!(cfg.epoch_timers[&key].suspected_wipe_since.is_some());
+        let stale = EpochRef {
+            id: "0123456789abcdef".into(),
+            format: cloud::EPOCH_FORMAT,
+            created_at: unix_now() + 1000,
+            created_by: "b".repeat(32),
+            recipient: None,
+        };
+        // Its epoch.json still downloading: a gone target would drop it.
+        let stale_dir = base.join(format!("e-{}", stale.id));
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(stale_dir.join(".epoch.json.icloud"), b"stub").unwrap();
+        cfg.rejoin_pending.insert(
+            key.clone(),
+            RejoinPending {
+                epoch: stale.clone(),
+                roots_left: vec!["proj-claude".into(), "other".into()],
+                first_read_at: 1,
+            },
+        );
+        cfg.save(a.home.path()).unwrap();
+
+        let report = a.engine.wipe_cloud_data().unwrap();
+        assert_eq!(
+            report.readded,
+            vec!["proj-claude".to_string(), "other".to_string()]
+        );
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let cfg = Config::load(a.home.path()).unwrap();
+        let slugs: Vec<&str> = cfg.roots.iter().map(|r| r.slug.as_str()).collect();
+        assert_eq!(slugs, ["proj-claude", "other"]);
+        assert!(cfg.epoch_timers.is_empty(), "{:?}", cfg.epoch_timers);
+        assert!(cfg.rejoin_pending.is_empty(), "{:?}", cfg.rejoin_pending);
+        let id = assert_wiped_into_epoch(&base, &["proj-claude", "other"]);
+        assert_eq!(cfg.joined_epoch[&key].id, id);
+        // The new epoch outranks every one known before, the pending too.
+        assert!(cfg.joined_epoch[&key].created_at > stale.created_at);
+        for slug in ["proj-claude", "other"] {
+            assert!(base.join(format!("e-{id}/{slug}/manifest.json")).is_file());
+            assert_eq!(a.engine.sync_root(slug).unwrap(), RootStatus::Synced);
+        }
     }
 
     #[test]
@@ -7396,9 +8247,7 @@ mod tests {
         customize(&mut a, "max_file_mb", |c| c.max_file_mb = Some(7));
 
         configure_provider(a.home.path(), a.home.path(), second.path()).unwrap();
-        let dest = Cloud {
-            base: second.path().join("dotlore"),
-        };
+        let dest = Cloud::new_open(second.path().join("dotlore"));
         let bytes = dest.newest_settings(&a_id).readable.unwrap();
         let snap = settings::parse(&bytes).unwrap();
         assert_eq!(snap, settings::local(&cfg_of(&a)));

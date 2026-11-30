@@ -11,7 +11,7 @@
 //! hits its round cap means the devices are merging each other forever, which
 //! is the failure mode the whole design exists to prevent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ use dotlore::engine::{
 use dotlore::git::Git;
 use dotlore::project::{self, PROJECT_FILE};
 use dotlore::repo::{provider_key, remote_ref, FetchMode, Repo, Transaction};
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 const SLUG: &str = "proj-claude";
@@ -2398,12 +2399,10 @@ fn provider_switch_bootstraps_and_switches_back() {
     assert_eq!(a.engine.cfg.provider_dir, Some(origin.clone()));
     assert_eq!(head(&a, SLUG), head_before);
 
-    let dest_key = provider_key(&Cloud {
-        base: dest.path().canonicalize().unwrap().join("dotlore"),
-    });
-    let origin_key = provider_key(&Cloud {
-        base: origin.join("dotlore"),
-    });
+    let dest_key = provider_key(&Cloud::new_open(
+        dest.path().canonicalize().unwrap().join("dotlore"),
+    ));
+    let origin_key = provider_key(&Cloud::new_open(origin.join("dotlore")));
     assert!(
         sent_ref(&a, &origin_key).is_some() && sent_ref(&a, &dest_key).is_some(),
         "each provider keeps its own acknowledgement state"
@@ -2756,6 +2755,13 @@ fn lost_own_bundles_are_republished_by_an_idle_device() {
     for p in own_bundles(&b) {
         fs::remove_file(p).unwrap();
     }
+    // A suspected wipe: B writes nothing until the grace ends.
+    assert_eq!(
+        statuses(&mut b),
+        vec![(SLUG.to_string(), RootStatus::Pending)]
+    );
+    assert!(own_bundles(&b).is_empty(), "B republished during the grace");
+    backdate_timers(&b);
     assert_synced(&mut b);
     assert!(
         !b.engine.last_cycle_skipped(SLUG),
@@ -2903,4 +2909,867 @@ fn a_placeholder_that_never_resolves_is_named_and_clears_once_removed() {
         assert_synced(&mut a);
         assert_synced(&mut b);
     }
+}
+
+// --- epochs: a wipe that sticks ---------------------------------------------
+//
+// After a wipe every cloud file lives under `<provider>/dotlore/e-<id>/`,
+// beside `e-<id>/epoch.json`. `sync_cloud` only ever adds files, so it cannot
+// show another device a wipe: [`mirror_cloud_with`] replaces one device's view
+// with another's, deletions included, and lets a test hold back or stub
+// chosen paths, as a provider that delivers a folder file by file does.
+
+/// What one device's view shows of a path in the other's, mid-propagation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lag {
+    /// Up to date: present when the source has it, gone when it does not.
+    Now,
+    /// Not propagated yet: whatever the view had there stays, nothing new
+    /// arrives. Holds a new file back or keeps a deleted one stale.
+    Hold,
+    /// Arrived as an iCloud placeholder `.<name>.icloud` only.
+    Stub,
+}
+
+/// Replace `to`'s cloud view with `from`'s, deletions included.
+fn mirror_cloud(from: &Device, to: &Device) {
+    mirror_cloud_with(from, to, |_| Lag::Now);
+}
+
+/// [`mirror_cloud`], with `lag` deciding per relative path (a placeholder
+/// in `to` is asked about the file it stands for). Directories a deletion
+/// emptied are removed too: an `e-*` directory without `epoch.json` means
+/// "epoch change in flight", so a leftover empty one would change the test.
+fn mirror_cloud_with(from: &Device, to: &Device, lag: impl Fn(&Path) -> Lag) {
+    let (src, dst) = (from.cloud_dir(), to.cloud_dir());
+    let mut want = BTreeSet::new();
+    for rel in cloud_files(&src) {
+        match lag(&rel) {
+            Lag::Now => {
+                want.insert(rel);
+            }
+            Lag::Stub => {
+                want.insert(stub_of(&rel));
+            }
+            Lag::Hold => {}
+        }
+    }
+    for rel in all_files(&dst) {
+        if !want.contains(&rel) && lag(&plain_of(&rel)) != Lag::Hold {
+            fs::remove_file(dst.join(&rel)).unwrap();
+        }
+    }
+    for rel in &want {
+        let out = dst.join(rel);
+        if out.exists() {
+            continue;
+        }
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        if rel
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".icloud")
+        {
+            fs::write(&out, b"stub").unwrap();
+        } else {
+            fs::copy(src.join(rel), &out).unwrap();
+        }
+    }
+    prune_empty(&dst);
+}
+
+/// Copy every file under `from`'s `<under>/` that `to` lacks: one device's
+/// own writes reaching the shared cloud, without its stale leftovers.
+fn push_new(from: &Device, to: &Device, under: &str) {
+    for rel in cloud_files(&from.cloud_dir().join(under)) {
+        let dst = to.cloud_dir().join(under).join(&rel);
+        if dst.exists() {
+            continue;
+        }
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::copy(from.cloud_dir().join(under).join(&rel), &dst).unwrap();
+    }
+}
+
+fn stub_of(rel: &Path) -> PathBuf {
+    let name = rel.file_name().unwrap().to_string_lossy();
+    rel.with_file_name(format!(".{name}.icloud"))
+}
+
+fn plain_of(rel: &Path) -> PathBuf {
+    let name = rel.file_name().unwrap().to_string_lossy();
+    match name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".icloud"))
+    {
+        Some(inner) => rel.with_file_name(inner),
+        None => rel.to_path_buf(),
+    }
+}
+
+/// Every regular file under `base`, dot names (placeholders) included.
+fn all_files(base: &Path) -> Vec<PathBuf> {
+    cloud_tree_of(base)
+        .into_iter()
+        .filter_map(|(rel, bytes)| bytes.map(|_| rel))
+        .collect()
+}
+
+/// Remove every empty directory below `dir`, deepest first; `dir` stays.
+fn prune_empty(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if fs::symlink_metadata(&p).unwrap().is_dir() {
+            prune_empty(&p);
+            if fs::read_dir(&p).unwrap().next().is_none() {
+                fs::remove_dir(&p).unwrap();
+            }
+        }
+    }
+}
+
+/// Every file (`Some(bytes)`) and directory (`None`) under `base`. Two equal
+/// snapshots of a provider folder mean nothing was written into it.
+fn cloud_tree_of(base: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn go(dir: &Path, prefix: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let rel = prefix.join(e.file_name());
+            let p = e.path();
+            if fs::symlink_metadata(&p).unwrap().is_dir() {
+                out.insert(rel.clone(), None);
+                go(&p, &rel, out);
+            } else {
+                out.insert(rel, Some(fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    go(base, Path::new(""), &mut out);
+    out
+}
+
+/// The whole provider folder of one device, not only `dotlore/`.
+fn cloud_tree(dev: &Device) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    cloud_tree_of(dev.provider.path())
+}
+
+/// The legacy layout of a view: everything outside the `e-*` directories.
+fn legacy_tree(dev: &Device) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    cloud_tree_of(&dev.cloud_dir())
+        .into_iter()
+        .filter(|(rel, _)| !is_epoch_path(rel))
+        .collect()
+}
+
+/// `e-` followed by 16 lowercase alphanumerics.
+fn is_epoch_name(name: &str) -> bool {
+    name.strip_prefix("e-").is_some_and(|id| {
+        id.len() == 16
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    })
+}
+
+fn is_epoch_path(rel: &Path) -> bool {
+    rel.components()
+        .next()
+        .is_some_and(|c| is_epoch_name(&c.as_os_str().to_string_lossy()))
+}
+
+/// Top-level entry names of a view, sorted.
+fn top_level(dev: &Device) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dev.cloud_dir())
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != ".DS_Store")
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn epoch_dirs(dev: &Device) -> Vec<String> {
+    top_level(dev)
+        .into_iter()
+        .filter(|n| is_epoch_name(n) && dev.cloud_dir().join(n).is_dir())
+        .collect()
+}
+
+/// The single epoch directory of a view.
+fn the_epoch(dev: &Device) -> String {
+    match epoch_dirs(dev).as_slice() {
+        [e] => e.clone(),
+        _ => panic!(
+            "expected exactly one e-<16 alnum> directory in {}'s view, found {:?}",
+            dev.id8(),
+            top_level(dev)
+        ),
+    }
+}
+
+fn epoch_json(dev: &Device, epoch: &str) -> Value {
+    let p = dev.cloud_dir().join(epoch).join("epoch.json");
+    let bytes = fs::read(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn cfg_json(dev: &Device) -> Value {
+    serde_json::from_slice(&fs::read(dev.home.path().join("config.json")).unwrap()).unwrap()
+}
+
+fn write_cfg_json(dev: &Device, v: &Value) {
+    fs::write(
+        dev.home.path().join("config.json"),
+        serde_json::to_vec_pretty(v).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The key the epoch state is stored under: the provider key of the *top*
+/// `<provider>/dotlore`, never of an epoch directory.
+fn top_key(dev: &Device) -> String {
+    provider_key(&Cloud::new_open(
+        dev.provider.path().canonicalize().unwrap().join("dotlore"),
+    ))
+}
+
+/// The epoch id this device joined for its provider folder, from its config.
+fn joined_id(dev: &Device) -> Option<String> {
+    cfg_json(dev)["joined_epoch"][top_key(dev)]["id"]
+        .as_str()
+        .map(String::from)
+}
+
+fn rejoin_cleared(dev: &Device) -> bool {
+    match &cfg_json(dev)["rejoin_pending"] {
+        Value::Null => true,
+        Value::Object(m) => m.is_empty(),
+        _ => false,
+    }
+}
+
+/// Backdate every persisted epoch timer to the Unix epoch's first second, so
+/// any grace or in-flight wait it holds has run out. Fails if none was
+/// persisted: then there is nothing a restart could have resumed either.
+fn backdate_timers(dev: &Device) {
+    fn zero(v: &mut Value) -> usize {
+        match v {
+            Value::Number(_) => {
+                *v = json!(1);
+                1
+            }
+            Value::Array(a) => a.iter_mut().map(zero).sum(),
+            Value::Object(m) => m.values_mut().map(zero).sum(),
+            _ => 0,
+        }
+    }
+    let mut cfg = cfg_json(dev);
+    let n = zero(&mut cfg["epoch_timers"]);
+    assert!(n > 0, "{} persisted no epoch timer: {cfg:#}", dev.id8());
+    write_cfg_json(dev, &cfg);
+}
+
+/// Every non-root commit in a device's staging for `slug`. Root commits are
+/// left out: a re-seed could mint an identical one.
+fn history(dev: &Device, slug: &str) -> Vec<String> {
+    dev.git(slug)
+        .ok(&["rev-list", "--all", "--min-parents=1"])
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// No commit of `pre` is in `dev`'s staging for `slug`. A device that
+/// consumed everything under the epoch directory holds every commit
+/// published there, so this proves none of them was pre-wipe history.
+fn assert_no_pre_wipe(dev: &Device, slug: &str, pre: &[String]) {
+    for c in pre {
+        assert!(
+            !has_commit(dev, slug, c),
+            "pre-wipe commit {c} reached {}'s post-wipe staging for {slug}",
+            dev.id8()
+        );
+    }
+}
+
+fn has_commit(dev: &Device, slug: &str, sha: &str) -> bool {
+    dev.git(slug)
+        .run(&["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .is_ok_and(|o| o.status.success())
+}
+
+fn root_commits(dev: &Device, slug: &str) -> Vec<String> {
+    dev.git(slug)
+        .ok(&["rev-list", "--max-parents=0", "refs/heads/main"])
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn assert_all(dev: &mut Device, want: &RootStatus, ctx: &str) {
+    let st = statuses(dev);
+    assert!(!st.is_empty(), "{ctx}: no roots");
+    assert!(st.iter().all(|(_, s)| s == want), "{ctx}: {st:?}");
+}
+
+/// `standard_start`, then A wipes and B joins the new epoch; both end up
+/// publishing into it. Returns the epoch directory name.
+fn joined_pair() -> (Device, Device, String) {
+    let (mut a, mut b) = standard_start();
+    a.engine.wipe_cloud_data().unwrap();
+    let e = the_epoch(&a);
+    mirror_cloud(&a, &b);
+    // Both views hold only `e-<id>/` from here on, so copying is enough.
+    dance(&mut [&mut a, &mut b]);
+    edit_line(&b, "CLAUDE.md", 20, "line 20 from B");
+    dance(&mut [&mut a, &mut b]);
+    let own = b
+        .cloud_dir()
+        .join(&e)
+        .join(SLUG)
+        .join("devices")
+        .join(b.id());
+    assert!(
+        cloud_files(&own)
+            .iter()
+            .any(|p| p.extension().is_some_and(|x| x == "bundle")),
+        "B published nothing into {e}"
+    );
+    let id = &e["e-".len()..];
+    assert_eq!(joined_id(&a).as_deref(), Some(id), "A did not join {e}");
+    assert_eq!(joined_id(&b).as_deref(), Some(id), "B did not join {e}");
+    (a, b, e)
+}
+
+/// B's own bundles vanish between the pass's epoch check and the root's
+/// cycle (a provider deleting file by file while the daemon walks roots):
+/// the cycle itself must refuse, not republish the whole history.
+#[test]
+fn epoch_own_bundles_vanishing_mid_pass_write_nothing() {
+    let (_a, mut b) = non_overlapping();
+    assert!(!own_bundles(&b).is_empty(), "B published nothing");
+
+    b.engine.ensure_epoch().unwrap();
+    let slug_dir = b.cloud_dir().join(SLUG);
+    fs::remove_dir_all(slug_dir.join("devices").join(b.id())).unwrap();
+    fs::remove_file(slug_dir.join("manifest.json")).unwrap();
+    edit_line(&b, "CLAUDE.md", 25, "line 25 from B");
+
+    let before = cloud_tree(&b);
+    assert_eq!(b.engine.sync_root(SLUG).unwrap(), RootStatus::Pending);
+    assert_eq!(
+        cloud_tree(&b),
+        before,
+        "B wrote a manifest, device name or bundle while its own data was vanishing"
+    );
+}
+
+/// The bug: a Mac whose staging repo survived the other's wipe skipped the
+/// restarted bundles and republished its whole pre-wipe history.
+#[test]
+fn epoch_a_wipe_is_not_undone_by_the_other() {
+    let (mut a, mut b) = non_overlapping();
+    assert!(!own_bundles(&b).is_empty(), "B published nothing");
+    let pre = history(&b, SLUG);
+    assert!(!pre.is_empty());
+    let b_live = collect(b.root.path());
+
+    let report = a.engine.wipe_cloud_data().unwrap();
+    assert_eq!(report.readded, vec![SLUG.to_string()]);
+    let e = the_epoch(&a);
+    let epoch = epoch_json(&a, &e);
+    assert_eq!(epoch["id"], json!(&e["e-".len()..]));
+    assert_eq!(epoch["format"], json!(1));
+    assert_eq!(epoch["slugs"], json!([SLUG]));
+    assert_eq!(
+        top_level(&a),
+        vec![e.clone()],
+        "the wipe left a legacy entry"
+    );
+    let a_head = head(&a, SLUG);
+
+    // B sees the new epoch next to every pre-wipe legacy file (its own and
+    // A's bundles): the legacy deletion has not reached it.
+    let stale = |rel: &Path| {
+        if is_epoch_path(rel) {
+            Lag::Now
+        } else {
+            Lag::Hold
+        }
+    };
+    mirror_cloud_with(&a, &b, stale);
+    assert!(
+        !own_bundles(&b).is_empty(),
+        "the stale legacy view is missing"
+    );
+    let legacy = legacy_tree(&b);
+    for _ in 0..3 {
+        b.engine.sync_all().unwrap();
+        push_new(&b, &a, &e);
+        a.engine.sync_all().unwrap();
+        mirror_cloud_with(&a, &b, stale);
+    }
+    assert_synced(&mut a);
+    assert_synced(&mut b);
+
+    assert_eq!(legacy_tree(&b), legacy, "B wrote into the legacy layout");
+    assert_no_pre_wipe(&a, SLUG, &pre);
+    assert_no_pre_wipe(&b, SLUG, &pre);
+    assert_eq!(collect(b.root.path()), b_live, "B's live files changed");
+    assert!(
+        b.git(SLUG).is_ancestor(&a_head, "refs/heads/main"),
+        "B does not carry A's post-wipe head"
+    );
+    no_markers(b.root.path());
+
+    // Variant: a second wipe reaches B file by file, B's own bundles first,
+    // while the epoch.json of the epoch B joined is still there and the new
+    // epoch is not.
+    edit_line(&b, "CLAUDE.md", 25, "line 25 from B");
+    assert_synced(&mut b);
+    push_new(&b, &a, &e);
+    assert_synced(&mut a);
+    let own = format!("{e}/{SLUG}/devices/{}", b.id());
+    assert!(
+        cloud_files(&b.cloud_dir().join(&own))
+            .iter()
+            .any(|p| p.extension().is_some_and(|x| x == "bundle")),
+        "B published nothing into {e}"
+    );
+    a.engine.wipe_cloud_data().unwrap();
+    let e2 = the_epoch(&a);
+    assert_ne!(e2, e, "a second wipe reused the epoch");
+    mirror_cloud_with(&a, &b, |rel| {
+        let own_bundle = rel.starts_with(&own) && rel.extension().is_some_and(|x| x == "bundle");
+        if own_bundle {
+            Lag::Now
+        } else {
+            Lag::Hold
+        }
+    });
+    assert!(b.cloud_dir().join(&e).join("epoch.json").is_file());
+    let before = cloud_tree(&b);
+    assert_all(
+        &mut b,
+        &RootStatus::Pending,
+        "own bundles gone, epoch.json still there",
+    );
+    assert_eq!(cloud_tree(&b), before, "B republished during a wipe");
+}
+
+/// The wipe reaches B before the new epoch's `epoch.json` does.
+#[test]
+fn epoch_a_late_epoch_file_writes_nothing() {
+    let (mut a, mut b) = non_overlapping();
+    let b_head = head(&b, SLUG);
+    a.engine.wipe_cloud_data().unwrap();
+    let e = the_epoch(&a);
+    let a_head = head(&a, SLUG);
+
+    // (a) Everything is gone and no `e-*` directory has arrived yet.
+    mirror_cloud_with(&a, &b, |rel| {
+        if is_epoch_path(rel) {
+            Lag::Hold
+        } else {
+            Lag::Now
+        }
+    });
+    assert!(own_bundles(&b).is_empty());
+    let before = cloud_tree(&b);
+    assert_all(&mut b, &RootStatus::Pending, "(a) bundles gone, no epoch");
+    assert_eq!(cloud_tree(&b), before, "(a) B wrote during the grace");
+    assert!(!b.cloud_dir().join(SLUG).join("manifest.json").exists());
+
+    // (b) The epoch directory arrived, its epoch.json only as a placeholder.
+    mirror_cloud_with(&a, &b, |rel| {
+        if rel.file_name().is_some_and(|n| n == "epoch.json") {
+            Lag::Stub
+        } else {
+            Lag::Now
+        }
+    });
+    assert!(b.cloud_dir().join(&e).join(".epoch.json.icloud").is_file());
+    let before = cloud_tree(&b);
+    assert_all(&mut b, &RootStatus::Pending, "(b) epoch.json is a stub");
+    assert_eq!(cloud_tree(&b), before, "(b) B wrote during an epoch change");
+    assert_eq!(
+        head_opt(&b, SLUG),
+        Some(b_head.clone()),
+        "(b) B fetched or rejoined before epoch.json was readable"
+    );
+    assert!(
+        !has_commit(&b, SLUG, &a_head),
+        "(b) B fetched from an epoch it could not read yet"
+    );
+
+    // (c) Readable: B rejoins and drops its pre-wipe history.
+    mirror_cloud(&a, &b);
+    for _ in 0..3 {
+        b.engine.sync_all().unwrap();
+        push_new(&b, &a, &e);
+        a.engine.sync_all().unwrap();
+        mirror_cloud(&a, &b);
+    }
+    assert_synced(&mut b);
+    assert!(
+        b.git(SLUG).is_ancestor(&head(&a, SLUG), "refs/heads/main"),
+        "(c) B does not carry A's post-wipe head"
+    );
+    assert!(
+        !b.git(SLUG).is_ancestor(&b_head, "refs/heads/main"),
+        "(c) B kept its pre-wipe history"
+    );
+    assert_eq!(top_level(&b), vec![e], "(c) B wrote outside the epoch");
+    assert_dir_eq(a.root.path(), b.root.path());
+}
+
+/// Rejoin waits for a project the wiping Mac listed, seeds one it did not,
+/// and is not held up by a root whose folder is gone.
+#[test]
+fn epoch_rejoin_waits_for_listed_slugs_and_seeds_the_rest() {
+    const Q: &str = "proj-q";
+    const R: &str = "proj-r";
+    let (mut a, mut b) = standard_start();
+    let (q, r) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    fs::write(q.path().join("CLAUDE.md"), b"only B tracks Q\n").unwrap();
+    fs::write(r.path().join("CLAUDE.md"), b"only B tracks R\n").unwrap();
+    b.engine.add_root(q.path(), Some(Q)).unwrap();
+    b.engine.add_root(r.path(), Some(R)).unwrap();
+    edit_line(&b, "CLAUDE.md", 20, "line 20 from B");
+    fs::write(q.path().join("CLAUDE.md"), b"only B tracks Q, edited\n").unwrap();
+    dance(&mut [&mut a, &mut b]);
+    let (pre_p, pre_q) = (history(&b, SLUG), history(&b, Q));
+    assert!(
+        !pre_p.is_empty() && !pre_q.is_empty(),
+        "nothing pre-wipe to guard"
+    );
+    let q_live = collect(q.path());
+
+    fs::remove_dir_all(r.path()).unwrap();
+    a.engine.wipe_cloud_data().unwrap();
+    let e = the_epoch(&a);
+    assert_eq!(epoch_json(&a, &e)["slugs"], json!([SLUG]));
+    let a_roots = root_commits(&a, SLUG);
+
+    // P's data has not arrived yet: B must wait for it, not seed P.
+    let p_dir = format!("{e}/{SLUG}");
+    mirror_cloud_with(&a, &b, |rel| {
+        if rel.starts_with(&p_dir) {
+            Lag::Hold
+        } else {
+            Lag::Now
+        }
+    });
+    let st: BTreeMap<String, RootStatus> = statuses(&mut b).into_iter().collect();
+    assert_eq!(st[SLUG], RootStatus::Pending, "{st:?}");
+    assert_eq!(
+        head_opt(&b, SLUG),
+        None,
+        "B seeded P before its data arrived"
+    );
+    assert!(
+        !b.cloud_dir().join(&p_dir).exists(),
+        "B published P before its data arrived"
+    );
+
+    // P arrives.
+    push_new(&b, &a, &e);
+    mirror_cloud(&a, &b);
+    for _ in 0..3 {
+        b.engine.sync_all().unwrap();
+        push_new(&b, &a, &e);
+        a.engine.sync_all().unwrap();
+        mirror_cloud(&a, &b);
+    }
+    let st: BTreeMap<String, RootStatus> = statuses(&mut b).into_iter().collect();
+    assert_eq!(st[SLUG], RootStatus::Synced, "{st:?}");
+    assert_eq!(st[Q], RootStatus::Synced, "{st:?}");
+    assert!(matches!(st[R], RootStatus::Error(_)), "{st:?}");
+    assert!(rejoin_cleared(&b), "the rejoin never completed");
+    assert_eq!(b.engine.cfg.roots.len(), 3, "a root lost its registration");
+
+    // P was linked onto A's post-wipe history, never seeded beside it.
+    assert_eq!(
+        root_commits(&b, SLUG),
+        a_roots,
+        "B seeded P beside A's history"
+    );
+    assert_eq!(
+        root_commits(&a, SLUG),
+        a_roots,
+        "A merged a second root into P"
+    );
+    assert_no_pre_wipe(&a, SLUG, &pre_p);
+    assert_no_pre_wipe(&b, SLUG, &pre_p);
+    // Q was seeded from live into the new epoch.
+    assert!(b
+        .cloud_dir()
+        .join(&e)
+        .join(Q)
+        .join("manifest.json")
+        .is_file());
+    assert_no_pre_wipe(&b, Q, &pre_q);
+    assert_eq!(collect(q.path()), q_live);
+    for root in [a.root.path(), b.root.path(), q.path()] {
+        no_markers(root);
+    }
+    assert_dir_eq(a.root.path(), b.root.path());
+}
+
+/// A rejoin left waiting for a listed project (the Mac quit or slept long
+/// ago), then a second wipe: the epoch being rejoined is gone and the new
+/// one's `epoch.json` is still a placeholder. B must not recreate the dead
+/// epoch or seed into it, and once the new epoch reads it rejoins that one.
+#[test]
+fn epoch_a_vanished_rejoin_target_writes_nothing() {
+    let (mut a, mut b) = non_overlapping();
+    a.engine.wipe_cloud_data().unwrap();
+    let e1 = the_epoch(&a);
+    let p_dir = format!("{e1}/{SLUG}");
+    mirror_cloud_with(&a, &b, |rel| {
+        if rel.starts_with(&p_dir) {
+            Lag::Hold
+        } else {
+            Lag::Now
+        }
+    });
+    assert_all(&mut b, &RootStatus::Pending, "waiting for the listed slug");
+    assert!(!rejoin_cleared(&b), "the rejoin finished without P");
+    assert_eq!(joined_id(&b).as_deref(), Some(&e1["e-".len()..]));
+    let mut cfg = cfg_json(&b);
+    cfg["rejoin_pending"][top_key(&b)]["first_read_at"] = json!(1);
+    write_cfg_json(&b, &cfg);
+
+    a.engine.wipe_cloud_data().unwrap();
+    let e2 = the_epoch(&a);
+    assert_ne!(e2, e1, "a second wipe reused the epoch");
+    mirror_cloud_with(&a, &b, |rel| {
+        if !rel.starts_with(&e2) {
+            Lag::Now
+        } else if rel.file_name().is_some_and(|n| n == "epoch.json") {
+            Lag::Stub
+        } else {
+            Lag::Hold
+        }
+    });
+    assert!(b.cloud_dir().join(&e2).join(".epoch.json.icloud").is_file());
+    assert!(!b.cloud_dir().join(&e1).exists());
+    let before = cloud_tree(&b);
+    assert_all(&mut b, &RootStatus::Pending, "rejoin target gone");
+    assert_eq!(
+        cloud_tree(&b),
+        before,
+        "B wrote while its rejoin target was gone"
+    );
+
+    mirror_cloud(&a, &b);
+    for _ in 0..3 {
+        b.engine.sync_all().unwrap();
+        push_new(&b, &a, &e2);
+        a.engine.sync_all().unwrap();
+        mirror_cloud(&a, &b);
+    }
+    assert_synced(&mut b);
+    assert!(
+        rejoin_cleared(&b),
+        "the rejoin to the new epoch never completed"
+    );
+    assert_eq!(joined_id(&b).as_deref(), Some(&e2["e-".len()..]));
+    assert!(b.git(SLUG).is_ancestor(&head(&a, SLUG), "refs/heads/main"));
+    assert_eq!(top_level(&b), vec![e2]);
+}
+
+/// A rejoin interrupted right after it was recorded: the pre-wipe staging
+/// repo is still there, and the first thing the restarted app runs is a UI
+/// entry point. Nothing pre-wipe may be published, and the rejoin finishes.
+#[test]
+fn epoch_a_crashed_rejoin_finishes_before_anything_is_published() {
+    let (mut a, mut b) = non_overlapping();
+    let pre = history(&b, SLUG);
+    a.engine.wipe_cloud_data().unwrap();
+    let e = the_epoch(&a);
+    mirror_cloud(&a, &b);
+
+    let epoch = epoch_json(&a, &e);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut cfg = cfg_json(&b);
+    cfg["rejoin_pending"] = json!({
+        top_key(&b): {
+            "epoch": {
+                "id": epoch["id"],
+                "format": epoch["format"],
+                "created_at": epoch["created_at"],
+                "created_by": epoch["created_by"],
+                "recipient": epoch["recipient"],
+            },
+            "roots_left": [SLUG],
+            "first_read_at": now,
+        }
+    });
+    write_cfg_json(&b, &cfg);
+    assert!(
+        b.staging(SLUG).is_dir(),
+        "the pre-wipe staging repo is gone"
+    );
+    let home = b.home.path().to_path_buf();
+    b.engine = Engine::new(&home, &home, Config::load(&home).unwrap()).unwrap();
+
+    let before = cloud_tree(&b);
+    let _ = b.engine.recover_root(SLUG);
+    assert_eq!(
+        cloud_tree(&b),
+        before,
+        "a UI entry point published before the pending rejoin finished"
+    );
+
+    for _ in 0..3 {
+        b.engine.sync_all().unwrap();
+        push_new(&b, &a, &e);
+        a.engine.sync_all().unwrap();
+        mirror_cloud(&a, &b);
+    }
+    assert_synced(&mut b);
+    assert!(rejoin_cleared(&b), "the pending rejoin never completed");
+    assert_eq!(joined_id(&b).as_deref(), Some(&e["e-".len()..]));
+    assert_no_pre_wipe(&a, SLUG, &pre);
+    assert_no_pre_wipe(&b, SLUG, &pre);
+    assert!(b.git(SLUG).is_ancestor(&head(&a, SLUG), "refs/heads/main"));
+    assert_eq!(top_level(&b), vec![e]);
+}
+
+/// The whole cloud folder vanishes with nothing newer in sight: after the
+/// grace, the joined epoch is recreated with its original identity, so it
+/// can never outrank a newer one, and both Macs keep syncing in it.
+#[test]
+fn epoch_recovery_recreates_the_joined_epoch_after_the_grace() {
+    let (mut a, mut b, e) = joined_pair();
+    let original = epoch_json(&a, &e);
+
+    for dev in [&a, &b] {
+        for entry in fs::read_dir(dev.cloud_dir()).unwrap().flatten() {
+            fs::remove_dir_all(entry.path()).unwrap();
+        }
+    }
+    for dev in [&mut a, &mut b] {
+        let before = cloud_tree(dev);
+        assert_all(dev, &RootStatus::Pending, "cloud emptied, grace running");
+        assert_eq!(cloud_tree(dev), before, "a write during the grace");
+        backdate_timers(dev);
+    }
+
+    assert_all(&mut b, &RootStatus::Synced, "B after the grace");
+    let again = epoch_json(&b, &e);
+    for field in ["id", "format", "created_at", "created_by", "recipient"] {
+        assert_eq!(
+            again[field], original[field],
+            "recreated epoch.json {field}"
+        );
+    }
+    assert!(
+        !cloud_files(&b.cloud_dir().join(&e).join(SLUG)).is_empty(),
+        "B did not republish"
+    );
+
+    // A follows in the same epoch: no rejoin, no new epoch directory.
+    mirror_cloud(&b, &a);
+    assert_all(&mut a, &RootStatus::Synced, "A after the grace");
+    edit_line(&b, "CLAUDE.md", 30, "line 30 from B");
+    dance(&mut [&mut a, &mut b]);
+    assert!(text(&a, "CLAUDE.md").contains("line 30 from B"));
+    assert_dir_eq(a.root.path(), b.root.path());
+    let id = &e["e-".len()..];
+    for dev in [&a, &b] {
+        assert_eq!(epoch_dirs(dev), vec![e.clone()], "{}", dev.id8());
+        assert_eq!(joined_id(dev).as_deref(), Some(id), "{}", dev.id8());
+        assert!(rejoin_cleared(dev), "{}", dev.id8());
+    }
+}
+
+/// A listed project whose `manifest.json` is there but never parses must not
+/// keep the rejoin, and so the write gate, closed: after the grace its
+/// re-add fails like a missing folder's.
+#[test]
+fn epoch_an_unreadable_manifest_fails_its_rejoin_after_the_grace() {
+    let (mut a, mut b) = non_overlapping();
+    a.engine.wipe_cloud_data().unwrap();
+    let e = the_epoch(&a);
+    mirror_cloud(&a, &b);
+    let manifest = b.cloud_dir().join(&e).join(SLUG).join("manifest.json");
+    assert!(manifest.is_file(), "the manifest did not arrive");
+    fs::write(&manifest, b"not json").unwrap();
+
+    assert_all(&mut b, &RootStatus::Pending, "manifest unreadable");
+    assert!(!rejoin_cleared(&b), "the rejoin finished without the grace");
+
+    let mut cfg = cfg_json(&b);
+    cfg["rejoin_pending"][top_key(&b)]["first_read_at"] = json!(1);
+    write_cfg_json(&b, &cfg);
+    let st = statuses(&mut b);
+    assert!(
+        matches!(&st[..], [(_, RootStatus::Error(m))] if m.contains("re-link")),
+        "{st:?}"
+    );
+    assert!(
+        rejoin_cleared(&b),
+        "an unreadable manifest kept the rejoin pending"
+    );
+}
+
+/// A readable `epoch.json` of a newer format: every root reports the update
+/// and nothing is written into the provider folder.
+#[test]
+fn epoch_a_newer_format_writes_nothing() {
+    let (a, mut b) = non_overlapping();
+    let id = "z".repeat(16);
+    let dir = b.cloud_dir().join(format!("e-{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    let epoch = json!({
+        "id": id,
+        "format": 2,
+        "created_at": 1,
+        "created_by": a.id(),
+        "recipient": null,
+        "slugs": [SLUG],
+    });
+    fs::write(dir.join("epoch.json"), serde_json::to_vec(&epoch).unwrap()).unwrap();
+    edit_line(&b, "CLAUDE.md", 25, "line 25 from B");
+
+    let before = cloud_tree(&b);
+    let st = statuses(&mut b);
+    assert!(
+        !st.is_empty()
+            && st
+                .iter()
+                .all(|(_, s)| matches!(s, RootStatus::Error(m) if m.contains("Update Dotlore"))),
+        "{st:?}"
+    );
+    assert_eq!(cloud_tree(&b), before, "B wrote beside a newer format");
+}
+
+/// A Mac that only linked (no bundle of its own) and sees every bundle it
+/// adopted vanish waits out the grace, then publishes its history again.
+#[test]
+fn a_link_only_device_republishes_after_the_grace() {
+    let (_a, mut b) = standard_start();
+    assert!(own_bundles(&b).is_empty(), "B is not link-only");
+
+    // No `sync_cloud` from here on: A's view would copy the bundles back.
+    fs::remove_dir_all(b.cloud_dir().join(SLUG).join("devices")).unwrap();
+    let before = cloud_tree(&b);
+    assert_all(&mut b, &RootStatus::Pending, "bundles gone, grace running");
+    assert_eq!(cloud_tree(&b), before, "B wrote during the grace");
+    backdate_timers(&b);
+    assert_synced(&mut b);
+    assert!(!own_bundles(&b).is_empty(), "B did not publish its history");
 }

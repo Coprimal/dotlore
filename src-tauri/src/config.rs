@@ -8,7 +8,7 @@
 //! `main.rs` calls it. (`git::Git::command` reads `PATH`, to forward it into an
 //! otherwise cleared child environment.)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -98,6 +98,90 @@ pub struct Config {
     /// before builtin revs (rev 0). Local, never synced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub root_revs: BTreeMap<String, u64>,
+    /// Top-folder provider key → the epoch this device joined there. A missing
+    /// key means the legacy layout. Local, never synced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub joined_epoch: BTreeMap<String, EpochRef>,
+    /// Top-folder provider key → a rejoin that has not finished yet. Absent
+    /// when none is pending. Local, never synced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejoin_pending: BTreeMap<String, RejoinPending>,
+    /// Top-folder provider key → its epoch grace and in-flight timers.
+    /// Local, never synced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub epoch_timers: BTreeMap<String, EpochTimers>,
+}
+
+/// How long a suspected wipe or an in-flight epoch directory holds the cloud
+/// write gate closed, in seconds.
+pub const EPOCH_GRACE_SECS: u64 = 600;
+
+/// The full identity of a joined epoch, kept locally so recovery can rewrite
+/// `epoch.json` with its original values (never a new `created_at`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct EpochRef {
+    pub id: String,
+    pub format: u32,
+    pub created_at: u64,
+    pub created_by: String,
+    #[serde(default)]
+    pub recipient: Option<String>,
+}
+
+impl From<&crate::cloud::Epoch> for EpochRef {
+    fn from(e: &crate::cloud::Epoch) -> Self {
+        EpochRef {
+            id: e.id.clone(),
+            format: e.format,
+            created_at: e.created_at,
+            created_by: e.created_by.clone(),
+            recipient: e.recipient.clone(),
+        }
+    }
+}
+
+impl EpochRef {
+    /// The `epoch.json` recovery recreates: original identity, no slugs.
+    pub fn to_epoch(&self) -> crate::cloud::Epoch {
+        crate::cloud::Epoch {
+            id: self.id.clone(),
+            format: self.format,
+            created_at: self.created_at,
+            created_by: self.created_by.clone(),
+            recipient: self.recipient.clone(),
+            slugs: Vec::new(),
+        }
+    }
+}
+
+/// A rejoin persisted before it starts, so a crash or quit resumes it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct RejoinPending {
+    pub epoch: EpochRef,
+    /// Root slugs not yet linked or seeded into the new epoch.
+    #[serde(default)]
+    pub roots_left: Vec<String>,
+    /// Unix seconds when the epoch was first read; starts the listed slugs' grace.
+    #[serde(default)]
+    pub first_read_at: u64,
+}
+
+/// Persisted epoch timers of one cloud folder. Every number here is a Unix
+/// second a timer started at; nothing else numeric belongs here.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct EpochTimers {
+    /// When this device first suspected the folder was wiped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspected_wipe_since: Option<u64>,
+    /// `e-<id>` directory name → when it was first seen without a readable
+    /// `epoch.json`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub in_flight: BTreeMap<String, u64>,
+    /// `e-<id>` directories whose in-flight wait expired; they no longer
+    /// close the gate.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub ignored: BTreeSet<String>,
 }
 
 impl Config {
@@ -408,6 +492,45 @@ mod tests {
 
         let again = Config::load(home).unwrap();
         assert_eq!(again.settings_gens, cfg.settings_gens);
+    }
+
+    #[test]
+    fn epoch_state_loads_from_old_and_hand_written_configs() {
+        let td = TempDir::new().unwrap();
+        let home = td.path();
+        Config::load(home).unwrap();
+        fs::write(
+            home.join("config.json"),
+            br#"{"device_id":"ab","device_name":"m","provider_dir":null,"roots":[]}"#,
+        )
+        .unwrap();
+        let cfg = Config::load(home).unwrap();
+        assert!(cfg.joined_epoch.is_empty());
+        assert!(cfg.rejoin_pending.is_empty());
+        assert!(cfg.epoch_timers.is_empty());
+
+        fs::write(
+            home.join("config.json"),
+            br#"{"device_id":"ab","device_name":"m","provider_dir":null,"roots":[],
+                 "rejoin_pending":{"k":{"epoch":{"id":"0123456789abcdef","format":1,
+                   "created_at":5,"created_by":"ab","recipient":null},
+                   "roots_left":["s"],"first_read_at":7}},
+                 "epoch_timers":{"k":{"in_flight":{"e-x":3}}}}"#,
+        )
+        .unwrap();
+        let cfg = Config::load(home).unwrap();
+        let p = &cfg.rejoin_pending["k"];
+        assert_eq!(p.epoch.created_at, 5);
+        assert_eq!(p.epoch.recipient, None);
+        assert_eq!(p.roots_left, ["s"]);
+        assert_eq!(p.first_read_at, 7);
+        assert_eq!(cfg.epoch_timers["k"].in_flight["e-x"], 3);
+        assert!(cfg.epoch_timers["k"].suspected_wipe_since.is_none());
+
+        cfg.save(home).unwrap();
+        let again = Config::load(home).unwrap();
+        assert_eq!(again.rejoin_pending, cfg.rejoin_pending);
+        assert_eq!(again.epoch_timers, cfg.epoch_timers);
     }
 
     #[test]
