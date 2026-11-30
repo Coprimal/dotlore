@@ -56,6 +56,9 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
                 watch_window(app.handle(), &window);
             }
 
+            if let Err(e) = login_item::upgrade(&home_dir) {
+                eprintln!("dotlore: {e:#}");
+            }
             app.manage(AppState::new(home, home_dir));
             app.state::<AppState>().start_runtime(app.handle());
             about::install(app)?;

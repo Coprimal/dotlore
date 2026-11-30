@@ -2,9 +2,9 @@
 //!
 //! `ponytail:` a `~/Library/LaunchAgents` plist instead of `SMAppService`,
 //! which needs an Objective-C framework binding this workspace has no
-//! dependency for. Swap when Login Items UI parity (System Settings listing
-//! the job under the app's own name rather than under "dotlore") or the App
-//! Store matters.
+//! dependency for. Swap when the App Store matters. System Settings lists the
+//! job under the app's name thanks to `AssociatedBundleIdentifiers`; without
+//! it, the job shows under the signing certificate's name.
 //!
 //! ## The one invariant
 //!
@@ -132,10 +132,40 @@ fn launchctl(args: &[&std::ffi::OsStr]) -> Result<()> {
     );
 }
 
+/// Rewrite an agent installed by an older release in today's format, so a
+/// user who turned start-at-login on before `AssociatedBundleIdentifiers`
+/// existed gets it without toggling the checkbox. Only an agent that runs
+/// this very program is touched: a dev build must not repoint the installed
+/// app's agent at itself. No `launchctl`: the label and program are
+/// unchanged, and System Settings re-reads the file on its own.
+pub fn upgrade(home_dir: &Path) -> Result<()> {
+    let program = std::env::current_exe().context("resolving this program's own path")?;
+    upgrade_program(home_dir, &program)
+}
+
+fn upgrade_program(home_dir: &Path, program: &Path) -> Result<()> {
+    let plist = plist_path(home_dir);
+    let Ok(old) = std::fs::read_to_string(&plist) else {
+        return Ok(());
+    };
+    let Some(program) = program.to_str() else {
+        return Ok(());
+    };
+    let new = plist_content(program);
+    if old != new && old.contains(&format!("<string>{}</string>", xml(program))) {
+        std::fs::write(&plist, new).with_context(|| format!("writing {}", plist.display()))?;
+    }
+    Ok(())
+}
+
 /// The agent, as launchd wants it.
 ///
 /// `KeepAlive` is false on purpose: quitting from the menu has to mean quit,
 /// not "restart me in two seconds".
+///
+/// `AssociatedBundleIdentifiers` ties the agent to the app bundle, so System
+/// Settings › Login Items lists it as "Dotlore" rather than under the name of
+/// the Developer ID certificate that signed the binary.
 fn plist_content(program: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -152,6 +182,10 @@ fn plist_content(program: &str) -> String {
 	<true/>
 	<key>KeepAlive</key>
 	<false/>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>{LABEL}</string>
+	</array>
 </dict>
 </plist>
 "#,
@@ -192,6 +226,68 @@ mod tests {
         assert!(p.contains("<string>/Applications/Dotlore.app/Contents/MacOS/dotlore</string>"));
         assert!(p.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(p.contains("<key>KeepAlive</key>\n\t<false/>"));
+    }
+
+    #[test]
+    fn the_agent_is_listed_under_the_app_not_the_signer() {
+        let p = plist_content("/Applications/Dotlore.app/Contents/MacOS/dotlore");
+        assert!(p.contains(
+            "<key>AssociatedBundleIdentifiers</key>\n\t<array>\n\t\t<string>dev.dinhanhthi.dotlore</string>\n\t</array>"
+        ));
+    }
+
+    /// The plist as releases before `AssociatedBundleIdentifiers` wrote it.
+    fn legacy_plist(program: &str) -> String {
+        plist_content(program).replace(
+            "\t<key>AssociatedBundleIdentifiers</key>\n\t<array>\n\t\t<string>dev.dinhanhthi.dotlore</string>\n\t</array>\n",
+            "",
+        )
+    }
+
+    fn temp_home(name: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("dotlore-login-item-{name}"));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("Library/LaunchAgents")).unwrap();
+        home
+    }
+
+    #[test]
+    fn an_installed_legacy_agent_is_upgraded_in_place() {
+        let home = temp_home("upgrade");
+        let program = Path::new("/Applications/Dotlore.app/Contents/MacOS/dotlore");
+        let legacy = legacy_plist(program.to_str().unwrap());
+        assert!(!legacy.contains("AssociatedBundleIdentifiers"));
+        std::fs::write(plist_path(&home), legacy).unwrap();
+
+        upgrade_program(&home, program).unwrap();
+
+        let now = std::fs::read_to_string(plist_path(&home)).unwrap();
+        assert_eq!(now, plist_content(program.to_str().unwrap()));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_agent_for_another_copy_of_the_app_is_left_alone() {
+        let home = temp_home("other-copy");
+        let legacy = legacy_plist("/Applications/Dotlore.app/Contents/MacOS/dotlore");
+        std::fs::write(plist_path(&home), &legacy).unwrap();
+
+        upgrade_program(&home, Path::new("/tmp/dev-build/dotlore")).unwrap();
+
+        assert_eq!(std::fs::read_to_string(plist_path(&home)).unwrap(), legacy);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn upgrading_never_turns_start_at_login_on() {
+        let home = temp_home("off");
+        upgrade_program(
+            &home,
+            Path::new("/Applications/Dotlore.app/Contents/MacOS/dotlore"),
+        )
+        .unwrap();
+        assert!(!is_enabled(&home));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
