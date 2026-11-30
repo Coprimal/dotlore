@@ -1695,6 +1695,42 @@ fn link_before_any_bundle_is_pending_then_syncs() {
     assert_dir_eq(b.root.path(), a.root.path());
 }
 
+/// Unlink a root, wipe its folder, link it again on the same device: the
+/// only bundles in the cloud are this device's own, and they are the history.
+#[test]
+fn relinking_a_root_only_this_device_published_restores_it() {
+    let mut a = Device::new('a');
+    seed(&a);
+    a.engine.add_root(a.root.path(), Some(SLUG)).unwrap();
+    let before = collect(a.root.path());
+    a.engine.remove_root(SLUG).unwrap();
+    for e in fs::read_dir(a.root.path()).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            fs::remove_dir_all(&p).unwrap();
+        } else {
+            fs::remove_file(&p).unwrap();
+        }
+    }
+
+    assert_eq!(
+        a.engine.link_root(SLUG, a.root.path()).unwrap(),
+        RootStatus::Synced
+    );
+    assert_eq!(collect(a.root.path()), before);
+
+    // It keeps publishing, and a second device gets the edit.
+    write(&a, "agents/x.md", b"edited after relink\n");
+    assert_synced(&mut a);
+    let mut b = Device::new('b');
+    sync_cloud(&[&a, &b]);
+    assert_eq!(
+        b.engine.link_root(SLUG, b.root.path()).unwrap(),
+        RootStatus::Synced
+    );
+    assert_eq!(read(&b, "agents/x.md"), b"edited after relink\n");
+}
+
 #[test]
 fn evicted_stub_is_tolerated() {
     let (mut a, mut b) = standard_start();

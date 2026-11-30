@@ -2749,6 +2749,13 @@ impl Engine {
             facts.evicted = report.evicted;
             facts.captured = true;
         }
+        // Without a local `main` (a relink after the staging repo was moved
+        // aside), this device's own bundles may be the only history there is.
+        let mode = if repo.has_main() {
+            mode
+        } else {
+            FetchMode::Recovery
+        };
         // Decided against durable `main`, before anything is merged, so the
         // answer does not depend on this transaction succeeding or on the
         // order the devices happen to come in.
