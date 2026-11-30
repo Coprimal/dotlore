@@ -1,3 +1,13 @@
+## v0.9.9 (2026-11-30)
+
+### Projects
+
+- **Relinking a project only this Mac had published restores its files.** After you unlink a project and link it again, Dotlore rebuilds it from this Mac's own bundles in the cloud folder, even when no other Mac has synced it. [#f799abf6](https://github.com/Coprimal/dotlore/commit/f799abf6)
+
+### Desktop app
+
+- **Login Items shows Dotlore by name.** With start at login on, System Settings › General › Login Items & Extensions now lists Dotlore instead of the developer's name. An existing start-at-login setting is updated the next time the app starts, with no need to turn it off and on. [#c54ca5bb](https://github.com/Coprimal/dotlore/commit/c54ca5bb)
+
 ## v0.9.8 (2026-11-29)
 
 ### Sync
