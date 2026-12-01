@@ -39,6 +39,9 @@ pub struct RootRow {
     /// The root's change key after its last cycle. `None` means no
     /// information, not "unchanged".
     pub rev: Option<String>,
+    /// Incoming changes waiting in the root's held ledger for an unlock.
+    #[serde(default)]
+    pub held: u32,
 }
 
 impl RootRow {
@@ -56,6 +59,7 @@ impl RootRow {
             status,
             linked: true,
             rev: None,
+            held: 0,
         }
     }
 
@@ -70,6 +74,7 @@ impl RootRow {
                 status,
                 linked: false,
                 rev: None,
+                held: 0,
             },
         }
     }
@@ -285,8 +290,11 @@ fn payload_from(
                     .into_iter()
                     .map(|(slug, st)| {
                         let rev = e.change_key(&slug);
+                        // The same ledger read the change key hashes.
+                        let held = e.held_count(&slug).unwrap_or(0);
                         RootRow {
                             rev,
+                            held: u32::try_from(held).unwrap_or(u32::MAX),
                             ..RootRow::from_cycle(&e.cfg, &e.home_dir, slug, st)
                         }
                     })

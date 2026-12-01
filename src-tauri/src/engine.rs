@@ -147,6 +147,9 @@ pub enum FileSync {
     Synced,
     TooLarge,
     Pending,
+    /// An incoming change waits in the held ledger (see `Repo::held`): the
+    /// live file keeps its old bytes until the unlock pass applies it.
+    Held,
 }
 
 /// What [`Engine::add_root`] seeded, plus files the first mirror skipped.
@@ -606,6 +609,10 @@ pub struct Engine {
     supported_format: u32,
     /// The Argon2 cost [`Engine::enable_encryption`] wraps a new key with.
     kdf_params: KdfParams,
+    /// Per-slug held paths the last unlock pass left waiting, each with its
+    /// reason (sealed to another key, evicted to iCloud, ...). In memory
+    /// only; see [`Engine::held_reasons`].
+    held_waiting: Mutex<std::collections::HashMap<String, Vec<(PathBuf, String)>>>,
 }
 
 impl Engine {
@@ -638,6 +645,7 @@ impl Engine {
             identity: IdentityHandle::default(),
             supported_format: cloud::EPOCH_FORMAT,
             kdf_params: KdfParams::DEFAULT,
+            held_waiting: Mutex::new(std::collections::HashMap::new()),
         };
         e.set_cloud_root()?;
         Ok(e)
@@ -1397,6 +1405,26 @@ impl Engine {
         self.change_keys.get(slug).cloned()
     }
 
+    /// How many incoming changes of `slug` wait in its held ledger (see
+    /// `Repo::held`), read from the ledger file itself: one file read, no
+    /// git. 0 without a staging repo or a ledger; an unreadable ledger is an
+    /// error.
+    pub fn held_count(&self, slug: &str) -> Result<usize> {
+        repo::held_count_in(&self.home.join("repos").join(slug))
+    }
+
+    /// The held paths of `slug` the last unlock pass left waiting while
+    /// unlocked, each with its reason (sealed to another key, evicted to
+    /// iCloud, ...). Empty before one ran.
+    pub fn held_reasons(&self, slug: &str) -> Vec<(PathBuf, String)> {
+        self.held_waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(slug)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Whether the root's last cycle in this process skipped all git work
     /// on its clean mark.
     pub fn last_cycle_skipped(&self, slug: &str) -> bool {
@@ -1457,7 +1485,11 @@ impl Engine {
     /// Live files come from the same include-list walk as `mirror::walk`.
     /// Over-limit files never reach staging, so they are listed here as
     /// `TooLarge`. Staged paths with no live file (or a missing root) are
-    /// `Pending`.
+    /// `Pending`. A path with an incoming change in the held ledger is
+    /// `Held`, whether or not its live file exists. A file a locked mirror
+    /// pass could not compare with its staged envelope
+    /// (`MirrorReport::locked`) has no incoming change waiting and no
+    /// record outside that pass, so it lists as usual.
     pub fn tracked_files(&mut self, slug: &str) -> Result<Vec<TrackedFile>> {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
@@ -1468,6 +1500,7 @@ impl Engine {
         let guard = repo.reinclude_guard()?;
         let limits = Limits::from_config(&self.cfg);
         let staged = repo.git.ok(&["ls-files", "-z"])?;
+        let held = repo.held()?;
         let live_path = root.path.clone();
         let matcher = self.sensitive_matcher();
         drop(g);
@@ -1512,6 +1545,14 @@ impl Engine {
                 bytes: 0,
                 state: FileSync::Pending,
             });
+        }
+        for (rel, e) in &held {
+            let Some(file) = rel.to_str().and_then(|r| by_rel.get_mut(r)) else {
+                continue;
+            };
+            if !e.superseded && file.state != FileSync::TooLarge {
+                file.state = FileSync::Held;
+            }
         }
         Ok(by_rel.into_values().collect())
     }
@@ -2990,8 +3031,8 @@ impl Engine {
         (status, facts)
     }
 
-    /// Hash `status`, `facts` and the settings that shape the root's file
-    /// rows into its change key. No git, no I/O.
+    /// Hash `status`, `facts`, the root's held count and the settings that
+    /// shape its file rows into its change key. No git; one file read.
     fn set_change_key(&mut self, slug: &str, status: &RootStatus, facts: &CycleFacts) {
         self.record_change_key(slug, status, facts, true);
     }
@@ -3021,6 +3062,9 @@ impl Engine {
         evicted.hash(&mut h);
         self.max_file_mb().hash(&mut h);
         self.sensitive_patterns().hash(&mut h);
+        // From the ledger file, never from `facts`: a skipped cycle rebuilds
+        // those from the clean mark, and the count must not flip `rev` there.
+        self.held_count(slug).ok().hash(&mut h);
         // Nothing above came from the live folder, yet the UI still lists it.
         if stuck
             && !facts.captured
@@ -3087,6 +3131,15 @@ impl Engine {
         // The mirror must never run while a journalled apply is pending: that
         // path resumes first, exactly as before, and captures afterwards.
         let journal = repo.has_journal();
+        // The unlock pass, with no journal pending: before the watcher skip
+        // and the mirror pass, so the pass then captures the files it wrote
+        // with the codec cache already filled. Whatever it changed must reach
+        // the publish below, so this cycle skips nothing.
+        let (mark, watch) = if !journal && self.unlock_pass(&repo, &root.slug) {
+            (None, None)
+        } else {
+            (mark, watch)
+        };
         let report = if journal {
             None
         } else {
@@ -3151,6 +3204,9 @@ impl Engine {
                     ResumeOutcome::Restart => Some(tx),
                     ResumeOutcome::Finished => {
                         self.refuse_if_lost(cloud, &root.slug)?;
+                        // The journal is gone: the unlock pass may run, and
+                        // this publish carries its commit.
+                        self.unlock_pass(&repo, &root.slug);
                         repo.publish(cloud)?;
                         None
                     }
@@ -3239,6 +3295,67 @@ impl Engine {
         self.refuse_if_lost(cloud, &root.slug)?;
         repo.publish(cloud)?;
         root_status_at(&repo, &mut facts.main)
+    }
+
+    /// The unlock pass ([`Repo::apply_held`]) over `repo`'s held ledger,
+    /// when an identity is loaded and the ledger is not empty. The caller
+    /// has made sure no journal is pending. Returns whether the pass may
+    /// have changed anything (applied, kept, committed, or failed part-way),
+    /// so the cycle must not skip.
+    ///
+    /// An error is logged, not returned: the rest of the root keeps syncing
+    /// and the held paths stay held for the next cycle (an entry the pass
+    /// already wrote then reads as applied). Paths it leaves waiting are
+    /// kept, with their reasons, for [`Engine::held_reasons`].
+    fn unlock_pass(&self, repo: &Repo, slug: &str) -> bool {
+        let unlocked = self
+            .identity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        // An unreadable ledger fails the mirror pass, which reports it.
+        let empty = repo.held().map_or(true, |l| l.is_empty());
+        if empty {
+            self.note_held_waiting(slug, Vec::new());
+        }
+        if !unlocked || empty {
+            return false;
+        }
+        let outcome = repo.apply_held();
+        // Read before the match: a pass that failed part-way may have kept
+        // trash copies.
+        if repo.wrote_trash() {
+            self.trash_written.store(true, Ordering::Relaxed);
+        }
+        match outcome {
+            Ok(out) => {
+                self.note_held_waiting(slug, out.waiting);
+                out.committed || !out.applied.is_empty() || !out.kept.is_empty()
+            }
+            Err(e) => {
+                eprintln!("dotlore: {slug}: held files: {e:#}");
+                true
+            }
+        }
+    }
+
+    /// Keep `waiting` as `slug`'s held reasons, logging a list that changed.
+    fn note_held_waiting(&self, slug: &str, waiting: Vec<(PathBuf, String)>) {
+        let mut map = self
+            .held_waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.get(slug).map_or(&[][..], Vec::as_slice) == waiting.as_slice() {
+            return;
+        }
+        for (rel, why) in &waiting {
+            eprintln!("dotlore: {slug}: {} stays held: {why}", rel.display());
+        }
+        if waiting.is_empty() {
+            map.remove(slug);
+        } else {
+            map.insert(slug.to_string(), waiting);
+        }
     }
 
     /// Ask iCloud for each of `slug`'s evicted live files `rels`, at most

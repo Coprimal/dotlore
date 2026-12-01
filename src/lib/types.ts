@@ -25,6 +25,8 @@ export type RootRow = {
   status: RootStatus;
   /** Opaque per-root change key; `null` or absent means no information. */
   rev?: string | null;
+  /** Incoming changes waiting in the root's held ledger for an unlock. */
+  held?: number;
 };
 
 /** Mirrors `commands::LinkableRow` (snake_case fields, no rename). */
@@ -35,7 +37,7 @@ export type LinkableRow = {
 };
 
 /** Mirrors `engine::FileSync` (no rename_all — PascalCase variants). */
-export type FileSync = "Synced" | "TooLarge" | "Pending";
+export type FileSync = "Synced" | "TooLarge" | "Pending" | "Held";
 
 /** Mirrors `project::Sensitivity` (`rename_all = "camelCase"`). */
 export type Sensitivity = "secret" | "tokenHint";

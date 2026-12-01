@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::crypt::{self, IdentityHandle, Recipient};
 use crate::project::{EntryList, Limits, SensitiveMatcher, Sensitivity, NEVER_REINCLUDE};
+use crate::repo::HeldEntry;
 
 /// What happened to one logical entry between two staging commits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +59,13 @@ pub struct MirrorReport {
     /// Wanted files macOS evicted to an iCloud placeholder `.<name>.icloud`.
     /// Opaque like too-large files: staging keeps its copy, never prunes it.
     pub evicted: Vec<PathBuf>,
+    /// Files whose staged envelope this Mac cannot open (locked, or sealed
+    /// to another key) and the codec cache does not know: the live file
+    /// cannot be compared with it, so the staged envelope is kept as is,
+    /// never resealed. Not an error, and not a held-ledger entry: nothing
+    /// incoming waits to be applied, and the next pass that can compare
+    /// captures the live file (an edit made meanwhile included).
+    pub locked: Vec<PathBuf>,
 }
 
 /// Keeps sensitive files out of capture when a project `!` line re-included
@@ -195,7 +203,8 @@ impl std::error::Error for Locked {}
 /// hex. Local and unsynced. An entry only counts while its staged hash
 /// equals the hash of the staged bytes at hand, so one entry serves the
 /// staging worktree and a transaction worktree alike, and a lost or stale
-/// entry only costs an open (or a [`Locked`] while locked).
+/// entry only costs an open (or, while locked, a [`Locked`] apply or a
+/// [`MirrorReport::locked`] capture).
 struct PlainCache {
     path: PathBuf,
     /// `None` until first used.
@@ -246,7 +255,9 @@ impl PlainCache {
     }
 }
 
-fn sha_hex(bytes: &[u8]) -> String {
+/// Lowercase hex SHA-256: the hash format of the codec cache, and of the
+/// held ledger's hold-time live hash (`repo::HeldEntry::live`).
+pub(crate) fn sha_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -302,7 +313,7 @@ impl Codec {
         })
     }
 
-    fn forget(&self, rel: &Path) {
+    pub(crate) fn forget(&self, rel: &Path) {
         self.with_cache(|c| {
             if c.entries().remove(&cache_key(rel)).is_some() {
                 c.dirty = true;
@@ -312,6 +323,29 @@ impl Codec {
 
     fn save_cache(&self) -> Result<()> {
         self.with_cache(PlainCache::save)
+    }
+
+    /// The plaintext hash (see [`sha_hex`]) of the staged blob `staged` of
+    /// `rel`: its own hash when it is not an envelope, else the cache's
+    /// entry when it is for this blob, else the hash of what opening it
+    /// gives. `None` when it would have to open it and cannot (locked or
+    /// another key). Never records anything: the cache holds one entry per
+    /// path, and an old blob's pair must not evict the current one.
+    pub(crate) fn plain_hash(&self, rel: &Path, staged: &[u8]) -> Result<Option<String>> {
+        if !crypt::is_envelope(staged) {
+            return Ok(Some(sha_hex(staged)));
+        }
+        if let Some(plain) = self.cached_plain(rel, &sha_hex(staged)) {
+            return Ok(Some(plain));
+        }
+        Ok(self.open(rel, staged)?.map(|p| sha_hex(&p)))
+    }
+
+    /// Record that the staged blob `staged` of `rel` holds `plain`, and save
+    /// the cache.
+    pub(crate) fn remember_pair(&self, rel: &Path, plain: &[u8], staged: &[u8]) -> Result<()> {
+        self.remember(rel, sha_hex(plain), sha_hex(staged));
+        self.save_cache()
     }
 
     /// Secret by the local matcher, by `rel` itself or, for a "Keep both"
@@ -440,15 +474,33 @@ pub fn root_to_staging(
     limits: Limits,
     guard: Option<&ReincludeGuard>,
 ) -> Result<MirrorReport> {
-    root_to_staging_codec(root, staging, entries, ignore_text, limits, guard, None)
+    root_to_staging_codec(
+        root,
+        staging,
+        entries,
+        ignore_text,
+        limits,
+        guard,
+        None,
+        &BTreeMap::new(),
+    )
 }
 
-/// [`root_to_staging`] through `codec` (see [`Codec`]): Secret or sticky
-/// files are staged as envelopes, an unchanged plaintext keeps its staged
-/// envelope, and staged plaintext of a Secret path is resealed once, opaque
-/// paths included. A staged envelope it would have to open while locked is
-/// left alone, and the pass then fails with [`Locked`] naming every such
-/// path. `None` is exactly [`root_to_staging`].
+/// [`root_to_staging`] through `codec` (see [`Codec`]) and the held ledger
+/// `held` (see `Repo::held`): Secret or sticky files are staged as
+/// envelopes, an unchanged plaintext keeps its staged envelope, and staged
+/// plaintext of a Secret path is resealed once, opaque paths included. A
+/// staged envelope it would have to open while locked is left alone and
+/// listed in [`MirrorReport::locked`], never an error.
+///
+/// A held path (an entry not yet superseded) is never compared with its
+/// staged blob, the incoming version this Mac has not applied: it is left
+/// alone, neither copied nor removed, while its live file hashes
+/// ([`sha_hex`]) to the entry's hold-time hash, or stays absent when it was
+/// absent then. A live file that changed since is an edit and is staged
+/// (sealed when the codec has a recipient) without opening the staged blob;
+/// the commit then marks the entry superseded. `None` and an empty `held` are exactly
+/// [`root_to_staging`].
 pub fn root_to_staging_codec(
     root: &Path,
     staging: &Path,
@@ -457,6 +509,7 @@ pub fn root_to_staging_codec(
     limits: Limits,
     guard: Option<&ReincludeGuard>,
     codec: Option<&Codec>,
+    held: &BTreeMap<PathBuf, HeldEntry>,
 ) -> Result<MirrorReport> {
     mirror_root(
         root,
@@ -467,6 +520,7 @@ pub fn root_to_staging_codec(
         guard,
         None,
         codec,
+        held,
     )
 }
 
@@ -491,12 +545,14 @@ pub fn root_to_staging_cached(
         guard,
         cache,
         None,
+        &BTreeMap::new(),
     )
 }
 
 /// [`root_to_staging_codec`] with the stat cache of
 /// [`root_to_staging_cached`]. A stat-cache hit on a Secret path whose
-/// staged blob is still plaintext is ignored, so the reseal is not skipped.
+/// staged blob is still plaintext is ignored, so the reseal is not skipped,
+/// and a held path is never served from it.
 pub fn root_to_staging_codec_cached(
     root: &Path,
     staging: &Path,
@@ -506,6 +562,7 @@ pub fn root_to_staging_codec_cached(
     guard: Option<&ReincludeGuard>,
     cache: &mut StatCache,
     codec: Option<&Codec>,
+    held: &BTreeMap<PathBuf, HeldEntry>,
 ) -> Result<MirrorReport> {
     // A clock before 1970 or 2 s after it records nothing.
     cache.cutoff_ns = SystemTime::now()
@@ -522,6 +579,7 @@ pub fn root_to_staging_codec_cached(
         guard,
         Some(cache),
         codec,
+        held,
     )
 }
 
@@ -534,6 +592,7 @@ fn mirror_root(
     guard: Option<&ReincludeGuard>,
     mut cache: Option<&mut StatCache>,
     codec: Option<&Codec>,
+    held: &BTreeMap<PathBuf, HeldEntry>,
 ) -> Result<MirrorReport> {
     let md = fs::symlink_metadata(root)
         .with_context(|| format!("tracked root {} is unreadable", root.display()))?;
@@ -574,20 +633,48 @@ fn mirror_root(
         .retain(|rel| !guard.is_some_and(|g| g.blocks(rel)));
     opaque.extend(report.evicted.iter().cloned());
 
+    // Held paths not yet superseded, with their hold-time live hash. A
+    // superseded entry's edit is already captured: it mirrors as usual.
+    let holds: HashMap<&Path, &HeldEntry> = held
+        .iter()
+        .filter(|(_, e)| !e.superseded)
+        .map(|(rel, e)| (rel.as_path(), e))
+        .collect();
+
     fs::create_dir_all(staging)?;
-    let keep: HashSet<&Path> = want.keys().map(PathBuf::as_path).collect();
+    // A held path whose live file was absent when it was held and still is
+    // (a new Mac that lacks the file) keeps its staged blob: removing it
+    // would publish a deletion of the incoming version.
+    let keep: HashSet<&Path> = want
+        .keys()
+        .map(PathBuf::as_path)
+        .chain(
+            holds
+                .iter()
+                .filter(|(_, e)| e.live.is_none())
+                .map(|(rel, _)| *rel),
+        )
+        .collect();
     report.changed = delete_stale(staging, Path::new(""), &keep, &opaque, entries)?;
     let mut locked = Vec::new();
     for (rel, &(_, walked)) in &want {
         // `delete_stale` ran above with `keep` built from `want`, which holds
         // `rel`, so a skipped entry keeps whatever staging already has.
         let dst = staging.join(rel);
-        let copied = match (codec, cache.as_deref_mut()) {
-            (Some(codec), cache) => {
+        let copied = match (holds.get(rel.as_path()), codec, cache.as_deref_mut()) {
+            (Some(hold), codec, cache) => {
+                if let Some(cache) = cache {
+                    cache.entries.remove(rel);
+                }
+                copy_held(root, rel, &dst, hold, codec)?
+            }
+            (None, Some(codec), cache) => {
                 copy_if_changed_codec(root, rel, &dst, walked, cache, codec, &mut locked)?
             }
-            (None, Some(cache)) => copy_if_changed_cached(root, rel, &dst, walked, Some(cache))?,
-            (None, None) => copy_if_changed(root, rel, &dst)?,
+            (None, None, Some(cache)) => {
+                copy_if_changed_cached(root, rel, &dst, walked, Some(cache))?
+            }
+            (None, None, None) => copy_if_changed(root, rel, &dst)?,
         };
         match copied {
             Some(changed) => report.changed |= changed,
@@ -603,26 +690,31 @@ fn mirror_root(
         // plaintext of a Secret path is resealed all the same.
         if codec.recipient.is_some() {
             for rel in &opaque {
-                report.changed |= reseal_staged(staging, rel, entries, codec)?;
+                report.changed |= reseal_staged(staging, rel, entries, codec, &holds)?;
             }
         }
         codec.save_cache()?;
-        if !locked.is_empty() {
-            locked.sort();
-            return Err(Locked { paths: locked }.into());
-        }
     }
+    locked.sort();
+    report.locked = locked;
     Ok(report)
 }
 
 /// Seal, in place, every staged plaintext file at or under the opaque `rel`
-/// that `codec` classes Secret. Never follows a symlink, never touches a
+/// that `codec` classes Secret, held paths (`holds`) excepted: their staged
+/// blob is the incoming version. Never follows a symlink, never touches a
 /// staging-private name. Returns whether anything was sealed.
-fn reseal_staged(staging: &Path, rel: &Path, entries: &EntryList, codec: &Codec) -> Result<bool> {
+fn reseal_staged(
+    staging: &Path,
+    rel: &Path,
+    entries: &EntryList,
+    codec: &Codec,
+    holds: &HashMap<&Path, &HeldEntry>,
+) -> Result<bool> {
     let Some(recipient) = codec.recipient.as_ref() else {
         return Ok(false);
     };
-    if protected(rel) {
+    if protected(rel) || holds.contains_key(rel) {
         return Ok(false);
     }
     let path = staging.join(rel);
@@ -632,7 +724,13 @@ fn reseal_staged(staging: &Path, rel: &Path, entries: &EntryList, codec: &Codec)
     if md.is_dir() {
         let mut changed = false;
         for entry in fs::read_dir(&path).with_context(|| format!("reading {}", path.display()))? {
-            changed |= reseal_staged(staging, &rel.join(entry?.file_name()), entries, codec)?;
+            changed |= reseal_staged(
+                staging,
+                &rel.join(entry?.file_name()),
+                entries,
+                codec,
+                holds,
+            )?;
         }
         return Ok(changed);
     }
@@ -1486,6 +1584,80 @@ fn copy_if_changed_codec(
             codec.forget(rel);
             bytes
         }
+    };
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dst, &out).with_context(|| format!("writing {}", dst.display()))?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
+    Ok(Some(true))
+}
+
+/// A held path (see [`root_to_staging_codec`]): its staged blob is the
+/// incoming version this Mac has not applied, so the live file is never
+/// compared with it. While the live bytes hash to `hold.live`, the hash when
+/// the path was held, nothing is read from or written to staging, and
+/// neither is it for a file that was evicted to iCloud at hold time with no
+/// known hash (`hold.evicted`): it comes back with its old bytes, which the
+/// unlock pass compares with the previous plaintext. Otherwise the user edited the file: its bytes are staged, sealed when
+/// `codec` has a recipient (a held path always involved an envelope, so it
+/// is sticky), plain without one. Sealing needs only the recipient, so the
+/// staged blob is never opened, locked or not; a staged envelope the codec
+/// cache already maps to the live plaintext (this pass's own seal, seen
+/// again before the commit) is kept. Same `None` contract as
+/// [`copy_if_changed`].
+fn copy_held(
+    root: &Path,
+    rel: &Path,
+    dst: &Path,
+    hold: &HeldEntry,
+    codec: Option<&Codec>,
+) -> Result<Option<bool>> {
+    // The same from-root, no-follow read as `copy_if_changed_cached`.
+    let mut src = match open_chain(root, rel, false) {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+    let md = src.metadata()?;
+    if !md.is_file() {
+        return Ok(None);
+    }
+    let executable = is_exec(md.permissions().mode());
+    let mut bytes = Vec::new();
+    src.read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", root.join(rel).display()))?;
+    let live_hash = sha_hex(&bytes);
+    if hold.evicted || hold.live.as_deref() == Some(live_hash.as_str()) {
+        return Ok(Some(false));
+    }
+
+    match fs::symlink_metadata(dst) {
+        Ok(dmd) if dmd.is_file() => {
+            if is_exec(dmd.permissions().mode()) == executable {
+                let staged = fs::read(dst)?;
+                let same = if crypt::is_envelope(&staged) {
+                    codec.and_then(|c| c.cached_plain(rel, &sha_hex(&staged))) == Some(live_hash)
+                } else {
+                    staged == bytes
+                };
+                if same {
+                    return Ok(Some(false));
+                }
+            }
+        }
+        Ok(dmd) if dmd.is_dir() => fs::remove_dir_all(dst)?,
+        Ok(_) => fs::remove_file(dst)?,
+        Err(_) => {}
+    }
+    let out = match codec {
+        Some(codec) => match codec.recipient.as_ref() {
+            Some(recipient) => codec.seal(rel, recipient, &bytes)?,
+            None => {
+                codec.forget(rel);
+                bytes
+            }
+        },
+        None => bytes,
     };
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
@@ -2947,6 +3119,7 @@ mod tests {
             None,
             Some(cache),
             None,
+            &BTreeMap::new(),
         )
         .unwrap()
     }
@@ -4470,6 +4643,16 @@ mod tests {
         keys: &[&str],
         codec: &Codec,
     ) -> Result<MirrorReport> {
+        held_pass(root, staging, keys, codec, &BTreeMap::new())
+    }
+
+    fn held_pass(
+        root: &Path,
+        staging: &Path,
+        keys: &[&str],
+        codec: &Codec,
+        held: &BTreeMap<PathBuf, HeldEntry>,
+    ) -> Result<MirrorReport> {
         root_to_staging_codec(
             root,
             staging,
@@ -4478,6 +4661,7 @@ mod tests {
             Limits::default(),
             None,
             Some(codec),
+            held,
         )
     }
 
@@ -4539,8 +4723,9 @@ mod tests {
 
     /// Unchanged plaintext never produces a new envelope: a cache hit keeps
     /// it, a cache miss opens and compares. A miss while locked or under
-    /// another key is `Locked` and leaves staging alone; an edit while
-    /// locked is still captured when the cache knows the staged blob.
+    /// another key leaves staging alone and is reported, never an error; an
+    /// edit while locked is still captured when the cache knows the staged
+    /// blob.
     #[test]
     fn codec_keeps_the_staged_envelope_for_unchanged_plaintext() {
         let td = TempDir::new().unwrap();
@@ -4575,8 +4760,9 @@ mod tests {
                 identity,
                 SensitiveMatcher::default_secret(),
             );
-            let err = codec_pass(&root, &staging, &keys, &cold).unwrap_err();
-            assert_eq!(locked_paths(&err), [PathBuf::from(".netrc")]);
+            let report = codec_pass(&root, &staging, &keys, &cold).unwrap();
+            assert!(!report.changed);
+            assert_eq!(report.locked, [PathBuf::from(".netrc")]);
             assert_eq!(fs::read(staging.join(".netrc")).unwrap(), sealed);
         }
 
@@ -4613,6 +4799,7 @@ mod tests {
                 None,
                 cache,
                 Some(&codec),
+                &BTreeMap::new(),
             )
             .unwrap()
         };
@@ -4700,6 +4887,157 @@ mod tests {
 
         assert_eq!(restore(&codec).unwrap(), Restored::Written(rel.clone()));
         assert_eq!(fs::read(root.join(&rel)).unwrap(), b"HIST");
+    }
+
+    /// `.netrc` held on a Mac whose live file holds `OLD`: staging holds
+    /// the incoming envelope of `NEW` (the codec cache does not know it, as
+    /// after a held apply), and the ledger entry's hold-time hash is
+    /// `live_at_hold`'s.
+    fn held_netrc(
+        root: &Path,
+        staging: &Path,
+        live_at_hold: Option<&str>,
+        superseded: bool,
+    ) -> (
+        Codec,
+        crypt::Identity,
+        Vec<u8>,
+        BTreeMap<PathBuf, HeldEntry>,
+    ) {
+        let (codec, id) = codec_for(staging);
+        put(&root.join(".netrc"), "OLD");
+        put(&staging.join(".netrc"), "");
+        let incoming = crypt::seal(&id.recipient(), b"NEW").unwrap();
+        fs::write(staging.join(".netrc"), &incoming).unwrap();
+        let entry = HeldEntry {
+            incoming: Some("0".repeat(40)),
+            previous: None,
+            live: live_at_hold.map(|b| sha_hex(b.as_bytes())),
+            evicted: false,
+            superseded,
+            from: None,
+        };
+        let held = BTreeMap::from([(PathBuf::from(".netrc"), entry)]);
+        (codec, id, incoming, held)
+    }
+
+    /// A held path is neither copied nor reported while its live file still
+    /// hashes to the hold-time value, unlocked (which would otherwise
+    /// reseal the old live bytes over the incoming envelope) or locked
+    /// (which would otherwise report it locked), through the stat cache
+    /// too.
+    #[test]
+    fn a_held_path_keeps_its_staged_blob_while_the_live_file_is_unchanged() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, id, incoming, held) = held_netrc(&root, &staging, Some("OLD"), false);
+        let keys = [".netrc"];
+
+        let report = held_pass(&root, &staging, &keys, &codec, &held).unwrap();
+        assert!(!report.changed);
+        assert!(report.locked.is_empty());
+        assert_eq!(fs::read(staging.join(".netrc")).unwrap(), incoming);
+
+        let mut cache = warm_cache();
+        cache.plant(&root, &staging, Path::new(".netrc"));
+        let report = root_to_staging_codec_cached(
+            &root,
+            &staging,
+            &tracked(&keys),
+            "",
+            Limits::default(),
+            None,
+            &mut cache,
+            Some(&codec),
+            &held,
+        )
+        .unwrap();
+        assert!(!report.changed);
+        assert!(cache.entries.is_empty(), "a held path was cached");
+
+        let locked = codec_like(&codec, &staging, None, SensitiveMatcher::default_secret());
+        let report = held_pass(&root, &staging, &keys, &locked, &held).unwrap();
+        assert!(!report.changed);
+        assert!(report.locked.is_empty());
+        assert_eq!(fs::read(staging.join(".netrc")).unwrap(), incoming);
+        assert_eq!(fs::read(root.join(".netrc")).unwrap(), b"OLD");
+        assert_eq!(opened(&id, &staging.join(".netrc")), b"NEW");
+    }
+
+    /// A held path whose live file was absent at hold time (a new Mac that
+    /// lacks it) keeps its staged envelope while it stays absent: no
+    /// deletion is staged.
+    #[test]
+    fn a_held_path_absent_live_keeps_its_staged_envelope() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, _id, incoming, held) = held_netrc(&root, &staging, None, false);
+        fs::remove_file(root.join(".netrc")).unwrap();
+
+        let report = held_pass(&root, &staging, &[".netrc"], &codec, &held).unwrap();
+        assert!(!report.changed);
+        assert_eq!(fs::read(staging.join(".netrc")).unwrap(), incoming);
+    }
+
+    /// A held file edited live is staged sealed even while locked, without
+    /// opening the staged envelope; a second pass before the commit keeps
+    /// that envelope. A held file deleted live is removed from staging.
+    #[test]
+    fn an_edited_held_file_is_sealed_without_opening_the_staged_blob() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, id, incoming, held) = held_netrc(&root, &staging, Some("OLD"), false);
+        let keys = [".netrc"];
+        let locked = codec_like(&codec, &staging, None, SensitiveMatcher::default_secret());
+        put(&root.join(".netrc"), "EDIT");
+
+        let report = held_pass(&root, &staging, &keys, &locked, &held).unwrap();
+        assert!(report.changed);
+        assert!(report.locked.is_empty());
+        let sealed = fs::read(staging.join(".netrc")).unwrap();
+        assert_ne!(sealed, incoming);
+        assert_eq!(opened(&id, &staging.join(".netrc")), b"EDIT");
+
+        let again = held_pass(&root, &staging, &keys, &locked, &held).unwrap();
+        assert!(!again.changed);
+        assert_eq!(fs::read(staging.join(".netrc")).unwrap(), sealed);
+
+        fs::remove_file(root.join(".netrc")).unwrap();
+        assert!(
+            held_pass(&root, &staging, &keys, &locked, &held)
+                .unwrap()
+                .changed
+        );
+        assert!(!staging.join(".netrc").exists());
+    }
+
+    /// A superseded entry mirrors as usual: the unchanged live file is
+    /// compared with the staged blob and captured over it, and an absent
+    /// one is removed from staging.
+    #[test]
+    fn a_superseded_held_entry_mirrors_as_usual() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, id, _incoming, held) = held_netrc(&root, &staging, Some("OLD"), true);
+        let keys = [".netrc"];
+
+        assert!(
+            held_pass(&root, &staging, &keys, &codec, &held)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(opened(&id, &staging.join(".netrc")), b"OLD");
+
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, _id, _incoming, held) = held_netrc(&root, &staging, None, true);
+        fs::remove_file(root.join(".netrc")).unwrap();
+        assert!(
+            held_pass(&root, &staging, &keys, &codec, &held)
+                .unwrap()
+                .changed
+        );
+        assert!(!staging.join(".netrc").exists());
     }
 
     #[test]

@@ -4554,3 +4554,395 @@ fn secret_restore_from_history_writes_plaintext() {
     );
     s.assert_legacy_untouched();
 }
+
+// --- locked operation: the held ledger ----------------------------------------
+//
+// A locked Mac never stalls a root: an incoming Secret change it cannot open
+// is held (its live file untouched) while every other path keeps syncing both
+// ways, and the unlock pass applies it later. Each test locks B after a
+// [`sealed_pair`] (or joins it locked) and observes only behaviour: live
+// bytes, `main`, siblings on each side and root status.
+
+/// One cycle on `dev`; an `Error` status fails the test, naming `ctx`.
+fn sync_not_error(dev: &mut Device, ctx: &str) {
+    for (slug, st) in statuses(dev) {
+        assert!(
+            !matches!(st, RootStatus::Error(_)),
+            "{ctx}: {slug} on {}: {st:?}",
+            dev.id8()
+        );
+    }
+}
+
+/// No `.conflict-` sibling on `dev`: none in its live root, none in staging.
+fn assert_no_sibling(dev: &mut Device) {
+    no_markers(dev.root.path());
+    let cs = dev.engine.conflicts(SLUG).unwrap();
+    assert!(cs.is_empty(), "a sibling on {}: {cs:?}", dev.id8());
+}
+
+/// The single conflict sibling on `dev`, which must belong to `live`.
+fn the_sibling(dev: &mut Device, live: &str) -> PathBuf {
+    let cs = dev.engine.conflicts(SLUG).unwrap();
+    assert_eq!(cs.len(), 1, "conflicts on {}: {cs:?}", dev.id8());
+    assert_eq!(cs[0].live, Path::new(live), "{cs:?}");
+    cs[0].sibling.clone()
+}
+
+/// The plaintext `dev` shows for the sibling of `live`.
+fn sibling_text(dev: &mut Device, live: &str, sibling: &Path) -> Vec<u8> {
+    dev.engine
+        .conflict_sides(SLUG, Path::new(live), sibling)
+        .unwrap()
+        .1
+}
+
+/// Locked B receives a Secret change and an ordinary one in the same commit:
+/// the ordinary file applies and `main` advances, the Secret live file keeps
+/// its old bytes, and B's later cycles never publish a revert of it. After
+/// unlock the Secret file holds the new plaintext.
+#[test]
+fn locked_mac_keeps_syncing_ordinary_files() {
+    let mut s = sealed_pair();
+    s.b.engine.lock();
+    write(&s.a, NPMRC, &fake_secret("npmrc-v2"));
+    edit_line(&s.a, "CLAUDE.md", 1, "line 1 while B is locked");
+    sync_not_error(&mut s.a, "A publishes");
+    let incoming = main_blob(&s.a, SLUG, NPMRC);
+    push_new(&s.a, &s.b, &s.e);
+    let before = head(&s.b, SLUG);
+
+    sync_not_error(&mut s.b, "locked B receives");
+    assert!(
+        text(&s.b, "CLAUDE.md").contains("line 1 while B is locked"),
+        "the ordinary change did not apply on locked B"
+    );
+    assert_ne!(head(&s.b, SLUG), before, "B's main did not advance");
+    assert_eq!(
+        read(&s.b, NPMRC),
+        fake_secret("npmrc-v1"),
+        "locked B changed the Secret live file"
+    );
+
+    for round in 0..3 {
+        sync_not_error(&mut s.b, &format!("locked B, round {round}"));
+        push_new(&s.b, &s.a, &s.e);
+        sync_not_error(&mut s.a, &format!("A, round {round}"));
+        push_new(&s.a, &s.b, &s.e);
+    }
+    assert!(!unlocked(&s.b_key));
+    assert_eq!(
+        main_blob(&s.b, SLUG, NPMRC),
+        incoming,
+        "locked B committed over the held envelope"
+    );
+    assert_eq!(
+        read(&s.a, NPMRC),
+        fake_secret("npmrc-v2"),
+        "locked B published a revert"
+    );
+    assert_no_sibling(&mut s.a);
+
+    s.b.engine.unlock(PASSWORD).unwrap();
+    dance_in(&mut s.a, &mut s.b, &s.e);
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v2"));
+    for dev in [&mut s.a, &mut s.b] {
+        assert_no_sibling(dev);
+    }
+    assert_dir_eq(s.a.root.path(), s.b.root.path());
+}
+
+/// B joins the encrypted epoch while locked, over live Secret files that are
+/// byte-equal to A's: nothing errors, and after unlock neither Mac has a
+/// `.conflict-` file.
+#[test]
+fn locked_relink_over_identical_secrets_leaves_no_sibling() {
+    let (mut a, mut b, a_key, b_key) = secret_start();
+    let e = enable(&mut a, &a_key, PASSWORD);
+    mirror_cloud_with(&a, &b, stale);
+    dance_in(&mut a, &mut b, &e);
+    assert_eq!(joined_id(&b).as_deref(), Some(&e["e-".len()..]));
+    assert!(!unlocked(&b_key));
+    assert_eq!(read(&b, NPMRC), fake_secret("npmrc-v1"));
+    assert_eq!(read(&b, AUTH), fake_secret("auth-v1"));
+
+    b.engine.unlock(PASSWORD).unwrap();
+    dance_in(&mut a, &mut b, &e);
+    for dev in [&mut a, &mut b] {
+        assert_no_sibling(dev);
+        assert_eq!(read(dev, NPMRC), fake_secret("npmrc-v1"));
+        assert_eq!(read(dev, AUTH), fake_secret("auth-v1"));
+    }
+    assert_dir_eq(a.root.path(), b.root.path());
+}
+
+/// A new Mac links the encrypted project while locked and has no Secret
+/// file: the ordinary files apply, the Secret ones wait, and no deletion of
+/// them reaches A. After unlock its live files hold the plaintext.
+#[test]
+fn locked_new_mac_links_without_the_secret_file() {
+    let (mut a, _b, a_key, _b_key) = secret_start();
+    let e = enable(&mut a, &a_key, PASSWORD);
+    let mut c = Device::new('c');
+    c.engine.set_supported_format(2);
+    let c_key = key_handle(&mut c);
+    mirror_cloud(&a, &c);
+    sync_not_error(&mut c, "C joins");
+    assert_eq!(joined_id(&c).as_deref(), Some(&e["e-".len()..]));
+
+    let st = c
+        .engine
+        .link_root(SLUG, c.root.path())
+        .unwrap_or_else(|err| panic!("the locked link failed: {err:#}"));
+    assert!(!matches!(st, RootStatus::Error(_)), "{st:?}");
+    assert_eq!(read(&c, NOTES), NOTES_TEXT.as_bytes());
+    assert!(!c.root.path().join(NPMRC).exists());
+
+    for round in 0..3 {
+        sync_not_error(&mut c, &format!("locked C, round {round}"));
+        push_new(&c, &a, &e);
+        sync_not_error(&mut a, &format!("A, round {round}"));
+        push_new(&a, &c, &e);
+    }
+    assert!(!unlocked(&c_key));
+    assert_eq!(
+        read(&a, NPMRC),
+        fake_secret("npmrc-v1"),
+        "a deletion reached A"
+    );
+    assert_eq!(
+        read(&a, AUTH),
+        fake_secret("auth-v1"),
+        "a deletion reached A"
+    );
+    assert_sealed(&c, SLUG, NPMRC);
+    assert_sealed(&c, SLUG, AUTH);
+
+    c.engine.unlock(PASSWORD).unwrap();
+    dance_in(&mut a, &mut c, &e);
+    assert_eq!(read(&c, NPMRC), fake_secret("npmrc-v1"));
+    assert_eq!(read(&c, AUTH), fake_secret("auth-v1"));
+    for dev in [&mut a, &mut c] {
+        assert_no_sibling(dev);
+    }
+    assert_dir_eq(a.root.path(), c.root.path());
+}
+
+/// A wipes again with a new password while B is unlocked: B's rejoin drops
+/// its key, and the Secret change that follows is held, never an `Error`
+/// (`dance_in` panics on one). The new password then applies it.
+#[test]
+fn locked_rewipe_holds_instead_of_failing() {
+    let mut s = sealed_pair();
+    assert!(unlocked(&s.b_key));
+    let e2 = enable(&mut s.a, &s.a_key, NEW_PASSWORD);
+    mirror_cloud(&s.a, &s.b);
+    dance_in(&mut s.a, &mut s.b, &e2);
+    assert_eq!(joined_id(&s.b).as_deref(), Some(&e2["e-".len()..]));
+    assert!(!unlocked(&s.b_key), "B kept the old epoch's key");
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v1"));
+
+    write(&s.a, NPMRC, &fake_secret("npmrc-after-rewipe"));
+    dance_in(&mut s.a, &mut s.b, &e2);
+    assert_eq!(
+        read(&s.b, NPMRC),
+        fake_secret("npmrc-v1"),
+        "locked B wrote a new version"
+    );
+    assert_eq!(
+        read(&s.a, NPMRC),
+        fake_secret("npmrc-after-rewipe"),
+        "locked B published a revert"
+    );
+
+    s.b.engine.unlock(NEW_PASSWORD).unwrap();
+    dance_in(&mut s.a, &mut s.b, &e2);
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-after-rewipe"));
+    for dev in [&mut s.a, &mut s.b] {
+        assert_no_sibling(dev);
+    }
+    assert_dir_eq(s.a.root.path(), s.b.root.path());
+}
+
+/// A adds a sensitive pattern; the setting reaches B before A's reseal does,
+/// so both Macs reseal the same unchanged file. B merges A's envelope while
+/// locked: its own side is a pure reseal, so no sibling reaches A, and after
+/// unlock B has none either.
+#[test]
+fn locked_merge_of_equal_secrets_publishes_no_sibling() {
+    let mut s = sealed_pair();
+    s.b.engine.lock();
+    let mut patterns = s.a.engine.sensitive_patterns();
+    patterns.push(NOTES.to_string());
+    s.a.engine.set_sensitive_patterns(patterns).unwrap();
+    push_new(&s.a, &s.b, &format!("{}/_settings", s.e));
+
+    sync_not_error(&mut s.b, "locked B reseals");
+    assert_sealed(&s.b, SLUG, NOTES);
+    sync_not_error(&mut s.a, "A reseals");
+    assert_sealed(&s.a, SLUG, NOTES);
+    assert_ne!(
+        main_blob(&s.a, SLUG, NOTES),
+        main_blob(&s.b, SLUG, NOTES),
+        "the two reseals are not two envelopes"
+    );
+
+    push_new(&s.a, &s.b, &s.e);
+    sync_not_error(&mut s.b, "locked B merges A's envelope");
+    push_new(&s.b, &s.a, &s.e);
+    sync_not_error(&mut s.a, "A merges B's merge");
+    assert!(!unlocked(&s.b_key));
+    assert_no_sibling(&mut s.a);
+    assert_eq!(read(&s.a, NOTES), NOTES_TEXT.as_bytes());
+
+    s.b.engine.unlock(PASSWORD).unwrap();
+    dance_in(&mut s.a, &mut s.b, &s.e);
+    for dev in [&mut s.a, &mut s.b] {
+        assert_no_sibling(dev);
+        assert_eq!(read(dev, NOTES), NOTES_TEXT.as_bytes(), "{}", dev.id8());
+    }
+    assert_dir_eq(s.a.root.path(), s.b.root.path());
+}
+
+/// A edits a Secret file; locked B edits it too, later, so B wins. B merges
+/// A's commit while still locked and publishes A's envelope as a sibling in
+/// that cycle: A sees the conflict before B ever unlocks, A's edit intact.
+#[test]
+fn locked_edit_racing_a_peer_edit_publishes_the_sibling_at_once() {
+    let mut s = sealed_pair();
+    s.b.engine.lock();
+    let (on_a, on_b) = (fake_secret("edit-on-a"), fake_secret("edit-on-b"));
+    write(&s.a, NPMRC, &on_a);
+    sync_not_error(&mut s.a, "A edits");
+    let a_envelope = main_blob(&s.a, SLUG, NPMRC);
+    // The winner is decided by commit time (1 s resolution).
+    std::thread::sleep(Duration::from_secs(2));
+    write(&s.b, NPMRC, &on_b);
+    sync_not_error(&mut s.b, "locked B edits");
+    assert_sealed(&s.b, SLUG, NPMRC);
+
+    push_new(&s.a, &s.b, &s.e);
+    sync_not_error(&mut s.b, "locked B merges A's edit");
+    assert_eq!(read(&s.b, NPMRC), on_b, "B's newer edit is not live on B");
+    let sibling = the_sibling(&mut s.b, NPMRC);
+    assert_eq!(
+        main_blob(&s.b, SLUG, &sibling),
+        a_envelope,
+        "B's sibling is not A's envelope as is"
+    );
+
+    push_new(&s.b, &s.a, &s.e);
+    sync_not_error(&mut s.a, "A receives B's merge");
+    assert!(!unlocked(&s.b_key), "B unlocked before A saw the conflict");
+    assert_eq!(read(&s.a, NPMRC), on_b, "B's newer edit is not live on A");
+    let on_a_side = the_sibling(&mut s.a, NPMRC);
+    assert_eq!(on_a_side, sibling);
+    assert_eq!(main_blob(&s.a, SLUG, &sibling), a_envelope);
+    assert_eq!(
+        sibling_text(&mut s.a, NPMRC, &sibling),
+        on_a,
+        "A's edit was lost"
+    );
+
+    s.b.engine.unlock(PASSWORD).unwrap();
+    dance_in(&mut s.a, &mut s.b, &s.e);
+    assert_eq!(read(&s.b, NPMRC), on_b);
+    assert_eq!(the_sibling(&mut s.b, NPMRC), sibling);
+    assert_eq!(sibling_text(&mut s.b, NPMRC, &sibling), on_a);
+    assert_dir_eq(s.a.root.path(), s.b.root.path());
+}
+
+/// B holds a Secret file while an evicted ordinary file keeps B's journal
+/// pending (as in `a_peer_edit_waits_for_an_evicted_file`). Unlocking while
+/// the file is still away leaves the Secret file held and the root on the
+/// evicted-file status; once the file is back, the journal finishes, the
+/// held change applies, the fetch brings A's newer edit, and no sibling
+/// appears anywhere.
+#[test]
+fn locked_unlock_with_a_pending_journal_still_applies_held() {
+    let mut s = sealed_pair();
+    s.b.engine.lock();
+    write(&s.a, NPMRC, &fake_secret("npmrc-v2"));
+    sync_not_error(&mut s.a, "A edits the Secret file");
+    push_new(&s.a, &s.b, &s.e);
+    sync_not_error(&mut s.b, "locked B holds it");
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v1"));
+
+    evict(&s.b, "agents", "x.md");
+    sync_not_error(&mut s.b, "B after the eviction");
+    write(&s.a, "agents/x.md", b"agent x, edited by A\n");
+    sync_not_error(&mut s.a, "A edits the evicted file");
+    push_new(&s.a, &s.b, &s.e);
+    s.b.engine.sync_all().unwrap();
+    assert!(!s.b.root.path().join("agents/x.md").exists());
+
+    write(&s.a, NPMRC, &fake_secret("npmrc-v3"));
+    sync_not_error(&mut s.a, "A edits the Secret file again");
+    push_new(&s.a, &s.b, &s.e);
+
+    s.b.engine.unlock(PASSWORD).unwrap();
+    match statuses(&mut s.b).as_slice() {
+        [(_, RootStatus::Error(m))] => assert!(
+            m.contains("agents/x.md") && !m.contains(NPMRC),
+            "not the evicted-file status: {m}"
+        ),
+        other => panic!("B does not show the evicted-file status: {other:?}"),
+    }
+    assert_eq!(
+        read(&s.b, NPMRC),
+        fake_secret("npmrc-v1"),
+        "the held file applied behind a pending journal"
+    );
+    assert_no_sibling(&mut s.b);
+
+    materialise(&s.b, "agents", "x.md", b"agent x\n");
+    dance_in(&mut s.a, &mut s.b, &s.e);
+    assert_eq!(read(&s.b, "agents/x.md"), b"agent x, edited by A\n");
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v3"));
+    for dev in [&mut s.a, &mut s.b] {
+        assert_no_sibling(dev);
+    }
+    assert_dir_eq(s.a.root.path(), s.b.root.path());
+}
+
+/// B holds a Secret file and the user edits it while B is locked: the edit
+/// is captured, and a sibling byte-equal to the incoming envelope is
+/// published in that cycle and reaches A before B unlocks. After unlock B
+/// keeps its edit and the sibling opens to the incoming plaintext.
+#[test]
+fn locked_edit_of_a_held_file_keeps_the_edit_and_adds_a_sibling() {
+    let mut s = sealed_pair();
+    s.b.engine.lock();
+    let (incoming, on_b) = (fake_secret("incoming"), fake_secret("edit-on-b"));
+    write(&s.a, NPMRC, &incoming);
+    sync_not_error(&mut s.a, "A edits");
+    let envelope = main_blob(&s.a, SLUG, NPMRC);
+    push_new(&s.a, &s.b, &s.e);
+    sync_not_error(&mut s.b, "locked B holds A's edit");
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v1"));
+
+    write(&s.b, NPMRC, &on_b);
+    sync_not_error(&mut s.b, "locked B captures its edit");
+    assert_sealed(&s.b, SLUG, NPMRC);
+    let sibling = the_sibling(&mut s.b, NPMRC);
+    assert_eq!(
+        main_blob(&s.b, SLUG, &sibling),
+        envelope,
+        "the sibling is not the incoming envelope as is"
+    );
+
+    push_new(&s.b, &s.a, &s.e);
+    sync_not_error(&mut s.a, "A receives B's edit");
+    assert!(!unlocked(&s.b_key), "B unlocked before A saw the sibling");
+    assert_eq!(read(&s.a, NPMRC), on_b);
+    assert_eq!(the_sibling(&mut s.a, NPMRC), sibling);
+    assert_eq!(main_blob(&s.a, SLUG, &sibling), envelope);
+    assert_eq!(sibling_text(&mut s.a, NPMRC, &sibling), incoming);
+
+    s.b.engine.unlock(PASSWORD).unwrap();
+    dance_in(&mut s.a, &mut s.b, &s.e);
+    assert_eq!(read(&s.b, NPMRC), on_b, "B lost its local edit");
+    assert_eq!(the_sibling(&mut s.b, NPMRC), sibling);
+    assert_eq!(sibling_text(&mut s.b, NPMRC, &sibling), incoming);
+    assert_dir_eq(s.a.root.path(), s.b.root.path());
+}
