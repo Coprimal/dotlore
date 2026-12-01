@@ -4,6 +4,7 @@ import {
   CircleAlert,
   Eye,
   EyeOff,
+  KeyRound,
   LayoutGrid,
   Plus,
   RefreshCw,
@@ -251,6 +252,7 @@ export function Sidebar() {
     showConflicts,
     showErrors,
     showTrash,
+    showSensitive,
     toggleStar,
     refreshRoots,
     locked,
@@ -559,6 +561,14 @@ export function Sidebar() {
             onClick={showConflicts}
           />
         )}
+        <SidebarItem
+          label="Sensitive"
+          selected={view === "sensitive"}
+          leading={
+            <KeyRound aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          }
+          onClick={() => showSensitive?.()}
+        />
         <SidebarItem
           label="Trash"
           selected={view === "trash"}

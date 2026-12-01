@@ -118,6 +118,7 @@ export function demoFiles(): Record<string, Record<string, FileRecord>> {
       ".claude/settings.json": textFile(DOTLORE_SETTINGS),
       ".claude/hooks/format.py": textFile("def run():\n    return 1\n"),
       ".codex/config.toml": textFile('model = "gpt"\n'),
+      ".env": textFile("API_KEY=example-only\n"),
       "docs/architecture.md": textFile(DOTLORE_ARCH),
       "docs/video.bin": {
         text: null,

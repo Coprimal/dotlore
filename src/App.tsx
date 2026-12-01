@@ -24,6 +24,7 @@ import { ErrorsPanel } from "@/components/main/ErrorsPanel";
 import { FileViewer } from "@/components/main/FileViewer";
 import { NoticeToasts } from "@/components/notices/NoticeToasts";
 import { Sidebar } from "@/components/sidebar/Sidebar";
+import { SensitivePanel } from "@/components/sensitive/SensitivePanel";
 import { ProviderSetup } from "@/components/setup/ProviderSetup";
 import { TrashPanel } from "@/components/trash/TrashPanel";
 import { TrackConfirmDialog } from "@/components/tree/EntryPickerDialog";
@@ -132,6 +133,7 @@ function MainPanel() {
   if (view === "conflicts") return <AllProjects conflictsOnly />;
   if (view === "errors") return <ErrorsPanel />;
   if (view === "trash") return <TrashPanel />;
+  if (view === "sensitive") return <SensitivePanel />;
   if (view === "history" && historyTarget) {
     const { slug, rel, nonce } = historyTarget;
     return (
@@ -497,6 +499,16 @@ export function App() {
     );
   }, [guardLeave]);
 
+  const showSensitive = useCallback(() => {
+    guardLeave(() =>
+      setState((current) => ({
+        ...current,
+        view: "sensitive",
+        resolvingRel: null,
+      })),
+    );
+  }, [guardLeave]);
+
   const showHistory = useCallback((slug: string, rel: string | null = null) => {
     guardLeave(() => setState((current) => applyShowHistory(current, slug, rel)));
   }, [guardLeave]);
@@ -598,6 +610,7 @@ export function App() {
       showConflicts,
       showErrors,
       showTrash,
+      showSensitive,
       showHistory,
       toggleStar,
       applyProvider,
@@ -623,6 +636,7 @@ export function App() {
       showConflicts,
       showErrors,
       showTrash,
+      showSensitive,
       showHistory,
       toggleStar,
       applyProvider,

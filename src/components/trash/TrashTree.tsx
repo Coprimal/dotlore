@@ -49,7 +49,7 @@ function Chevron({ open }: { open: boolean }) {
   );
 }
 
-function Row({
+export function Row({
   depth,
   selected = false,
   expanded,
