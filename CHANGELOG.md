@@ -1,3 +1,9 @@
+## v0.9.10 (2026-12-01)
+
+### Sync
+
+- **"Wipe cloud data" now sticks.** After a wipe, Dotlore starts a fresh cloud folder `<cloud>/dotlore/e-<id>/`, so a Mac that missed the wipe joins it instead of bringing the old data back. The first Mac to see the new folder rejoins it, keeping its recovery copies. Update Dotlore on every Mac first: versions 0.9.9 and older do not see the new folder and keep writing the old layout. [#337560c9](https://github.com/Coprimal/dotlore/commit/337560c9) [#5e045934](https://github.com/Coprimal/dotlore/commit/5e045934)
+
 ## v0.9.9 (2026-11-30)
 
 ### Projects
