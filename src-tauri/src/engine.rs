@@ -1096,6 +1096,9 @@ impl Engine {
         removable_dir(&top.base)?;
 
         let key = top_key(&top.base);
+        let now = unix_now();
+        // A date past `too_new` is not a real epoch: outranking it would
+        // date this wipe after it, past every later wipe.
         let known = top
             .epoch_dirs()
             .iter()
@@ -1111,12 +1114,13 @@ impl Engine {
                     .get(&key)
                     .map(|p| p.epoch.created_at),
             )
+            .filter(|&k| !too_new(k, now))
             .max();
         let roots = self.cfg.roots.clone();
         let epoch = Epoch {
             id: new_epoch_id()?,
             format,
-            created_at: known.map_or(unix_now(), |k| unix_now().max(k.saturating_add(1))),
+            created_at: known.map_or(now, |k| now.max(k.saturating_add(1))),
             created_by: self.cfg.device_id.clone(),
             recipient,
             slugs: roots
@@ -3171,16 +3175,21 @@ impl Engine {
                 continue;
             };
             let read = top.read_epoch(id);
-            if joined.as_ref().is_some_and(|j| j.id == id) {
+            if let Some(j) = joined.as_ref().filter(|j| j.id == id) {
+                // Write-once: another date in the joined directory is a
+                // rewrite, never a newer epoch to rejoin.
                 if let EpochRead::Present(e) = &read {
-                    candidates.push(e.clone());
+                    if e.created_at == j.created_at {
+                        candidates.push(e.clone());
+                    }
                 }
                 joined_read = read;
                 continue;
             }
             match read {
-                EpochRead::Present(e) => candidates.push(e),
-                EpochRead::Absent | EpochRead::Stub => unreadable.push(name),
+                // Dated in the future: like an invalid file, not an epoch.
+                EpochRead::Present(e) if !too_new(e.created_at, now) => candidates.push(e),
+                _ => unreadable.push(name),
             }
         }
         // A record goes with its directory, or once its epoch.json reads.
@@ -3208,7 +3217,10 @@ impl Engine {
                         first_read_at: now,
                     };
                 }
-                if top.read_epoch(&p.epoch.id) != EpochRead::Absent {
+                // A future target (recorded before it was refused) reads as
+                // gone, unless it is already joined.
+                let future = too_new(p.epoch.created_at, now) && joined.as_ref() != Some(&p.epoch);
+                if !future && top.read_epoch(&p.epoch.id) != EpochRead::Absent {
                     break 'rows false;
                 }
                 // Not joined yet: no staging repo was dropped, so drop the
@@ -3329,6 +3341,9 @@ impl Engine {
         };
         let now = unix_now();
         let grace_over = grace_expired(p.first_read_at, now);
+        if too_new(p.epoch.created_at, now) && self.cfg.joined_epoch.get(key) != Some(&p.epoch) {
+            return Ok(());
+        }
         // A gone target is never recreated here: only row 8's recovery of
         // the joined epoch may, after the in-flight and wipe graces.
         let listed = match top.read_epoch(&p.epoch.id) {
@@ -3337,14 +3352,13 @@ impl Engine {
         };
 
         // Step 1: no pre-epoch staging repo survives into the new epoch.
-        // `recovery/` is kept: it may hold the only copy of unpublished work.
+        // Each is moved into `recovery/`, never deleted: it may hold the
+        // only copy of unpublished work (and the cloud may be lying).
         for slug in &p.roots_left {
             self.marks.remove(slug);
             self.stat_caches.remove(slug);
-            let staging = self.home.join("repos").join(slug);
-            if removable_dir(&staging)? {
-                fs::remove_dir_all(&staging)
-                    .with_context(|| format!("deleting {}", staging.display()))?;
+            if removable_dir(&self.home.join("repos").join(slug))? {
+                self.archive_stale_staging(slug)?;
             }
         }
         let tmp = self.home.join("tmp");
@@ -3671,7 +3685,7 @@ impl Engine {
     }
 
     /// Move a staging repo left behind by an earlier `remove_root` out of the
-    /// way before Add or Link reuses the slug.
+    /// way before Add or Link reuses the slug (and a rejoin's pre-epoch one).
     ///
     /// `Repo::init` adopts an existing `.git`, and the first `commit_local`
     /// against that old `main` would mirror the new (possibly empty) root over
@@ -3928,6 +3942,13 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Whether an epoch dated `created_at` lies too far in the future to be
+/// real: a peer's clock may run ahead by up to [`config::EPOCH_MAX_SKEW_SECS`].
+/// Such a date is untrusted cloud input that would outrank every later wipe.
+fn too_new(created_at: u64, now: u64) -> bool {
+    created_at > now.saturating_add(config::EPOCH_MAX_SKEW_SECS)
 }
 
 /// Whether a grace or in-flight wait started at `since` has run out.
@@ -7751,7 +7772,8 @@ mod tests {
         let stale = EpochRef {
             id: "0123456789abcdef".into(),
             format: cloud::EPOCH_FORMAT,
-            created_at: unix_now() + 1000,
+            // Ahead of this clock, within the skew a peer may have.
+            created_at: unix_now() + config::EPOCH_GRACE_SECS / 2,
             created_by: "b".repeat(32),
             recipient: None,
         };

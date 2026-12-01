@@ -116,6 +116,11 @@ pub struct Config {
 /// write gate closed, in seconds.
 pub const EPOCH_GRACE_SECS: u64 = 600;
 
+/// How far ahead of this Mac's clock an `epoch.json` may be dated and still
+/// be joined, in seconds: a peer's clock may run fast. Any finite bound keeps
+/// a forged far-future date from outranking every later wipe.
+pub const EPOCH_MAX_SKEW_SECS: u64 = 86_400;
+
 /// The full identity of a joined epoch, kept locally so recovery can rewrite
 /// `epoch.json` with its original values (never a new `created_at`).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]

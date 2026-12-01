@@ -3429,6 +3429,165 @@ fn epoch_a_late_epoch_file_writes_nothing() {
     );
     assert_eq!(top_level(&b), vec![e], "(c) B wrote outside the epoch");
     assert_dir_eq(a.root.path(), b.root.path());
+    // The pre-wipe staging repo was moved aside, never deleted: it may
+    // hold commits B never published.
+    let kept = fs::read_dir(b.home.path().join("recovery"))
+        .map(|rd| rd.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(
+        kept.iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{SLUG}-")))
+                && Git::new(p.clone(), "b", &b.id())
+                    .run(&["cat-file", "-e", &format!("{b_head}^{{commit}}")])
+                    .is_ok_and(|o| o.status.success())
+        }),
+        "(c) the rejoin deleted B's pre-wipe staging repo: {kept:?}"
+    );
+}
+
+/// A cloud writer plants an `epoch.json` dated far in the future, which
+/// would outrank every real wipe for good. No Mac joins it or drops its
+/// staging repo, and a later real wipe is still joined.
+#[test]
+fn epoch_a_future_epoch_is_never_joined() {
+    const BOGUS: &str = "e-zzzzzzzzzzzzzzzz";
+    let (mut a, mut b) = non_overlapping();
+    let b_head = head(&b, SLUG);
+    for dev in [&a, &b] {
+        let dir = dev.cloud_dir().join(BOGUS);
+        fs::create_dir_all(&dir).unwrap();
+        let planted = json!({
+            "id": &BOGUS["e-".len()..],
+            "format": 1,
+            "created_at": u64::MAX,
+            "created_by": "f".repeat(32),
+            "recipient": null,
+            "slugs": [],
+        });
+        fs::write(
+            dir.join("epoch.json"),
+            serde_json::to_vec(&planted).unwrap(),
+        )
+        .unwrap();
+    }
+    for dev in [&mut a, &mut b] {
+        dev.engine.sync_all().unwrap();
+        assert!(
+            rejoin_cleared(dev),
+            "{} recorded a rejoin onto {BOGUS}",
+            dev.id8()
+        );
+        assert_eq!(joined_id(dev), None, "{} joined {BOGUS}", dev.id8());
+    }
+    assert_eq!(head(&b, SLUG), b_head, "B's staging repo was replaced");
+    // Like an unreadable epoch.json, it holds writes for one grace only.
+    backdate_timers(&b);
+    assert_synced(&mut b);
+
+    // A real wipe is dated now, not after the plant, and B joins it with
+    // the plant still in its view.
+    a.engine.wipe_cloud_data().unwrap();
+    let e = the_epoch(&a);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let created = epoch_json(&a, &e)["created_at"].as_u64().unwrap();
+    assert!(
+        created <= now + dotlore::config::EPOCH_GRACE_SECS + 1,
+        "the wipe was dated {created}, after the plant"
+    );
+    let keep = |rel: &Path| {
+        if rel.starts_with(BOGUS) {
+            Lag::Hold
+        } else {
+            Lag::Now
+        }
+    };
+    mirror_cloud_with(&a, &b, keep);
+    assert!(b.cloud_dir().join(BOGUS).join("epoch.json").is_file());
+    for _ in 0..3 {
+        b.engine.sync_all().unwrap();
+        push_new(&b, &a, &e);
+        a.engine.sync_all().unwrap();
+        mirror_cloud_with(&a, &b, keep);
+    }
+    assert!(rejoin_cleared(&b), "B's rejoin never completed");
+    assert_eq!(joined_id(&b).as_deref(), Some(&e["e-".len()..]));
+    assert!(
+        b.git(SLUG).is_ancestor(&head(&a, SLUG), "refs/heads/main"),
+        "B does not carry A's post-wipe head"
+    );
+}
+
+/// The wiping Mac's clock runs an hour fast, so its epoch is dated an hour
+/// ahead of B's clock: an honest skew, well within a day. B joins it at
+/// once, with its pre-wipe legacy view still in place, and writes nothing
+/// into the legacy layout.
+#[test]
+fn epoch_a_wipe_from_a_fast_clock_is_joined_at_once() {
+    let (mut a, mut b) = non_overlapping();
+    a.engine.wipe_cloud_data().unwrap();
+    let e = the_epoch(&a);
+    // A's clock: its epoch.json and its joined record both carry the date.
+    let ahead = epoch_json(&a, &e)["created_at"].as_u64().unwrap() + 3600;
+    let mut fast = epoch_json(&a, &e);
+    fast["created_at"] = json!(ahead);
+    let path = a.cloud_dir().join(&e).join("epoch.json");
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, serde_json::to_vec(&fast).unwrap()).unwrap();
+    let mut cfg = cfg_json(&a);
+    cfg["joined_epoch"][top_key(&a)]["created_at"] = json!(ahead);
+    write_cfg_json(&a, &cfg);
+
+    let stale = |rel: &Path| {
+        if is_epoch_path(rel) {
+            Lag::Now
+        } else {
+            Lag::Hold
+        }
+    };
+    mirror_cloud_with(&a, &b, stale);
+    let legacy = legacy_tree(&b);
+    for _ in 0..3 {
+        b.engine.sync_all().unwrap();
+        push_new(&b, &a, &e);
+        a.engine.sync_all().unwrap();
+        mirror_cloud_with(&a, &b, stale);
+    }
+    assert!(rejoin_cleared(&b), "B's rejoin never completed");
+    assert_eq!(joined_id(&b).as_deref(), Some(&e["e-".len()..]));
+    assert_synced(&mut b);
+    assert_eq!(legacy_tree(&b), legacy, "B wrote into the legacy layout");
+    assert!(
+        b.git(SLUG).is_ancestor(&head(&a, SLUG), "refs/heads/main"),
+        "B does not carry A's post-wipe head"
+    );
+}
+
+/// A cloud writer rewrites the joined epoch's own `epoch.json` with a
+/// future `created_at`: the same epoch is not "newer", so B neither
+/// rejoins it nor takes the forged date into its config.
+#[test]
+fn epoch_a_rewritten_joined_epoch_is_not_rejoined() {
+    let (_a, mut b, e) = joined_pair();
+    let b_head = head(&b, SLUG);
+    let joined = cfg_json(&b)["joined_epoch"][top_key(&b)].clone();
+    let mut forged = epoch_json(&b, &e);
+    forged["created_at"] = json!(u64::MAX);
+    let path = b.cloud_dir().join(&e).join("epoch.json");
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, serde_json::to_vec(&forged).unwrap()).unwrap();
+
+    assert_all(
+        &mut b,
+        &RootStatus::Synced,
+        "the joined epoch was rewritten",
+    );
+    assert!(rejoin_cleared(&b), "B recorded a rejoin onto its own epoch");
+    assert_eq!(cfg_json(&b)["joined_epoch"][top_key(&b)], joined);
+    assert_eq!(head(&b, SLUG), b_head, "B's staging repo was replaced");
 }
 
 /// Rejoin waits for a project the wiping Mac listed, seeds one it did not,
