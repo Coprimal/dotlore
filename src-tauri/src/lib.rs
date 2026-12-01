@@ -3,6 +3,7 @@
 pub mod cloud;
 pub mod config;
 pub mod conflict;
+pub mod crypt;
 pub mod daemon;
 pub mod engine;
 pub mod git;

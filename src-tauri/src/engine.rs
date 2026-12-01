@@ -29,11 +29,13 @@ use serde::{Deserialize, Serialize};
 use crate::cloud::{self, Cloud, CloudGate, CloudRefused, CloudTop, Epoch, EpochRead, Manifest};
 use crate::config::{self, Config, EpochRef, HomeLock, RejoinPending, Root};
 use crate::conflict;
+use crate::crypt::{self, IdentityHandle, KdfParams, Recipient};
 use crate::git::{self, Git};
 use crate::mirror::{self, FileState, Node};
 use crate::project::{self, Limits, SensitiveMatcher, Sensitivity, State};
 use crate::repo::{
-    self, provider_key, remote_ref, unique_id, FetchMode, Repo, ResumeOutcome, Transaction,
+    self, provider_key, remote_ref, unique_id, FetchMode, PlaintextRefused, Repo, ResumeOutcome,
+    Transaction,
 };
 use crate::settings;
 use crate::trash;
@@ -43,6 +45,12 @@ use crate::trash;
 /// placeholder that never resolves would otherwise cost one process spawn
 /// per file per poll.
 const BRCTL_RETRY: Duration = Duration::from_secs(600);
+
+/// The shortest password [`Engine::enable_encryption`] accepts.
+const MIN_PASSWORD_CHARS: usize = 10;
+
+/// The `_keys/` sequence number of an epoch's first wrap.
+const FIRST_WRAP_SEQ: u64 = 1;
 
 /// Where one tracked root stands after a cycle.
 ///
@@ -168,6 +176,11 @@ pub struct AddSeed {
     /// The gate of the `Cloud` the add started from: the engine's own, or a
     /// wipe or rejoin re-add permit. Never a fresh open one.
     cloud_gate: CloudGate,
+    /// The codec parts, so the seed seals before its first commit: the
+    /// joined epoch's recipient, the user's sensitive patterns, the identity.
+    recipient: Option<Recipient>,
+    sensitive: SensitiveMatcher,
+    identity: IdentityHandle,
     /// Exclusive lock held until drop so another process cannot archive this
     /// staging repo while [`AddSeed::materialize`] copies pattern matches.
     _reservation: File,
@@ -193,6 +206,12 @@ impl AddSeed {
             &self.device_id,
         )?;
         repo.limits = self.limits;
+        repo.set_codec(mirror::Codec::new(
+            self.recipient,
+            self.identity.clone(),
+            self.sensitive.clone(),
+            &repo.staging,
+        ));
         project::write(&repo.staging, &file)?;
         fs::write(repo.staging.join(project::IGNORE_FILE), &self.ignore)?;
         // `cloud_base` is already the cloud root (`<provider>/dotlore` or its
@@ -244,6 +263,10 @@ pub struct ImportAgentsReport {
 pub struct WipeReport {
     pub readded: Vec<String>,
     pub failed: Vec<(String, String)>,
+    /// False only when [`Engine::enable_encryption`] could not write the key
+    /// wrap into the new epoch's `_keys/`: the key is then only on this Mac
+    /// and no other device can unlock yet. True for every other wipe.
+    pub key_wrap_published: bool,
 }
 
 /// Preview of a path the user may add. `bytes` excludes ignored, unsafe,
@@ -574,6 +597,15 @@ pub struct Engine {
     /// Set by a cycle that refused because this device's own bundles are
     /// gone; [`Engine::run_cycle_from`] persists the folder's grace start.
     grace_wanted: AtomicBool,
+    /// The unlocked identity, shared with the session so unlocking never
+    /// waits on the engine. Dropped by [`Engine::set_cloud_root`] whenever
+    /// the joined epoch's recipient is not its public key.
+    identity: IdentityHandle,
+    /// The highest `epoch.json` format this build joins (decision table
+    /// row 2). Not what a wipe writes.
+    supported_format: u32,
+    /// The Argon2 cost [`Engine::enable_encryption`] wraps a new key with.
+    kdf_params: KdfParams,
 }
 
 impl Engine {
@@ -603,9 +635,44 @@ impl Engine {
             epoch_error: None,
             recover_epoch: None,
             grace_wanted: AtomicBool::new(false),
+            identity: IdentityHandle::default(),
+            supported_format: cloud::EPOCH_FORMAT,
+            kdf_params: KdfParams::DEFAULT,
         };
         e.set_cloud_root()?;
         Ok(e)
+    }
+
+    /// Share `handle` as this engine's identity (the session's, so unlock
+    /// and lock reach it without the engine mutex). A loaded identity that
+    /// is not the joined epoch's key is dropped at once.
+    pub fn set_identity_handle(&mut self, handle: IdentityHandle) {
+        self.identity = handle;
+        self.drop_foreign_identity();
+    }
+
+    /// The highest epoch format this engine joins.
+    pub fn set_supported_format(&mut self, format: u32) {
+        self.supported_format = format;
+    }
+
+    /// The Argon2 cost of the key wraps this engine writes.
+    pub fn set_kdf_params(&mut self, params: KdfParams) {
+        self.kdf_params = params;
+    }
+
+    /// Unlock: install the joined epoch's key, unwrapped with `password`.
+    /// See [`unlock_identity`].
+    pub fn unlock(&self, password: &str) -> Result<()> {
+        unlock_identity(&self.home, &self.identity, password)
+    }
+
+    /// Lock: forget the key.
+    pub fn lock(&self) {
+        *self
+            .identity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     // --- public entry points ----------------------------------------------
@@ -721,6 +788,8 @@ impl Engine {
     /// pattern matches and publishes them through `cloud`. Takes the add
     /// reservation; does not register the root.
     fn prepare_seed(&self, cloud: &Cloud, slug: &str, path: &Path) -> Result<AddSeed> {
+        // First: an unusable recipient stops the seed before anything moves.
+        let recipient = self.joined_recipient()?;
         let reservation = Self::reserve_add(&self.home, slug)?;
         self.archive_stale_staging(slug)?;
         Repo::init(
@@ -762,6 +831,9 @@ impl Engine {
             device_id: self.cfg.device_id.clone(),
             cloud_base: cloud.base.clone(),
             cloud_gate: cloud.gate().clone(),
+            recipient,
+            sensitive: self.sensitive_matcher(),
+            identity: self.identity.clone(),
             _reservation: reservation,
         })
     }
@@ -1050,12 +1122,119 @@ impl Engine {
     /// `config.json` and the lock files are kept. See
     /// [`Engine::wipe_cloud_data_with`].
     pub fn wipe_cloud_data(&mut self) -> Result<WipeReport> {
-        self.wipe_cloud_data_with(cloud::EPOCH_FORMAT, None, |_| Ok(()))
+        self.wipe_cloud_data_with(cloud::EPOCH_FORMAT, None, |_| Ok(()), |_| Ok(()))
+    }
+
+    /// Turn encryption on: a wipe into a new format-2 epoch whose recipient
+    /// is a fresh key, wrapped under `password`. The key is saved durably
+    /// (`<home>/key-wrap.json`) before the recipient is published, its wrap
+    /// is written to the epoch's `_keys/`, and it is installed only once the
+    /// new epoch is joined; every root then re-seeds sealed.
+    pub fn enable_encryption(&mut self, password: &str) -> Result<WipeReport> {
+        self.enable_encryption_with(password, Cloud::write_key_wrap)
+    }
+
+    /// [`Engine::enable_encryption`], writing the wrap into `_keys/` with
+    /// `write_wrap` (the unit test simulates a crash right after the
+    /// recipient is published with a writer that writes nothing).
+    fn enable_encryption_with(
+        &mut self,
+        password: &str,
+        write_wrap: fn(&Cloud, &str, u64, &crypt::KeyWrap) -> Result<()>,
+    ) -> Result<WipeReport> {
+        if password.chars().count() < MIN_PASSWORD_CHARS {
+            bail!("the password must have at least {MIN_PASSWORD_CHARS} characters");
+        }
+        let identity = crypt::generate().map_err(|e| anyhow!("generating a key: {e}"))?;
+        let recipient = identity.recipient();
+        let fingerprint: String = crypt::fingerprint(&recipient)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let (home, device_id, params) = (
+            self.home.clone(),
+            self.cfg.device_id.clone(),
+            self.kdf_params,
+        );
+        let handle = self.identity.clone();
+        // The wrap `before_publish` saved, and the `_keys/` write result of
+        // `before_readd` (`None` until it ran).
+        let saved: std::cell::RefCell<Option<config::CachedWrap>> = Default::default();
+        let written: std::cell::RefCell<Option<Result<()>>> = Default::default();
+
+        let before_publish = |epoch: &Epoch| -> Result<()> {
+            let wrap = crypt::wrap_with(&identity, password, &epoch.id, params)
+                .map_err(|e| anyhow!("wrapping the key: {e}"))?;
+            let cached = config::CachedWrap {
+                seq: FIRST_WRAP_SEQ,
+                fingerprint: fingerprint.clone(),
+                wrap,
+            };
+            // The wipe reloaded the config under the lock it still holds.
+            let cfg = Config::load(&home)?;
+            let joined = cfg.provider_dir.as_deref().and_then(|p| {
+                cfg.joined_epoch
+                    .get(&top_key(&cloud_folder(p)))
+                    .map(|j| j.id.clone())
+            });
+            config::save_cached_wrap(&home, &epoch.id, &cached, joined.as_deref())?;
+            *saved.borrow_mut() = Some(cached);
+            Ok(())
+        };
+        let before_readd = |permit: &Cloud| -> Result<()> {
+            // Always `Ok`: the wipe already deleted every staging repo, and
+            // an error here would leave each root without one.
+            let res = match saved.borrow().as_ref() {
+                Some(c) => write_wrap(permit, &device_id, c.seq, &c.wrap),
+                None => Err(anyhow!("no key wrap was saved")),
+            };
+            *written.borrow_mut() = Some(res);
+            *handle.write().unwrap_or_else(PoisonError::into_inner) = Some(identity.clone());
+            Ok(())
+        };
+        let report = self.wipe_cloud_data_with(
+            cloud::EPOCH_FORMAT_ENCRYPTED,
+            Some(recipient.to_hex()),
+            before_publish,
+            before_readd,
+        );
+        // Only when the hook ran (so `self.cloud()` is the new epoch) and its
+        // write failed: retry once with the same wrap. A still-failing write
+        // is reported as `key_wrap_published: false`. Recovery: the cached
+        // wrap in `<home>/key-wrap.json` stays the durable copy, and the
+        // `ensure_epoch` repair (Phase 4.6) re-writes `_keys/` from it.
+        let published = match written.into_inner() {
+            Some(Ok(())) => true,
+            Some(Err(e)) => {
+                eprintln!("dotlore: writing the key wrap: {e:#}");
+                match saved.into_inner() {
+                    Some(c) => {
+                        match write_wrap(&self.cloud(), &self.cfg.device_id, c.seq, &c.wrap) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!("dotlore: writing the key wrap again: {e:#}");
+                                false
+                            }
+                        }
+                    }
+                    None => false,
+                }
+            }
+            None => false,
+        };
+        report.map(|r| WipeReport {
+            key_wrap_published: published,
+            ..r
+        })
     }
 
     /// [`Engine::wipe_cloud_data`] with the new epoch's `format` and
-    /// `recipient`, running `before_readd` on the new epoch directory (with
-    /// the re-add permit) after it is joined and before any root is added.
+    /// `recipient`. `before_publish` runs with the fully built epoch right
+    /// before its `epoch.json` is written, under the config lock and before
+    /// anything is deleted: an `Err` there aborts the wipe with nothing
+    /// published or deleted. `before_readd` runs on the new epoch directory
+    /// (with the re-add permit) after it is joined and before any root is
+    /// added.
     ///
     /// The one scoped exception to "the cloud is immutable", reached only when
     /// the user asks for it. Never call it from a sync path. Every target is
@@ -1070,6 +1249,7 @@ impl Engine {
         &mut self,
         format: u32,
         recipient: Option<String>,
+        before_publish: impl FnOnce(&Epoch) -> Result<()>,
         before_readd: impl FnOnce(&Cloud) -> Result<()>,
     ) -> Result<WipeReport> {
         let g = config::lock(&self.home)?;
@@ -1129,6 +1309,7 @@ impl Engine {
                 .map(|r| r.slug.clone())
                 .collect(),
         };
+        before_publish(&epoch)?;
         // The new epoch goes first: with it in place, no device can mistake
         // what follows for anything but a wipe.
         top.write_epoch_once(&epoch)?;
@@ -1194,7 +1375,11 @@ impl Engine {
                 Err(e) => failed.push((root.slug, format!("{e:#}"))),
             }
         }
-        Ok(WipeReport { readded, failed })
+        Ok(WipeReport {
+            readded,
+            failed,
+            key_wrap_published: true,
+        })
     }
 
     /// Rebuild a damaged staging repo from a verified backup plus the cloud.
@@ -2045,7 +2230,7 @@ impl Engine {
         Ok(out)
     }
 
-    /// The bytes of one exact `(live, sibling)` pair, as committed.
+    /// The bytes of one exact `(live, sibling)` pair, envelopes opened when the codec can.
     pub fn conflict_sides(
         &mut self,
         slug: &str,
@@ -2066,7 +2251,9 @@ impl Engine {
                 )
             })?;
         let live_bytes = blob_bytes(&repo.git, &tree_entry(&repo.git, "HEAD", &pair.live)?.0)?;
+        let live_bytes = opened(&repo, &pair.live, live_bytes);
         let other = blob_bytes(&repo.git, &tree_entry(&repo.git, "HEAD", &pair.sibling)?.0)?;
+        let other = opened(&repo, &pair.sibling, other);
         drop(g);
         Ok((live_bytes, other))
     }
@@ -2203,11 +2390,19 @@ impl Engine {
             bail!("nothing to restore in this trash item");
         }
 
+        // Through the codec: a trash copy kept sealed (locked at the time)
+        // is restored as its plaintext.
+        let staging = self.home.join("repos").join(slug);
+        let codec = self.codec_for(&staging)?;
         if choice == RestoreChoice::Ask {
             let mut existing = Vec::new();
             for rel in &rels {
-                let preview =
-                    mirror::restore_preview(&root.path, Path::new(rel), &pass_dir.join(rel))?;
+                let preview = mirror::restore_preview_codec(
+                    &root.path,
+                    Path::new(rel),
+                    &pass_dir.join(rel),
+                    Some(&codec),
+                )?;
                 if preview == mirror::Restored::Exists {
                     existing.push(rel.clone());
                 }
@@ -2225,12 +2420,13 @@ impl Engine {
         let (mut restored, mut unchanged, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
         for rel in rels {
             let src = pass_dir.join(&rel);
-            match mirror::restore_to_root(
+            match mirror::restore_to_root_codec(
                 &root.path,
                 Path::new(&rel),
                 &src,
                 &displaced,
                 on_existing,
+                Some(&codec),
             )? {
                 mirror::Restored::Written(to) => restored.push(RestoredFile {
                     to: to.to_string_lossy().into_owned(),
@@ -2430,8 +2626,14 @@ impl Engine {
             RestoreChoice::KeepBoth => mirror::OnExisting::KeepBoth,
         };
         let displaced = repo::trash_dir(&self.home, slug, SystemTime::now());
-        let out =
-            mirror::restore_state_to_root(&root.path, rel_path, &state, &displaced, on_existing)?;
+        let out = mirror::restore_state_to_root_codec(
+            &root.path,
+            rel_path,
+            &state,
+            &displaced,
+            on_existing,
+            repo.codec(),
+        )?;
         // Only a `Replace` that kept the live file creates the pass folder;
         // one left by an earlier write this second only costs a prune.
         if displaced.is_dir() {
@@ -2769,6 +2971,12 @@ impl Engine {
             Ok(s) => s,
             Err(e) if is_refused(&e) => {
                 refused = true;
+                RootStatus::Pending
+            }
+            // Sealing missed a Secret path: the reseal rule fixes the tip on
+            // the next cycle, so wait rather than fail.
+            Err(e) if e.downcast_ref::<PlaintextRefused>().is_some() => {
+                eprintln!("dotlore: {}: {e:#}", root.slug);
                 RootStatus::Pending
             }
             Err(e) => RootStatus::Error(format!("{e:#}")),
@@ -3121,7 +3329,56 @@ impl Engine {
             .ok_or_else(|| anyhow!("no provider folder is configured"))?;
         let gate = self.cloud.gate().clone();
         self.cloud = Cloud::new(cloud_root(&self.cfg, &provider), gate);
+        self.drop_foreign_identity();
         Ok(())
+    }
+
+    /// The joined epoch's recipient string, from `joined_epoch[top key]`;
+    /// `None` for a plain or legacy cloud.
+    fn joined_recipient_hex(&self) -> Option<String> {
+        let provider = self.cfg.provider_dir.as_deref()?;
+        self.cfg
+            .joined_epoch
+            .get(&top_key(&cloud_folder(provider)))?
+            .recipient
+            .clone()
+    }
+
+    /// The joined epoch's recipient. A recipient that does not parse is an
+    /// error, never "no encryption": that would publish plaintext.
+    fn joined_recipient(&self) -> Result<Option<Recipient>> {
+        self.joined_recipient_hex()
+            .map(|hex| {
+                Recipient::parse(&hex)
+                    .map_err(|e| anyhow!("the joined epoch's recipient is unusable: {e}"))
+            })
+            .transpose()
+    }
+
+    /// Identity follows the epoch: drop a loaded identity when the joined
+    /// epoch has no recipient or another one.
+    fn drop_foreign_identity(&self) {
+        let want = self
+            .joined_recipient_hex()
+            .and_then(|hex| Recipient::parse(&hex).ok());
+        let mut id = self
+            .identity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if id.as_ref().is_some_and(|i| Some(i.recipient()) != want) {
+            *id = None;
+        }
+    }
+
+    /// The codec of the staging repo at `staging`, sealing to the joined
+    /// epoch's recipient.
+    fn codec_for(&self, staging: &Path) -> Result<mirror::Codec> {
+        Ok(mirror::Codec::new(
+            self.joined_recipient()?,
+            self.identity.clone(),
+            self.sensitive_matcher(),
+            staging,
+        ))
     }
 
     /// The canonical provider folder and its top `<provider>/dotlore`.
@@ -3201,7 +3458,7 @@ impl Engine {
 
         let open = 'rows: {
             // Row 2.
-            if candidates.iter().any(|e| e.format > cloud::EPOCH_FORMAT) {
+            if candidates.iter().any(|e| e.format > self.supported_format) {
                 self.epoch_error = Some("Update Dotlore to sync this cloud folder".to_string());
                 break 'rows false;
             }
@@ -3569,6 +3826,12 @@ impl Engine {
             self.start_grace()?;
         }
         match res {
+            // Sealing missed a Secret path: the reseal rule fixes the tip on
+            // the next cycle, so wait rather than fail.
+            Err(e) if e.downcast_ref::<PlaintextRefused>().is_some() => {
+                eprintln!("dotlore: {slug}: {e:#}");
+                Ok(())
+            }
             Err(e) if !is_refused(&e) => Err(e),
             _ => Ok(()),
         }
@@ -3637,6 +3900,8 @@ impl Engine {
         )?;
         repo.limits = Limits::from_config(&self.cfg);
         repo.sensitive = self.sensitive_matcher();
+        let codec = self.codec_for(&repo.staging)?;
+        repo.set_codec(codec);
         Ok(repo)
     }
 
@@ -3751,7 +4016,7 @@ impl Engine {
             .rev("HEAD")
             .ok_or_else(|| anyhow!("{slug} has no commit yet"))?;
         let (live_blob, live_executable) = tree_entry(&repo.git, "HEAD", live)?;
-        let live_bytes = blob_bytes(&repo.git, &live_blob)?;
+        let live_bytes = opened(repo, live, blob_bytes(&repo.git, &live_blob)?);
         let names = cloud.device_names(slug);
         let mut siblings = Vec::new();
         for c in conflict::list(&repo.git)? {
@@ -3760,7 +4025,7 @@ impl Engine {
             }
             let (blob, _) = tree_entry(&repo.git, "HEAD", &c.sibling)?;
             siblings.push(SiblingView {
-                bytes: blob_bytes(&repo.git, &blob)?,
+                bytes: opened(repo, &c.sibling, blob_bytes(&repo.git, &blob)?),
                 blob,
                 path: c.sibling,
                 loser_name: device_name(&names, &c.loser_id8),
@@ -3796,6 +4061,16 @@ pub fn configure_provider(
     home_dir: &Path,
     path: &Path,
 ) -> Result<Vec<(String, RootStatus)>> {
+    configure_provider_with(home, home_dir, path, IdentityHandle::default())
+}
+
+/// [`configure_provider`] whose engines share `identity`.
+pub fn configure_provider_with(
+    home: &Path,
+    home_dir: &Path,
+    path: &Path,
+    identity: IdentityHandle,
+) -> Result<Vec<(String, RootStatus)>> {
     let g = config::lock(home)?;
     let mut cfg = Config::load(home)?;
     let dest = path
@@ -3828,6 +4103,7 @@ pub fn configure_provider(
     // Finish anything owed on the source before its state stops being read.
     if cfg.provider_dir.is_some() {
         let mut e = Engine::assemble(home, home_dir, cfg)?;
+        e.set_identity_handle(identity.clone());
         e.evaluate_epoch_locked(&g, true)?;
         let src_cloud = e.cloud();
         for slug in e
@@ -3852,6 +4128,7 @@ pub fn configure_provider(
     cfg.save(home)?;
 
     let mut e = Engine::assemble(home, home_dir, cfg)?;
+    e.set_identity_handle(identity);
     // Before anything is written there: a destination that holds epochs
     // gets no legacy-layout writes. Joined to its newest epoch already, it
     // syncs on; otherwise a rejoin is recorded for `ensure_epoch` to run
@@ -3924,6 +4201,53 @@ pub fn cloud_root(cfg: &Config, provider_dir: &Path) -> PathBuf {
             .unwrap_or(top),
         None => top,
     }
+}
+
+/// Unlock: load `Config`, find the joined epoch's key wrap (its `_keys/`
+/// first, then the cached wrap), unwrap it with `password`, check it against
+/// the joined recipient and install it into `handle`. Never takes the
+/// engine mutex or the home lock.
+pub fn unlock_identity(home: &Path, handle: &IdentityHandle, password: &str) -> Result<()> {
+    let cfg = Config::load(home)?;
+    let provider = cfg
+        .provider_dir
+        .as_deref()
+        .ok_or_else(|| anyhow!("no provider folder is configured"))?;
+    let joined = cfg
+        .joined_epoch
+        .get(&top_key(&cloud_folder(provider)))
+        .ok_or_else(|| anyhow!("encryption is not on for this cloud folder"))?;
+    let hex = joined
+        .recipient
+        .as_deref()
+        .ok_or_else(|| anyhow!("encryption is not on for this cloud folder"))?;
+    let recipient =
+        Recipient::parse(hex).map_err(|e| anyhow!("the joined epoch's recipient: {e}"))?;
+    let fingerprint: String = crypt::fingerprint(&recipient)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let cached = config::load_cached_wrap(home)
+        .remove(&joined.id)
+        .filter(|c| c.fingerprint == fingerprint && c.wrap.epoch_id == joined.id)
+        .map(|c| c.wrap);
+    let dir = cloud_root(&cfg, provider);
+    let wrap = match Cloud::new_open(dir).newest_key_wrap(&joined.id, &recipient) {
+        cloud::KeyLookup::Found { wrap, .. } => wrap,
+        lookup => match cached {
+            Some(wrap) => wrap,
+            None if matches!(lookup, cloud::KeyLookup::Stub) => {
+                bail!("the key for this epoch is still downloading; try again shortly")
+            }
+            None => bail!("no key exists for this epoch — wipe again with a new password"),
+        },
+    };
+    let identity = crypt::unwrap(&wrap, password, &recipient).map_err(|e| match e {
+        crypt::CryptError::Decrypt => anyhow!("wrong password"),
+        e => anyhow!("unlocking: {e}"),
+    })?;
+    *handle.write().unwrap_or_else(PoisonError::into_inner) = Some(identity);
+    Ok(())
 }
 
 /// The key epoch state is stored under: the provider key of the top
@@ -4347,6 +4671,18 @@ pub(crate) fn blob_bytes(git: &Git, oid: &str) -> Result<Vec<u8>> {
         );
     }
     Ok(out.stdout)
+}
+
+/// `bytes` as the resolver shows them: an envelope the repo's codec can
+/// open becomes its plaintext; anything else (no codec, locked, another
+/// key, a damaged envelope) is returned as it is.
+fn opened(repo: &Repo, rel: &Path, bytes: Vec<u8>) -> Vec<u8> {
+    match repo.codec() {
+        Some(codec) if crate::crypt::is_envelope(&bytes) => {
+            codec.open(rel, &bytes).ok().flatten().unwrap_or(bytes)
+        }
+        _ => bytes,
+    }
 }
 
 const MAIN: &str = "refs/heads/main";
@@ -7958,6 +8294,60 @@ mod tests {
         assert!(a.engine.wipe_cloud_data().is_err());
         assert!(cloud_of(&a).read_manifest("proj-claude").is_some());
         assert!(staging(&a).join(".git").is_dir());
+    }
+
+    /// A crash right after the new `epoch.json` (simulated by a `_keys/`
+    /// writer that writes nothing and fails) never loses the key:
+    /// `key-wrap.json` names the new epoch and its recipient, and unwraps to
+    /// its key; the report says the wrap is not in the cloud.
+    #[test]
+    fn enable_saves_the_key_before_the_recipient_is_published() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        a.engine.set_supported_format(cloud::EPOCH_FORMAT_ENCRYPTED);
+        a.engine.set_kdf_params(KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        });
+        let password = "fake test password";
+        let report = a
+            .engine
+            .enable_encryption_with(password, |_, _, _, _| bail!("no _keys/ write"))
+            .unwrap();
+        assert_eq!(report.readded, vec!["proj-claude".to_string()]);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(
+            !report.key_wrap_published,
+            "the failed write was not reported"
+        );
+
+        let top = cloud_folder(provider.path());
+        let id = assert_wiped_into_epoch(&top, &["proj-claude"]);
+        assert!(!top.join(format!("e-{id}/_keys")).exists());
+        let EpochRead::Present(epoch) = (CloudTop { base: top }).read_epoch(&id) else {
+            panic!("unreadable epoch.json");
+        };
+        assert_eq!(epoch.format, cloud::EPOCH_FORMAT_ENCRYPTED);
+        let recipient = Recipient::parse(epoch.recipient.as_deref().unwrap()).unwrap();
+        let fingerprint: String = crypt::fingerprint(&recipient)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let cached = config::load_cached_wrap(a.home.path());
+        let entry = cached.get(&id).expect("no cached wrap for the new epoch");
+        assert_eq!(entry.wrap.epoch_id, id);
+        assert_eq!(entry.fingerprint, fingerprint);
+        let identity = crypt::unwrap(&entry.wrap, password, &recipient).unwrap();
+        assert_eq!(identity.recipient(), recipient);
+
+        // With no `_keys/` wrap, unlocking falls back to the cached one.
+        a.engine.lock();
+        assert!(a.engine.unlock("not the password").is_err());
+        a.engine.unlock(password).unwrap();
     }
 
     // --- settings sync ------------------------------------------------------

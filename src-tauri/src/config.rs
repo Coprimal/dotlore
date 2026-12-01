@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -187,6 +187,80 @@ pub struct EpochTimers {
     /// close the gate.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub ignored: BTreeSet<String>,
+}
+
+/// One epoch's password-wrapped key as this Mac last saw or wrote it: the
+/// local copy of `e-<id>/_keys/<seq>-<device>.json`, kept so a key whose
+/// recipient is published is never only in memory. In `<home>/key-wrap.json`,
+/// never in `config.json`: saving `Config` needs the home lock that every
+/// root cycle holds, and unlocking must never wait on it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct CachedWrap {
+    pub seq: u64,
+    /// Lowercase hex of the recipient's fingerprint.
+    pub fingerprint: String,
+    pub wrap: crate::crypt::KeyWrap,
+}
+
+/// `<home>/key-wrap.json`: cached wraps keyed by epoch id.
+#[derive(Serialize, Deserialize, Default)]
+struct CachedWraps {
+    #[serde(default)]
+    entries: BTreeMap<String, CachedWrap>,
+}
+
+const CACHED_WRAP_FILE: &str = "key-wrap.json";
+
+/// The cached wraps by epoch id; empty when the file is missing or
+/// unreadable.
+pub fn load_cached_wrap(home: &Path) -> BTreeMap<String, CachedWrap> {
+    fs::read(home.join(CACHED_WRAP_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CachedWraps>(&b).ok())
+        .unwrap_or_default()
+        .entries
+}
+
+/// Add or replace the cached wrap of `epoch_id`, and drop the entries of
+/// every epoch other than it and `joined` (the currently joined one, so a
+/// wipe that fails before publishing keeps it). Durable before it returns:
+/// temp file, `sync_all`, rename, then an fsync of `home`.
+pub fn save_cached_wrap(
+    home: &Path,
+    epoch_id: &str,
+    wrap: &CachedWrap,
+    joined: Option<&str>,
+) -> Result<()> {
+    secure_home(home)?;
+    let mut entries = load_cached_wrap(home);
+    entries.retain(|id, _| Some(id.as_str()) == joined);
+    entries.insert(epoch_id.to_string(), wrap.clone());
+    let bytes = serde_json::to_vec_pretty(&CachedWraps { entries })?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = home.join(format!(
+        "{CACHED_WRAP_FILE}.{}.{nanos}.tmp",
+        std::process::id()
+    ));
+    let res = (|| -> Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, home.join(CACHED_WRAP_FILE))?;
+        File::open(home)?.sync_all()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.with_context(|| format!("saving {}", home.join(CACHED_WRAP_FILE).display()))
 }
 
 impl Config {

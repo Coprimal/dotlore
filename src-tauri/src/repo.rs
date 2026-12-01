@@ -25,6 +25,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::cloud::{self, valid_device, Cloud, Listing};
+use crate::crypt;
 use crate::git::Git;
 use crate::mirror::{self, FileState, Snapshot, Status};
 use crate::project::{self, EntryList, Limits, ProjectFile, SensitiveMatcher};
@@ -49,6 +50,28 @@ const ADD_CHUNK: usize = 256;
 /// `no_resolver` on to assert that nothing they exercise ever reaches an
 /// unmerged index.
 pub type IndexResolver = fn(&Git, &str, &str, &str, Winner) -> Result<Vec<PathBuf>>;
+
+/// [`Repo::publish`] refused: encryption is on, yet `main`'s tip holds a
+/// tracked Secret path whose blob is not an envelope. Find it with
+/// `downcast_ref::<PlaintextRefused>()`. Not [`cloud::CloudRefused`], which
+/// callers treat as a silent wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaintextRefused {
+    pub paths: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for PlaintextRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<_> = self.paths.iter().map(|p| p.display().to_string()).collect();
+        write!(
+            f,
+            "refusing to publish unencrypted sensitive files: {}",
+            names.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for PlaintextRefused {}
 
 /// Which side of a conflicted merge keeps the live file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -164,6 +187,10 @@ pub struct Repo {
     /// Set when [`Repo::commit_local`] on this handle kept a copy of a
     /// deleted file in the trash. See [`Repo::wrote_trash`].
     wrote_trash: AtomicBool,
+    /// Seals Secret files into staging and opens envelopes on their way
+    /// out; every [`Transaction`] gets a clone (see [`Repo::set_codec`]).
+    /// `None` is the plain behaviour.
+    codec: Option<mirror::Codec>,
 }
 
 impl Repo {
@@ -267,7 +294,20 @@ impl Repo {
             limits: Limits::default(),
             sensitive: SensitiveMatcher::default_secret(),
             wrote_trash: AtomicBool::new(false),
+            codec: None,
         })
+    }
+
+    /// The codec this repo and every transaction begun or resumed from it
+    /// seal and open through. Build it over this repo's `staging` (never a
+    /// transaction worktree) once and clone it: clones share its cache.
+    pub fn set_codec(&mut self, codec: mirror::Codec) {
+        self.codec = Some(codec);
+    }
+
+    /// The codec set by [`Repo::set_codec`], if any.
+    pub(crate) fn codec(&self) -> Option<&mirror::Codec> {
+        self.codec.as_ref()
     }
 
     /// Whether a [`Repo::commit_local`] on this handle kept a copy of a
@@ -364,7 +404,7 @@ impl Repo {
         let ignore = self.ignore_text(home_dir);
         let guard = self.reinclude_guard()?;
         match cache {
-            Some(cache) => mirror::root_to_staging_cached(
+            Some(cache) => mirror::root_to_staging_codec_cached(
                 &self.root,
                 &self.staging,
                 &entries,
@@ -372,14 +412,16 @@ impl Repo {
                 self.limits,
                 guard.as_ref(),
                 cache,
+                self.codec.as_ref(),
             ),
-            None => mirror::root_to_staging(
+            None => mirror::root_to_staging_codec(
                 &self.root,
                 &self.staging,
                 &entries,
                 &ignore,
                 self.limits,
                 guard.as_ref(),
+                self.codec.as_ref(),
             ),
         }
     }
@@ -449,6 +491,9 @@ impl Repo {
     /// be written is an error, the caller does not commit, and the deletion
     /// is retried on the next cycle.
     ///
+    /// An envelope is kept as its plaintext when the codec opens it, and as
+    /// is otherwise (locked, another key, damaged): the copy never blocks.
+    ///
     /// Returns whether any copy was written.
     pub fn trash_local_deletions(&self, git: &Git, against: &str) -> Result<bool> {
         let o = git.run(&[
@@ -484,8 +529,17 @@ impl Repo {
         }
         let trash = trash_dir(&self.home, &self.slug, SystemTime::now());
         let mut wrote = false;
-        for (rel, old) in self.expected_bytes(Some(against), &gone)? {
-            if let Some(old) = old {
+        for (rel, old) in self.staged_bytes(Some(against), &gone)? {
+            if let Some(mut old) = old {
+                if let Some(codec) = self
+                    .codec
+                    .as_ref()
+                    .filter(|_| crypt::is_envelope(&old.bytes))
+                {
+                    if let Ok(Some(plain)) = codec.open(&rel, &old.bytes) {
+                        old.bytes = plain;
+                    }
+                }
                 mirror::keep_in_trash(&trash, &rel, &old)?;
                 wrote = true;
             }
@@ -653,6 +707,8 @@ impl Repo {
         if !cloud.gate().is_open() {
             return Err(anyhow::Error::new(cloud::CloudRefused));
         }
+        // Before a number is reserved, so a refusal burns none.
+        self.refuse_plaintext(&main)?;
 
         let mut state = self.load_state()?;
         let seq = {
@@ -711,6 +767,92 @@ impl Repo {
         Ok(Some(seq))
     }
 
+    /// Defense in depth for [`Repo::publish`]: with a codec that seals, a
+    /// Secret path in `main`'s tree (`rev`) that `rev`'s include-list tracks
+    /// and whose blob is not an envelope is a [`PlaintextRefused`]. Conflict
+    /// siblings are skipped: their blobs are copies of blobs already in
+    /// history. Untracked blobs and older history never count.
+    fn refuse_plaintext(&self, rev: &str) -> Result<()> {
+        let Some(codec) = self.codec.as_ref().filter(|c| c.recipient.is_some()) else {
+            return Ok(());
+        };
+        let o = self
+            .git
+            .run(&["ls-tree", "-r", "-z", "--end-of-options", rev])?;
+        if !o.status.success() {
+            bail!(
+                "git ls-tree {rev} failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+        }
+        let mut candidates = Vec::new();
+        let mut list_oid = None;
+        for entry in o.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            // "<mode> SP <type> SP <oid> TAB <path>"
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let meta = String::from_utf8_lossy(&entry[..tab]);
+            let mut fields = meta.split(' ');
+            let (Some(_), Some("blob"), Some(oid)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let rel = PathBuf::from(OsStr::from_bytes(&entry[tab + 1..]));
+            if rel.as_os_str() == project::PROJECT_FILE {
+                list_oid = Some(oid.to_string());
+            } else if codec.is_secret(&rel) {
+                candidates.push((rel, oid.to_string()));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // Only paths in `rev`'s own include-list, the scope the reseal
+        // reaches: an untracked blob stays in the tree on purpose, was
+        // published while it was tracked, and could never be resealed, so
+        // refusing it would stop publishing for good.
+        let tracked = match list_oid {
+            Some(oid) => {
+                let out = self.git.run(&["cat-file", "blob", &oid])?;
+                if !out.status.success() {
+                    bail!(
+                        "git cat-file {oid} failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                project::parse(&out.stdout)?.tracked()
+            }
+            None => return Ok(()),
+        };
+        candidates.retain(|(rel, _)| tracked.contains_rel(rel));
+        let siblings: HashSet<PathBuf> = crate::conflict::list(&self.git)?
+            .into_iter()
+            .map(|c| c.sibling)
+            .collect();
+        let mut plain = Vec::new();
+        for (rel, oid) in candidates {
+            if siblings.contains(&rel) {
+                continue;
+            }
+            let out = self.git.run(&["cat-file", "blob", &oid])?;
+            if !out.status.success() {
+                bail!(
+                    "git cat-file {oid} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            if !crypt::is_envelope(&out.stdout) {
+                plain.push(rel);
+            }
+        }
+        if plain.is_empty() {
+            Ok(())
+        } else {
+            Err(PlaintextRefused { paths: plain }.into())
+        }
+    }
+
     // --- merging ----------------------------------------------------------
 
     /// Merge one device's remote head into the transaction worktree.
@@ -767,13 +909,11 @@ impl Repo {
         let resolved = if out.status.success() {
             None
         } else {
-            Some((tx.resolve_index)(
-                g,
-                &r,
-                &self.my_id,
-                their_id,
-                Winner::Newer,
-            )?)
+            let before = new_siblings_base(tx)?;
+            let mut paths = (tx.resolve_index)(g, &r, &self.my_id, their_id, Winner::Newer)?;
+            let dropped = drop_same_plaintext_siblings(tx, &before)?;
+            paths.retain(|p| !dropped.contains(p));
+            Some(paths)
         };
         // The merged include-list: `.dotloreproject` may have just merged.
         let entries = project::read(&tx.worktree)?.tracked();
@@ -874,7 +1014,34 @@ impl Repo {
     /// specifically "this path is not in that commit" is propagated: a
     /// transient error that looked like an absence would feed
     /// [`mirror::apply_to_root`] a wrong expectation, and it writes on a match.
+    ///
+    /// Envelopes are opened through the codec, so the snapshot holds what the
+    /// live file holds; one it cannot open fails the call with
+    /// [`mirror::Locked`] naming every such path.
     pub fn expected_bytes(&self, pre: Option<&str>, paths: &[PathBuf]) -> Result<Snapshot> {
+        let mut snap = self.staged_bytes(pre, paths)?;
+        let Some(codec) = &self.codec else {
+            return Ok(snap);
+        };
+        let mut locked = Vec::new();
+        for (rel, state) in snap.iter_mut() {
+            let Some(state) = state.as_mut().filter(|s| crypt::is_envelope(&s.bytes)) else {
+                continue;
+            };
+            match codec.open(rel, &state.bytes)? {
+                Some(plain) => state.bytes = plain,
+                None => locked.push(rel.clone()),
+            }
+        }
+        if !locked.is_empty() {
+            locked.sort();
+            return Err(mirror::Locked { paths: locked }.into());
+        }
+        Ok(snap)
+    }
+
+    /// [`Repo::expected_bytes`] as committed: envelopes stay sealed.
+    fn staged_bytes(&self, pre: Option<&str>, paths: &[PathBuf]) -> Result<Snapshot> {
         let mut snap = Snapshot::new();
         let Some(pre) = pre else {
             for p in paths {
@@ -1139,6 +1306,7 @@ impl Repo {
             blocked: Vec::new(),
             evicted: Vec::new(),
             wrote_trash: false,
+            codec: self.codec.clone(),
         }
     }
 
@@ -1272,11 +1440,19 @@ pub struct Transaction {
     /// [`Repo::pending_tx`] starts clear. The engine uses it to decide whether
     /// to prune the trash.
     wrote_trash: bool,
+    /// A clone of the repo's codec, from [`Repo::begin_tx`] and
+    /// [`Repo::pending_tx`] alike.
+    codec: Option<mirror::Codec>,
 }
 
 impl Transaction {
     pub fn phase(&self) -> Phase {
         self.j.phase
+    }
+
+    /// The repo's codec this transaction seals and opens through.
+    pub(crate) fn codec(&self) -> Option<&mirror::Codec> {
+        self.codec.as_ref()
     }
 
     /// The pinned pre-merge head; `None` when this device had no history.
@@ -1372,7 +1548,25 @@ impl Transaction {
             // expectations cannot change during a pass, and per-path they made
             // a bootstrap Link of a large root an O(n²) tree read. Recomputed
             // on every pass because `reconcile` moves `self.j.pre`.
-            let mut expectations = repo.expected_bytes(self.j.pre.as_deref(), &self.unapplied())?;
+            // An envelope this Mac cannot open, on either side, fails the
+            // pass before anything is written; the journal stays for a retry.
+            let mut locked = self.locked_targets();
+            let expectations = repo.expected_bytes(self.j.pre.as_deref(), &self.unapplied());
+            let mut expectations = match expectations {
+                Err(e) => match e.downcast::<mirror::Locked>() {
+                    Ok(l) => {
+                        locked.extend(l.paths);
+                        Snapshot::new()
+                    }
+                    Err(e) => return Err(e),
+                },
+                Ok(snap) => snap,
+            };
+            if !locked.is_empty() {
+                locked.sort();
+                locked.dedup();
+                return Err(mirror::Locked { paths: locked }.into());
+            }
             let trash = trash_dir(&repo.home, &repo.slug, SystemTime::now());
             for (status, rel) in self.changes() {
                 if self.j.applied.contains(&rel) {
@@ -1381,7 +1575,9 @@ impl Transaction {
                 let expected = expectations
                     .remove(&rel)
                     .ok_or_else(|| anyhow!("no expectation for {}", rel.display()))?;
-                let Some(desired) = desired_state(&self.worktree, &rel, status)? else {
+                let Some(desired) =
+                    desired_state(&self.worktree, &rel, status, self.codec.as_ref())?
+                else {
                     // The target's source is missing or not a regular file:
                     // nothing safe to write, and re-reading the same pinned
                     // target will say the same thing next cycle.
@@ -1426,12 +1622,13 @@ impl Transaction {
                     self.write_journal()?;
                     let mut snap = Snapshot::new();
                     snap.insert(rel.clone(), expected);
-                    let left = mirror::apply_to_root(
+                    let left = mirror::apply_to_root_codec(
                         &self.worktree,
                         &repo.root,
                         &[(status, rel.clone())],
                         &snap,
                         &trash,
+                        self.codec.as_ref(),
                     );
                     // Before `?`: a write that fails after its trash copy
                     // still displaced a file.
@@ -1550,6 +1747,33 @@ impl Transaction {
 
     // --- internals --------------------------------------------------------
 
+    /// Unapplied target entries that are envelopes the codec cannot open
+    /// (locked, or sealed to another key). Reads only each file's header;
+    /// a source that is missing, not a regular file or malformed is left to
+    /// [`desired_state`]. Empty without a codec.
+    fn locked_targets(&self) -> Vec<PathBuf> {
+        let Some(codec) = &self.codec else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (status, rel) in self.changes() {
+            if status == Status::Deleted || self.j.applied.contains(&rel) {
+                continue;
+            }
+            let src = self.worktree.join(&rel);
+            if !fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
+                continue;
+            }
+            let mut head = Vec::with_capacity(crypt::HEADER_LEN);
+            let read = fs::File::open(&src)
+                .and_then(|f| f.take(crypt::HEADER_LEN as u64).read_to_end(&mut head));
+            if read.is_ok() && crypt::is_envelope(&head) && !can_open(codec, &head) {
+                out.push(rel);
+            }
+        }
+        out
+    }
+
     fn unapplied(&self) -> Vec<PathBuf> {
         self.j
             .changes
@@ -1626,13 +1850,16 @@ impl Transaction {
             .ok_or_else(|| anyhow!("reconcile baseline has no commit"))?;
 
         // L: the same baseline carrying whatever the root holds right now.
-        mirror::root_to_staging(
+        // Through the codec: a Secret file is captured sealed, and one whose
+        // plaintext the baseline envelope already holds keeps that blob.
+        mirror::root_to_staging_codec(
             &repo.root,
             &self.worktree,
             &entries,
             &repo.ignore_text(home_dir),
             repo.limits,
             repo.reinclude_guard()?.as_ref(),
+            self.codec.as_ref(),
         )?;
         stage_worktree(g, &self.worktree)?;
         // A file the user deleted during the apply is captured here, not by
@@ -1673,7 +1900,9 @@ impl Transaction {
             // device makes this merge, so the cross-device `Newer` rule is not
             // needed, and with `L` and `T` often in the same second it was a
             // hash coin flip that put a peer's bytes under our id8.
+            let before = new_siblings_base(self)?;
             (self.resolve_index)(g, &t, &repo.my_id, &repo.my_id, Winner::Theirs)?;
+            drop_same_plaintext_siblings(self, &before)?;
         }
         // Presence (delete vs re-add) is not a content conflict: the newer
         // user event wins, so a delete captured in `L` can beat `T`. `merged`
@@ -2178,12 +2407,77 @@ fn collect_files(base: &Path, rel: &Path, out: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// The siblings in `tx`'s index before a resolver call, so
+/// [`drop_same_plaintext_siblings`] can tell the ones it adds. Empty (and no
+/// git call) without a codec.
+fn new_siblings_base(tx: &Transaction) -> Result<HashSet<PathBuf>> {
+    if tx.codec.is_none() {
+        return Ok(HashSet::new());
+    }
+    Ok(crate::conflict::list(&tx.git)?
+        .into_iter()
+        .map(|c| c.sibling)
+        .collect())
+}
+
+/// After a resolver call: a sibling it just added whose envelope holds the
+/// same plaintext as the winner's envelope is no conflict (two seals of one
+/// plaintext never compare equal as blobs), so it is removed and the winner
+/// kept. `before` is [`new_siblings_base`] from before the call. Anything
+/// the codec cannot open (locked, another key, a damaged envelope) is left
+/// as the resolver made it. Returns the live paths whose sibling was
+/// removed. Does nothing without a codec.
+fn drop_same_plaintext_siblings(
+    tx: &Transaction,
+    before: &HashSet<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let Some(codec) = &tx.codec else {
+        return Ok(Vec::new());
+    };
+    let g = &tx.git;
+    let plain = |rel: &Path| -> Result<Option<Vec<u8>>> {
+        let p = rel
+            .to_str()
+            .ok_or_else(|| anyhow!("non-utf8 path {}", rel.display()))?;
+        // Stage 0 of the index, as raw bytes: what the resolver staged.
+        let out = g.run(&["cat-file", "blob", &format!(":0:{p}")])?;
+        if !out.status.success() || !crypt::is_envelope(&out.stdout) {
+            return Ok(None);
+        }
+        Ok(codec.open(rel, &out.stdout).ok().flatten())
+    };
+    let mut dropped = Vec::new();
+    for c in crate::conflict::list(g)? {
+        if before.contains(&c.sibling) {
+            continue;
+        }
+        let Some(winner) = plain(&c.live)? else {
+            continue;
+        };
+        if plain(&c.sibling)?.is_some_and(|loser| loser == winner) {
+            let spec = c
+                .sibling
+                .to_str()
+                .ok_or_else(|| anyhow!("non-utf8 path {}", c.sibling.display()))?;
+            g.ok(&["rm", "-q", "-f", "--", &literal(spec)])?;
+            dropped.push(c.live);
+        }
+    }
+    Ok(dropped)
+}
+
 /// What the target wants this path to hold.
 ///
 /// Outer `None` means the source is unusable (missing, or not a regular file —
 /// git stores a symlink as a mode-120000 blob), which is drift to report, not
-/// an absence to act on.
-fn desired_state(worktree: &Path, rel: &Path, status: Status) -> Result<Option<Option<FileState>>> {
+/// an absence to act on. With a codec an envelope is opened, so this is what
+/// the live file is to hold; one it cannot open is a [`mirror::Locked`] error.
+fn desired_state(
+    worktree: &Path,
+    rel: &Path,
+    status: Status,
+    codec: Option<&mirror::Codec>,
+) -> Result<Option<Option<FileState>>> {
     if status == Status::Deleted {
         return Ok(Some(None));
     }
@@ -2195,10 +2489,27 @@ fn desired_state(worktree: &Path, rel: &Path, status: Status) -> Result<Option<O
     if !md.file_type().is_file() {
         return Ok(None);
     }
+    let mut bytes = fs::read(&src).with_context(|| format!("reading {}", src.display()))?;
+    if let Some(codec) = codec.filter(|_| crypt::is_envelope(&bytes)) {
+        bytes = codec.open(rel, &bytes)?.ok_or_else(|| mirror::Locked {
+            paths: vec![rel.to_path_buf()],
+        })?;
+    }
     Ok(Some(Some(FileState {
-        bytes: fs::read(&src).with_context(|| format!("reading {}", src.display()))?,
+        bytes,
         executable: md.permissions().mode() & 0o111 != 0,
     })))
+}
+
+/// Whether `codec` holds the key the envelope header `head` names. A header
+/// too short to name one counts as openable, so opening it reports it.
+fn can_open(codec: &mirror::Codec, head: &[u8]) -> bool {
+    let identity = codec.identity.read().unwrap_or_else(|e| e.into_inner());
+    match (identity.as_ref(), crypt::envelope_fingerprint(head)) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(id), Some(fp)) => fp == crypt::fingerprint(&id.recipient()),
+    }
 }
 
 /// What the live root holds. Outer `None` means "not something we may own
@@ -2487,6 +2798,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, RwLock};
     use tempfile::TempDir;
 
     const ID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -3863,6 +4175,237 @@ mod tests {
             .ok(&["show", &format!("refs/heads/main:{}", siblings[0])])
             .unwrap();
         assert_eq!(bytes, "B EDIT");
+    }
+
+    /// A resumed transaction whose Secret path drifted under it captures the
+    /// live edit sealed: the `local` commit holds an envelope of the edit,
+    /// keeps the staged blob of an unchanged Secret file, and no object in
+    /// the history holds a plaintext.
+    #[test]
+    fn a_resumed_drift_on_a_secret_path_commits_an_envelope() {
+        let mut fx = fixture();
+        let id = crypt::generate().unwrap();
+        let codec = |staging: &Path| {
+            mirror::Codec::new(
+                Some(id.recipient()),
+                Arc::new(RwLock::new(Some(id.clone()))),
+                SensitiveMatcher::default_secret(),
+                staging,
+            )
+        };
+        let a_staging = fx.repo.staging.clone();
+        fx.repo.set_codec(codec(&a_staging));
+        let cloud = fx.cloud();
+        let key = provider_key(&cloud);
+        fx.write(".npmrc", b"TOKEN=base\n");
+        fx.write("secrets.yaml", b"TOKEN=kept\n");
+        fx.commit();
+        fx.repo.publish(&cloud).unwrap();
+
+        let bh = TempDir::new().unwrap();
+        let b_root = TempDir::new().unwrap();
+        let mut b = Repo::init(bh.path(), "proj-claude", b_root.path(), "Mac B Pro", ID_B).unwrap();
+        let b_staging = b.staging.clone();
+        b.set_codec(codec(&b_staging));
+        b.fetch_bundles(&cloud, FetchMode::Normal).unwrap();
+        let mut tx = b
+            .begin_tx(&key, &remote_ref(&key, ID_A), no_resolver)
+            .unwrap();
+        tx.set_target(&b).unwrap();
+        assert!(tx.apply(&b, bh.path()).unwrap().is_empty());
+        tx.finalize(&b).unwrap();
+        let live = b_root.path().join(".npmrc");
+        assert_eq!(fs::read(&live).unwrap(), b"TOKEN=base\n");
+        let kept = b.git.ok(&["rev-parse", "refs/heads/main:secrets.yaml"]);
+
+        fx.write(".npmrc", b"TOKEN=from-a\n");
+        fx.commit();
+        fx.repo.publish(&cloud).unwrap();
+        b.fetch_bundles(&cloud, FetchMode::Normal).unwrap();
+        let mut tx = b
+            .begin_tx(&key, "HEAD", crate::conflict::resolve_index)
+            .unwrap();
+        assert_eq!(
+            b.merge_remote(&tx, ID_A).unwrap(),
+            MergeOutcome::FastForward
+        );
+        tx.set_target(&b).unwrap();
+        drop(tx); // crash before apply
+
+        fs::write(&live, b"TOKEN=from-b\n").unwrap();
+        let mut tx = b
+            .pending_tx(crate::conflict::resolve_index)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tx.resume(&b, bh.path()).unwrap(), ResumeOutcome::Finished);
+        assert_eq!(fs::read(&live).unwrap(), b"TOKEN=from-a\n");
+
+        // `reconcile`'s merge has `local` as its first parent.
+        let subject = b
+            .git
+            .ok(&["log", "-1", "--format=%s", "refs/heads/main^1"])
+            .unwrap();
+        assert_eq!(subject, format!("local {}", &ID_B[..8]));
+        let local = b.git.run(&["show", "refs/heads/main^1:.npmrc"]).unwrap();
+        assert!(local.status.success());
+        assert!(crypt::is_envelope(&local.stdout));
+        assert_eq!(crypt::open(&id, &local.stdout).unwrap(), b"TOKEN=from-b\n");
+        let unchanged = b.git.ok(&["rev-parse", "refs/heads/main^1:secrets.yaml"]);
+        assert_eq!(unchanged.unwrap(), kept.unwrap());
+        let objects = b
+            .git
+            .ok(&["rev-list", "--objects", "refs/heads/main"])
+            .unwrap();
+        for line in objects.lines() {
+            let oid = line.split(' ').next().unwrap();
+            let body = b.git.run(&["cat-file", "-p", oid]).unwrap().stdout;
+            assert!(!body.windows(6).any(|w| w == b"TOKEN="), "{line}");
+        }
+    }
+
+    /// An untracked file's plaintext blob stays in `main`'s tree. A Secret
+    /// pattern added later that matches it never blocks publishing: only a
+    /// tracked plaintext Secret path is refused, and once it is resealed
+    /// the next publish goes through.
+    #[test]
+    fn an_untracked_plaintext_blob_never_blocks_publishing() {
+        let mut fx = fixture();
+        let cloud = fx.cloud();
+        fx.write("CLAUDE.md", b"one\n");
+        fx.write("config.yaml", b"plain: yes\n");
+        fx.commit();
+        fx.repo.publish(&cloud).unwrap();
+
+        let mut file = project::read(&fx.repo.staging).unwrap();
+        file.entries.get_mut("config.yaml").unwrap().state = project::State::Removed;
+        project::write(&fx.repo.staging, &file).unwrap();
+        fx.write(".npmrc", b"TOKEN=plain\n");
+        fx.commit();
+        let kept = fx.repo.git.run(&["show", "refs/heads/main:config.yaml"]);
+        assert!(!crypt::is_envelope(&kept.unwrap().stdout));
+
+        let id = crypt::generate().unwrap();
+        let mut patterns: Vec<String> = project::SECRET_PATTERNS
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        patterns.push("config.yaml".into());
+        let staging = fx.repo.staging.clone();
+        fx.repo.set_codec(mirror::Codec::new(
+            Some(id.recipient()),
+            Arc::new(RwLock::new(Some(id))),
+            SensitiveMatcher::new(&patterns).unwrap(),
+            &staging,
+        ));
+        let err = fx.repo.publish(&cloud).unwrap_err();
+        let refused = err.downcast_ref::<PlaintextRefused>().expect("not refused");
+        assert_eq!(refused.paths, vec![PathBuf::from(".npmrc")]);
+
+        fx.write("CLAUDE.md", b"two\n");
+        fx.commit();
+        let npmrc = fx.repo.git.run(&["show", "refs/heads/main:.npmrc"]);
+        assert!(crypt::is_envelope(&npmrc.unwrap().stdout));
+        assert!(fx.repo.publish(&cloud).unwrap().is_some());
+    }
+
+    /// A and B seal concurrent edits of `.npmrc` (`a`, `b`) to one key and
+    /// B merges A. Returns the outcome and every `.npmrc*` file of the
+    /// merged tree, each asserted to be an envelope and opened.
+    fn concurrent_sealed_edits(a: &[u8], b: &[u8]) -> (MergeOutcome, Vec<(String, Vec<u8>)>) {
+        let mut fx = fixture();
+        let id = crypt::generate().unwrap();
+        let codec = |staging: &Path| {
+            mirror::Codec::new(
+                Some(id.recipient()),
+                Arc::new(RwLock::new(Some(id.clone()))),
+                SensitiveMatcher::default_secret(),
+                staging,
+            )
+        };
+        let a_staging = fx.repo.staging.clone();
+        fx.repo.set_codec(codec(&a_staging));
+        let cloud = fx.cloud();
+        let key = provider_key(&cloud);
+        fx.write(".npmrc", b"TOKEN=base\n");
+        fx.commit();
+        fx.repo.publish(&cloud).unwrap();
+
+        let bh = TempDir::new().unwrap();
+        let b_root = TempDir::new().unwrap();
+        let mut repo_b =
+            Repo::init(bh.path(), "proj-claude", b_root.path(), "Mac B Pro", ID_B).unwrap();
+        let b_staging = repo_b.staging.clone();
+        repo_b.set_codec(codec(&b_staging));
+        repo_b.fetch_bundles(&cloud, FetchMode::Normal).unwrap();
+        let mut tx = repo_b
+            .begin_tx(&key, &remote_ref(&key, ID_A), no_resolver)
+            .unwrap();
+        tx.set_target(&repo_b).unwrap();
+        assert!(tx.apply(&repo_b, bh.path()).unwrap().is_empty());
+        tx.finalize(&repo_b).unwrap();
+
+        fx.write(".npmrc", a);
+        assert!(fx.commit());
+        fx.repo.publish(&cloud).unwrap();
+        fs::write(b_root.path().join(".npmrc"), b).unwrap();
+        assert!(repo_b.commit_local(false, bh.path()).unwrap().0);
+        repo_b.fetch_bundles(&cloud, FetchMode::Normal).unwrap();
+        // Two seals never share a blob, so git sees a real conflict.
+        let theirs = format!("{}:.npmrc", remote_ref(&key, ID_A));
+        assert_ne!(
+            repo_b
+                .git
+                .ok(&["rev-parse", "refs/heads/main:.npmrc"])
+                .unwrap(),
+            repo_b.git.ok(&["rev-parse", &theirs]).unwrap()
+        );
+
+        let tx = repo_b
+            .begin_tx(&key, "HEAD", crate::conflict::resolve_index)
+            .unwrap();
+        let outcome = repo_b.merge_remote(&tx, ID_A).unwrap();
+        let mut files = Vec::new();
+        let tree = tx
+            .git
+            .ok(&["ls-tree", "-r", "--name-only", "HEAD"])
+            .unwrap();
+        for name in tree.lines().filter(|n| n.starts_with(".npmrc")) {
+            let blob = tx
+                .git
+                .run(&["cat-file", "blob", &format!("HEAD:{name}")])
+                .unwrap()
+                .stdout;
+            assert!(crypt::is_envelope(&blob), "{name} is not sealed");
+            files.push((name.to_string(), crypt::open(&id, &blob).unwrap()));
+        }
+        (outcome, files)
+    }
+
+    /// Equal plaintext under two different envelopes is the same file: the
+    /// winner stays and no sibling is written.
+    #[test]
+    fn equal_plaintext_under_two_seals_merges_without_a_sibling() {
+        let (outcome, files) = concurrent_sealed_edits(b"TOKEN=same\n", b"TOKEN=same\n");
+        assert_eq!(outcome, MergeOutcome::Resolved(Vec::new()));
+        assert_eq!(
+            files,
+            vec![(".npmrc".to_string(), b"TOKEN=same\n".to_vec())]
+        );
+    }
+
+    /// Different plaintexts still give a winner and a sibling, both sealed.
+    #[test]
+    fn different_plaintext_keeps_a_sealed_winner_and_a_sealed_sibling() {
+        let (outcome, files) = concurrent_sealed_edits(b"TOKEN=a\n", b"TOKEN=b\n");
+        assert_eq!(
+            outcome,
+            MergeOutcome::Resolved(vec![PathBuf::from(".npmrc")])
+        );
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files.iter().any(|(name, _)| name == ".npmrc"), "{files:?}");
+        let mut plain: Vec<Vec<u8>> = files.into_iter().map(|(_, p)| p).collect();
+        plain.sort();
+        assert_eq!(plain, vec![b"TOKEN=a\n".to_vec(), b"TOKEN=b\n".to_vec()]);
     }
 
     /// Reconcile must mirror with the merged target's include-list, not

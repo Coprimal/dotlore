@@ -20,6 +20,7 @@ use std::time::Duration;
 use dotlore::cloud::Cloud;
 use dotlore::config::Config;
 use dotlore::conflict::PRESENCE_TIE_SECS;
+use dotlore::crypt::{IdentityHandle, KdfParams};
 use dotlore::engine::{
     configure_provider, Engine, FileSync, ResolveOutcome, RestoreChoice, RestoreResult,
     RestoredFile, RootStatus,
@@ -3895,7 +3896,7 @@ fn epoch_a_newer_format_writes_nothing() {
     fs::create_dir_all(&dir).unwrap();
     let epoch = json!({
         "id": id,
-        "format": 2,
+        "format": 3,
         "created_at": 1,
         "created_by": a.id(),
         "recipient": null,
@@ -3931,4 +3932,625 @@ fn a_link_only_device_republishes_after_the_grace() {
     backdate_timers(&b);
     assert_synced(&mut b);
     assert!(!own_bundles(&b).is_empty(), "B did not publish its history");
+}
+
+// --- encryption: Secret files sealed in the cloud ---------------------------
+//
+// Every `secret_` test runs on the epoch harness: encryption starts with a
+// wipe, so the pre-wipe legacy bundles (plaintext by design) never enter a
+// scan, which covers only `<view>/e-<id>/**/*.bundle`. Each Secret content is
+// fake and carries its own `FAKE-DOTLORE-TEST-<tag>-END` marker.
+
+const PASSWORD: &str = "fake test password one";
+const NEW_PASSWORD: &str = "fake test password two";
+/// Secret by the builtin sensitive patterns. Under the tracked `sub/`, so a
+/// "Keep both" copy is inside the include-list (and `auth.json` is not the
+/// root-anchored `/auth.json` of the default ignore).
+const NPMRC: &str = "sub/.npmrc";
+const AUTH: &str = "sub/auth.json";
+/// A tracked file that is not Secret: the plain control every scan must find.
+const NOTES: &str = "notes.md";
+const NOTES_TEXT: &str = "plain notes, the scan control line\n";
+const CONTROL: &str = "plain notes, the scan control line";
+/// The envelope's first bytes, as the file format defines them.
+const MAGIC: &[u8] = b"DOTLORE\0";
+
+fn marker(tag: &str) -> String {
+    format!("FAKE-DOTLORE-TEST-{tag}-END")
+}
+
+fn fake_secret(tag: &str) -> Vec<u8> {
+    format!("//registry.example.invalid/:_authToken={}\n", marker(tag)).into_bytes()
+}
+
+/// Give `dev` an identity handle of its own and return it; `None` in it
+/// means locked.
+fn key_handle(dev: &mut Device) -> IdentityHandle {
+    let handle = IdentityHandle::default();
+    dev.engine.set_identity_handle(handle.clone());
+    handle
+}
+
+fn unlocked(handle: &IdentityHandle) -> bool {
+    handle.read().unwrap().is_some()
+}
+
+/// The new epoch reaches a view; everything outside it stays as it was.
+fn stale(rel: &Path) -> Lag {
+    if is_epoch_path(rel) {
+        Lag::Now
+    } else {
+        Lag::Hold
+    }
+}
+
+/// Every `*.bundle` under `<view>/<epoch>/`, relative to the view.
+fn epoch_bundles(dev: &Device, epoch: &str) -> Vec<PathBuf> {
+    cloud_files(&dev.cloud_dir().join(epoch))
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "bundle"))
+        .map(|p| Path::new(epoch).join(p))
+        .collect()
+}
+
+/// Every `*.bundle` of a view outside the `e-*` directories.
+fn legacy_bundles(dev: &Device) -> Vec<PathBuf> {
+    legacy_tree(dev)
+        .into_iter()
+        .filter(|(rel, bytes)| bytes.is_some() && rel.extension().is_some_and(|x| x == "bundle"))
+        .map(|(rel, _)| rel)
+        .collect()
+}
+
+/// The `markers` found in any object of any bundle under `<view>/<epoch>/`
+/// of `views`. The bundles go into one scratch repo until none is left (an
+/// incremental bundle needs its prerequisites first), then `cat-file` reads
+/// every object back whole, so no delta or zlib stream hides a byte.
+fn markers_in_epoch(views: &[&Device], epoch: &str, markers: &[String]) -> Vec<String> {
+    let scratch = TempDir::new().unwrap();
+    let git = Git::new(scratch.path().to_path_buf(), "scan", &"0".repeat(32));
+    git.ok(&["init", "-q", "--bare"]).unwrap();
+    let mut left: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for dev in views {
+        for rel in epoch_bundles(dev, epoch) {
+            let path = dev.cloud_dir().join(&rel);
+            left.entry(rel).or_insert(path);
+        }
+    }
+    assert!(!left.is_empty(), "no bundle under {epoch} to scan");
+    let mut n = 0;
+    while !left.is_empty() {
+        let before = left.len();
+        left.retain(|_, path| {
+            n += 1;
+            let refspec = format!("+refs/*:refs/scan/{n}/*");
+            let out = git
+                .run(&["fetch", "-q", path.to_str().unwrap(), &refspec])
+                .unwrap();
+            !out.status.success()
+        });
+        assert!(
+            left.len() < before,
+            "bundles whose prerequisites no other bundle holds: {:?}",
+            left.keys()
+        );
+    }
+    let out = git
+        .run(&["cat-file", "--batch-all-objects", "--batch"])
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    markers
+        .iter()
+        .filter(|m| out.stdout.windows(m.len()).any(|w| w == m.as_bytes()))
+        .cloned()
+        .collect()
+}
+
+/// No `secrets` marker in any object of the epoch's bundles, while the plain
+/// `control` is found: the scan read real content.
+fn assert_no_plaintext(views: &[&Device], epoch: &str, control: &str, secrets: &[String]) {
+    let mut wanted = vec![control.to_string()];
+    wanted.extend(secrets.iter().cloned());
+    let found = markers_in_epoch(views, epoch, &wanted);
+    assert!(
+        found.iter().any(|m| m == control),
+        "the scan of {epoch} did not find the plain control {control:?}"
+    );
+    let leaked: Vec<&String> = found.iter().filter(|m| *m != control).collect();
+    assert!(
+        leaked.is_empty(),
+        "Secret plaintext in {epoch}'s bundles: {leaked:?}"
+    );
+}
+
+/// The blob at `rel` on `main` of `dev`'s staging repo for `slug`.
+fn main_blob(dev: &Device, slug: &str, rel: impl AsRef<Path>) -> Vec<u8> {
+    let rel = rel.as_ref().display().to_string();
+    let out = dev
+        .git(slug)
+        .run(&["cat-file", "blob", &format!("refs/heads/main:{rel}")])
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{} has no {rel} on main for {slug}",
+        dev.id8()
+    );
+    out.stdout
+}
+
+fn assert_sealed(dev: &Device, slug: &str, rel: impl AsRef<Path>) {
+    let rel = rel.as_ref();
+    assert!(
+        main_blob(dev, slug, rel).starts_with(MAGIC),
+        "{} is not an envelope on {}'s main for {slug}",
+        rel.display(),
+        dev.id8()
+    );
+}
+
+/// [`dance`] inside one epoch: only new files under `epoch` travel between
+/// the views, so a stale legacy layout stays as it was. `Error` panics.
+fn dance_in(a: &mut Device, b: &mut Device, epoch: &str) {
+    let mut prev: Option<(Snap, Snap)> = None;
+    for round in 0..8 {
+        sync_or_panic(a, round);
+        push_new(a, b, epoch);
+        sync_or_panic(b, round);
+        push_new(b, a, epoch);
+        let now = (snap(a), snap(b));
+        if prev.as_ref() == Some(&now) {
+            return;
+        }
+        prev = Some(now);
+    }
+    panic!("dance in {epoch} did not converge in 8 rounds; last state: {prev:?}");
+}
+
+fn sync_or_panic(dev: &mut Device, round: usize) {
+    for (slug, st) in dev.engine.sync_all().unwrap() {
+        if let RootStatus::Error(e) = st {
+            panic!("round {round}: {slug} on {} errored: {e}", dev.id8());
+        }
+    }
+}
+
+/// The oldest version of `rel` in `dev`'s history of `main`.
+fn oldest_version(dev: &mut Device, rel: &str) -> String {
+    let versions = dev.engine.file_history(SLUG, rel).unwrap();
+    let oldest = versions
+        .last()
+        .unwrap_or_else(|| panic!("no history for {rel}"));
+    assert!(!oldest.deleted, "{oldest:?}");
+    oldest.commit.clone()
+}
+
+/// `standard_start`, plus two Secret files and a plain one synced to B in
+/// plaintext before any encryption (the legacy layout), each Mac with its
+/// own identity handle and allowed to join a format-2 epoch.
+fn secret_start() -> (Device, Device, IdentityHandle, IdentityHandle) {
+    let (mut a, mut b) = standard_start();
+    write(&a, NPMRC, &fake_secret("npmrc-v1"));
+    write(&a, AUTH, &fake_secret("auth-v1"));
+    write(&a, NOTES, NOTES_TEXT.as_bytes());
+    for rel in ["sub", NOTES] {
+        a.engine.track_entry(SLUG, Path::new(rel), None).unwrap();
+    }
+    dance(&mut [&mut a, &mut b]);
+    assert_eq!(read(&b, NPMRC), fake_secret("npmrc-v1"));
+    for dev in [&mut a, &mut b] {
+        dev.engine.set_supported_format(2);
+        // Cheap Argon2: the production cost would make eight tests in
+        // parallel need gigabytes.
+        dev.engine.set_kdf_params(KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        });
+    }
+    let (a_key, b_key) = (key_handle(&mut a), key_handle(&mut b));
+    (a, b, a_key, b_key)
+}
+
+/// A turns encryption on through the real path (enable, wipe, re-add);
+/// returns the new epoch directory.
+fn enable(a: &mut Device, a_key: &IdentityHandle, password: &str) -> String {
+    let report = a.engine.enable_encryption(password).unwrap();
+    assert_eq!(report.readded, vec![SLUG.to_string()], "{report:?}");
+    let e = the_epoch(a);
+    let epoch = epoch_json(a, &e);
+    assert_eq!(epoch["format"], json!(2), "{epoch}");
+    assert!(epoch["recipient"].is_string(), "{epoch}");
+    assert!(unlocked(a_key), "enabling left A locked");
+    e
+}
+
+struct Sealed {
+    a: Device,
+    b: Device,
+    a_key: IdentityHandle,
+    b_key: IdentityHandle,
+    e: String,
+    /// B's pre-wipe legacy bundles, kept stale in its view.
+    b_legacy: Vec<PathBuf>,
+}
+
+impl Sealed {
+    /// No bundle reached the legacy layout after the wipe.
+    fn assert_legacy_untouched(&self) {
+        assert!(
+            legacy_bundles(&self.a).is_empty(),
+            "A wrote a bundle into the legacy layout"
+        );
+        assert_eq!(
+            legacy_bundles(&self.b),
+            self.b_legacy,
+            "B wrote a bundle into the legacy layout"
+        );
+    }
+}
+
+/// [`secret_start`], then A turns encryption on and `after_enable` sees A's
+/// view. B sees the new epoch beside its stale legacy layout, rejoins it
+/// while locked, unlocks, and both converge.
+fn sealed_pair_with(after_enable: impl FnOnce(&Device, &str)) -> Sealed {
+    let (mut a, mut b, a_key, b_key) = secret_start();
+    let e = enable(&mut a, &a_key, PASSWORD);
+    after_enable(&a, &e);
+    mirror_cloud_with(&a, &b, stale);
+    let b_legacy = legacy_bundles(&b);
+    assert!(!b_legacy.is_empty(), "the stale legacy view is missing");
+    // The rejoin. Locked, a Secret apply fails cleanly and waits.
+    b.engine.sync_all().unwrap();
+    assert_eq!(
+        joined_id(&b).as_deref(),
+        Some(&e["e-".len()..]),
+        "B did not join {e}"
+    );
+    b.engine.unlock(PASSWORD).unwrap();
+    assert!(unlocked(&b_key), "unlocking left B locked");
+    dance_in(&mut a, &mut b, &e);
+    assert_dir_eq(a.root.path(), b.root.path());
+    Sealed {
+        a,
+        b,
+        a_key,
+        b_key,
+        e,
+        b_legacy,
+    }
+}
+
+fn sealed_pair() -> Sealed {
+    sealed_pair_with(|_, _| {})
+}
+
+/// Turned on through the real enable path, A's re-add seed included, no
+/// object of any epoch bundle holds Secret plaintext; the peer's live file
+/// still receives it.
+#[test]
+fn secret_file_never_reaches_the_cloud_in_plaintext() {
+    let mut s = sealed_pair_with(|a, e| {
+        assert_no_plaintext(&[a], e, CONTROL, &[marker("npmrc-v1"), marker("auth-v1")]);
+    });
+    write(&s.a, NPMRC, &fake_secret("npmrc-v2"));
+    dance_in(&mut s.a, &mut s.b, &s.e);
+
+    assert_eq!(
+        read(&s.b, NPMRC),
+        fake_secret("npmrc-v2"),
+        "B's live file did not receive the plaintext"
+    );
+    assert_eq!(read(&s.b, AUTH), fake_secret("auth-v1"));
+    for dev in [&s.a, &s.b] {
+        assert_sealed(dev, SLUG, NPMRC);
+        assert_sealed(dev, SLUG, AUTH);
+    }
+    assert_no_plaintext(
+        &[&s.a, &s.b],
+        &s.e,
+        CONTROL,
+        &[marker("npmrc-v1"), marker("npmrc-v2"), marker("auth-v1")],
+    );
+    s.assert_legacy_untouched();
+}
+
+/// Only B tracks Q, which holds a Secret file. B's rejoin seeds Q from live
+/// (`readd_root_locked` → `prepare_seed`) sealed, like A's re-add.
+#[test]
+fn secret_a_rejoining_peer_seeds_only_ciphertext() {
+    const Q: &str = "proj-q";
+    const Q_CONTROL: &str = "only B tracks Q, a plain control line";
+    let (mut a, mut b, a_key, b_key) = secret_start();
+    let q = TempDir::new().unwrap();
+    fs::write(q.path().join("CLAUDE.md"), format!("{Q_CONTROL}\n")).unwrap();
+    fs::create_dir_all(q.path().join("sub")).unwrap();
+    fs::write(q.path().join(NPMRC), fake_secret("q-npmrc")).unwrap();
+    b.engine.add_root(q.path(), Some(Q)).unwrap();
+    dance(&mut [&mut a, &mut b]);
+
+    let e = enable(&mut a, &a_key, PASSWORD);
+    assert_eq!(epoch_json(&a, &e)["slugs"], json!([SLUG]));
+    mirror_cloud_with(&a, &b, stale);
+    let b_legacy = legacy_bundles(&b);
+    b.engine.sync_all().unwrap();
+    b.engine.unlock(PASSWORD).unwrap();
+    assert!(unlocked(&b_key), "unlocking left B locked");
+    dance_in(&mut a, &mut b, &e);
+
+    assert!(
+        b.cloud_dir()
+            .join(&e)
+            .join(Q)
+            .join("manifest.json")
+            .is_file(),
+        "B did not seed Q into {e}"
+    );
+    assert_sealed(&b, Q, NPMRC);
+    assert_eq!(
+        fs::read(q.path().join(NPMRC)).unwrap(),
+        fake_secret("q-npmrc")
+    );
+    assert_no_plaintext(
+        &[&b],
+        &e,
+        Q_CONTROL,
+        &[marker("q-npmrc"), marker("npmrc-v1"), marker("auth-v1")],
+    );
+    assert_eq!(
+        legacy_bundles(&b),
+        b_legacy,
+        "B wrote a bundle into the legacy layout"
+    );
+}
+
+/// No re-encrypt loop: from A's seed on, idle cycles on both Macs publish no
+/// bundle. That includes B's first cycles after its rejoin, when its live
+/// copy predates the wipe and its fresh staging has no plaintext-hash cache.
+#[test]
+fn secret_unchanged_file_publishes_nothing() {
+    let mut seeded = Vec::new();
+    let mut s = sealed_pair_with(|a, e| seeded = epoch_bundles(a, e));
+    assert!(!seeded.is_empty(), "A's re-add published nothing");
+    for dev in [&s.a, &s.b] {
+        assert_eq!(
+            epoch_bundles(dev, &s.e),
+            seeded,
+            "a bundle after A's seed in {}'s view",
+            dev.id8()
+        );
+    }
+    for _ in 0..3 {
+        assert_all(&mut s.a, &RootStatus::Synced, "A idle");
+        push_new(&s.a, &s.b, &s.e);
+        assert_all(&mut s.b, &RootStatus::Synced, "B idle");
+        push_new(&s.b, &s.a, &s.e);
+    }
+    for dev in [&s.a, &s.b] {
+        assert_eq!(
+            epoch_bundles(dev, &s.e),
+            seeded,
+            "an idle cycle published in {}'s view",
+            dev.id8()
+        );
+    }
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v1"));
+}
+
+/// Two envelopes of one path go through git's binary merge (the NUL in the
+/// magic): the newer edit wins, the older one is a sibling, both decrypt.
+#[test]
+fn secret_concurrent_edits_give_a_winner_and_a_sibling() {
+    let mut s = sealed_pair();
+    let (on_a, on_b) = (fake_secret("edit-on-a"), fake_secret("edit-on-b"));
+    write(&s.a, NPMRC, &on_a);
+    write(&s.b, NPMRC, &on_b);
+    // The winner is decided by commit time (1 s resolution).
+    s.a.engine.sync_all().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    s.b.engine.sync_all().unwrap();
+    dance_in(&mut s.a, &mut s.b, &s.e);
+
+    for dev in [&mut s.a, &mut s.b] {
+        assert_eq!(read(dev, NPMRC), on_b, "B's newer edit is not live");
+        let cs = dev.engine.conflicts(SLUG).unwrap();
+        assert_eq!(cs.len(), 1, "{cs:?}");
+        assert_eq!(cs[0].live, Path::new(NPMRC));
+        let (live, sibling) = dev
+            .engine
+            .conflict_sides(SLUG, &cs[0].live, &cs[0].sibling)
+            .unwrap();
+        assert_eq!(live, on_b);
+        assert_eq!(sibling, on_a, "the losing version was lost");
+        assert_sealed(dev, SLUG, NPMRC);
+        assert_sealed(dev, SLUG, &cs[0].sibling);
+        no_markers(dev.root.path());
+    }
+    assert_dir_eq(s.a.root.path(), s.b.root.path());
+    assert_no_plaintext(
+        &[&s.a, &s.b],
+        &s.e,
+        CONTROL,
+        &[marker("edit-on-a"), marker("edit-on-b")],
+    );
+    s.assert_legacy_untouched();
+}
+
+/// A tracked, unchanged file becomes Secret by a new pattern while encryption
+/// is on: the next cycle commits it sealed, and publishing goes on.
+#[test]
+fn secret_a_pattern_added_while_encrypted_reseals_and_keeps_syncing() {
+    let mut s = sealed_pair();
+    assert!(
+        !main_blob(&s.a, SLUG, NOTES).starts_with(MAGIC),
+        "{NOTES} was sealed before it was Secret"
+    );
+    let mut patterns = s.a.engine.sensitive_patterns();
+    patterns.push(NOTES.to_string());
+    s.a.engine.set_sensitive_patterns(patterns).unwrap();
+
+    for (slug, st) in s.a.engine.sync_all().unwrap() {
+        assert!(!matches!(st, RootStatus::Error(_)), "{slug}: {st:?}");
+    }
+    assert_sealed(&s.a, SLUG, NOTES);
+
+    edit_line(&s.a, "CLAUDE.md", 1, "line 1 after the new pattern");
+    dance_in(&mut s.a, &mut s.b, &s.e);
+    assert!(
+        text(&s.b, "CLAUDE.md").contains("line 1 after the new pattern"),
+        "A stopped publishing after the reseal"
+    );
+    assert_sealed(&s.b, SLUG, NOTES);
+    for dev in [&s.a, &s.b] {
+        assert_eq!(read(dev, NOTES), NOTES_TEXT.as_bytes(), "{}", dev.id8());
+    }
+}
+
+/// A wipes again with "Encrypt" and a new password: B drops its key on the
+/// rejoin, the old password no longer unlocks, nothing new is applied while
+/// locked, and the new password brings B back.
+#[test]
+fn secret_a_rewipe_with_a_new_password_relocks_the_peer() {
+    let mut s = sealed_pair();
+    assert!(unlocked(&s.b_key));
+    let old_recipient = epoch_json(&s.a, &s.e)["recipient"].clone();
+    let e2 = enable(&mut s.a, &s.a_key, NEW_PASSWORD);
+    assert_ne!(e2, s.e, "the rewipe reused the epoch");
+    assert_ne!(
+        epoch_json(&s.a, &e2)["recipient"],
+        old_recipient,
+        "the rewipe kept the old key"
+    );
+
+    mirror_cloud(&s.a, &s.b);
+    s.b.engine.sync_all().unwrap();
+    assert_eq!(joined_id(&s.b).as_deref(), Some(&e2["e-".len()..]));
+    assert!(!unlocked(&s.b_key), "B kept the old epoch's key");
+    assert!(
+        s.b.engine.unlock(PASSWORD).is_err(),
+        "the old password unlocked the new epoch"
+    );
+
+    write(&s.a, NPMRC, &fake_secret("npmrc-after-rewipe"));
+    s.a.engine.sync_all().unwrap();
+    push_new(&s.a, &s.b, &e2);
+    s.b.engine.sync_all().unwrap();
+    assert_eq!(
+        read(&s.b, NPMRC),
+        fake_secret("npmrc-v1"),
+        "locked B wrote a new version"
+    );
+
+    s.b.engine.unlock(NEW_PASSWORD).unwrap();
+    assert!(unlocked(&s.b_key), "unlocking left B locked");
+    dance_in(&mut s.a, &mut s.b, &e2);
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-after-rewipe"));
+    assert_no_plaintext(
+        &[&s.a, &s.b],
+        &e2,
+        CONTROL,
+        &[marker("npmrc-v1"), marker("npmrc-after-rewipe")],
+    );
+}
+
+/// A plain wipe after encryption: a format-1 epoch with no recipient, both
+/// Macs join it and keep syncing, and the Secret file is plaintext again.
+#[test]
+fn secret_a_plain_wipe_turns_encryption_off() {
+    let mut s = sealed_pair();
+    s.a.engine.wipe_cloud_data().unwrap();
+    let e2 = the_epoch(&s.a);
+    assert_ne!(e2, s.e, "the wipe reused the epoch");
+    let epoch = epoch_json(&s.a, &e2);
+    assert_eq!(epoch["format"], json!(1), "{epoch}");
+    assert_eq!(epoch["recipient"], Value::Null, "{epoch}");
+    assert!(!unlocked(&s.a_key), "A kept a key for a plain epoch");
+
+    mirror_cloud(&s.a, &s.b);
+    dance_in(&mut s.a, &mut s.b, &e2);
+    write(&s.a, NPMRC, &fake_secret("npmrc-plain-again"));
+    dance_in(&mut s.a, &mut s.b, &e2);
+
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-plain-again"));
+    assert!(!unlocked(&s.b_key), "B kept a key for a plain epoch");
+    let id = &e2["e-".len()..];
+    for dev in [&mut s.a, &mut s.b] {
+        assert_all(dev, &RootStatus::Synced, "after the plain wipe");
+        assert_eq!(joined_id(dev).as_deref(), Some(id), "{}", dev.id8());
+        assert!(rejoin_cleared(dev), "{}", dev.id8());
+        assert_eq!(epoch_dirs(dev), vec![e2.clone()], "{}", dev.id8());
+        assert!(
+            !main_blob(dev, SLUG, NPMRC).starts_with(MAGIC),
+            "{} still seals",
+            dev.id8()
+        );
+    }
+    assert_eq!(
+        markers_in_epoch(&[&s.a, &s.b], &e2, &[marker("npmrc-plain-again")]),
+        vec![marker("npmrc-plain-again")],
+        "the Secret file does not publish as plaintext again"
+    );
+}
+
+/// Restoring an earlier version of a Secret file writes its plaintext, and a
+/// "Keep both" copy is sealed like its source, though `.npmrc.restored` and
+/// `auth.restored.json` match no sensitive pattern themselves.
+#[test]
+fn secret_restore_from_history_writes_plaintext() {
+    let mut s = sealed_pair();
+    write(&s.a, NPMRC, &fake_secret("npmrc-v2"));
+    write(&s.a, AUTH, &fake_secret("auth-v2"));
+    dance_in(&mut s.a, &mut s.b, &s.e);
+
+    let mut copies = Vec::new();
+    for (rel, tag) in [(NPMRC, "npmrc-v1"), (AUTH, "auth-v1")] {
+        let commit = oldest_version(&mut s.a, rel);
+        match s
+            .a
+            .engine
+            .restore_from_history(SLUG, rel, &commit, RestoreChoice::KeepBoth)
+            .unwrap()
+        {
+            RestoreResult::Done { restored, .. } => {
+                assert_eq!(restored.len(), 1, "{rel}: {restored:?}");
+                let to = restored[0].to.clone();
+                assert!(to.contains(".restored"), "{to}");
+                assert_eq!(read(&s.a, &to), fake_secret(tag));
+                copies.push((to, tag));
+            }
+            other => panic!("{rel}: {other:?}"),
+        }
+    }
+    dance_in(&mut s.a, &mut s.b, &s.e);
+    for (to, tag) in &copies {
+        for dev in [&s.a, &s.b] {
+            assert_sealed(dev, SLUG, to);
+            assert_eq!(read(dev, to), fake_secret(tag), "{}", dev.id8());
+        }
+    }
+
+    let commit = oldest_version(&mut s.a, NPMRC);
+    let out =
+        s.a.engine
+            .restore_from_history(SLUG, NPMRC, &commit, RestoreChoice::Replace)
+            .unwrap();
+    assert!(matches!(out, RestoreResult::Done { .. }), "{out:?}");
+    assert_eq!(read(&s.a, NPMRC), fake_secret("npmrc-v1"));
+    dance_in(&mut s.a, &mut s.b, &s.e);
+    assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v1"));
+    assert_no_plaintext(
+        &[&s.a, &s.b],
+        &s.e,
+        CONTROL,
+        &[
+            marker("npmrc-v1"),
+            marker("npmrc-v2"),
+            marker("auth-v1"),
+            marker("auth-v2"),
+        ],
+    );
+    s.assert_legacy_untouched();
 }

@@ -19,6 +19,16 @@ tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Sensitive-file encryption (crypt.rs): an age-style X25519 recipient stanza
+# (ephemeral key, HKDF-SHA256, ChaCha20-Poly1305) and an Argon2id password
+# wrap, built from RustCrypto parts instead of the `age` crate's ~58 packages.
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+getrandom = "0.2.17"
+hkdf = "0.12"
+sha2 = "0.10.9"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+zeroize = "1.9.0"
 
 # The About panel's credits are a plain string in Tauri, so they sit left.
 # AppKit centers them only when the attributed string's paragraph style says so.

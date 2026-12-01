@@ -7,7 +7,8 @@
 //! the root, and a root file is only overwritten when its current bytes and
 //! mode are exactly what the caller expected them to be.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -15,11 +16,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+use crate::crypt::{self, IdentityHandle, Recipient};
 use crate::project::{EntryList, Limits, SensitiveMatcher, Sensitivity, NEVER_REINCLUDE};
 
 /// What happened to one logical entry between two staging commits.
@@ -144,6 +149,283 @@ pub struct StatCache {
     cutoff_ns: i128,
 }
 
+// --- codec ----------------------------------------------------------------
+
+/// Seals Secret files on their way into staging and opens envelopes on their
+/// way out to the live root. Encrypt by pattern (or sticky), decrypt by
+/// content: a path is sealed when the local matcher calls it Secret or its
+/// staged blob already is an envelope; an envelope is recognised by its
+/// magic, never by the matcher. Cheap to clone: clones share the cache.
+#[derive(Clone)]
+pub struct Codec {
+    /// Who new envelopes are sealed to. `None` (encryption off in this
+    /// epoch) never seals, but still opens envelopes it meets.
+    pub recipient: Option<Recipient>,
+    /// The unlocked identity; `None` inside means locked.
+    pub identity: IdentityHandle,
+    /// The user's sensitive patterns.
+    pub matcher: Arc<SensitiveMatcher>,
+    /// The plaintext-hash cache `<staging>/.git/dotlore-codec.json`.
+    cache: Arc<Mutex<PlainCache>>,
+}
+
+/// An envelope this Mac cannot open: no identity is loaded, or the envelope
+/// is sealed to another key. Nothing was written to a live file for these
+/// paths and no envelope was re-sealed. Returned through `anyhow`; find it
+/// with `downcast_ref::<Locked>()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Locked {
+    pub paths: Vec<PathBuf>,
+}
+
+impl std::fmt::Display for Locked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<_> = self.paths.iter().map(|p| p.display().to_string()).collect();
+        write!(
+            f,
+            "encrypted files wait for the password (locked, or sealed to another key): {}",
+            names.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for Locked {}
+
+/// rel → (sha-256 of the plaintext, sha-256 of the staged blob), lowercase
+/// hex. Local and unsynced. An entry only counts while its staged hash
+/// equals the hash of the staged bytes at hand, so one entry serves the
+/// staging worktree and a transaction worktree alike, and a lost or stale
+/// entry only costs an open (or a [`Locked`] while locked).
+struct PlainCache {
+    path: PathBuf,
+    /// `None` until first used.
+    entries: Option<BTreeMap<String, CacheEntry>>,
+    dirty: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+struct CacheEntry {
+    plain: String,
+    staged: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CacheFile {
+    entries: BTreeMap<String, CacheEntry>,
+}
+
+/// The cache file inside the main staging repo's git dir.
+const CODEC_CACHE: &str = "dotlore-codec.json";
+
+impl PlainCache {
+    fn entries(&mut self) -> &mut BTreeMap<String, CacheEntry> {
+        let path = &self.path;
+        self.entries.get_or_insert_with(|| {
+            // A missing or unreadable cache is an empty one.
+            fs::read(path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<CacheFile>(&b).ok())
+                .unwrap_or_default()
+                .entries
+        })
+    }
+
+    fn save(&mut self) -> Result<()> {
+        let Some(entries) = self.entries.as_ref().filter(|_| self.dirty) else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec(&CacheFile {
+            entries: entries.clone(),
+        })?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, bytes)
+            .and_then(|()| fs::rename(&tmp, &self.path))
+            .with_context(|| format!("writing {}", self.path.display()))?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn cache_key(rel: &Path) -> String {
+    rel.to_string_lossy().into_owned()
+}
+
+impl Codec {
+    /// A codec for the staging repo at `staging` (the main staging
+    /// worktree, whose `.git` is a directory: never a transaction worktree).
+    pub fn new(
+        recipient: Option<Recipient>,
+        identity: IdentityHandle,
+        matcher: SensitiveMatcher,
+        staging: &Path,
+    ) -> Codec {
+        Codec {
+            recipient,
+            identity,
+            matcher: Arc::new(matcher),
+            cache: Arc::new(Mutex::new(PlainCache {
+                path: staging.join(".git").join(CODEC_CACHE),
+                entries: None,
+                dirty: false,
+            })),
+        }
+    }
+
+    fn with_cache<T>(&self, f: impl FnOnce(&mut PlainCache) -> T) -> T {
+        f(&mut self.cache.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The plaintext hash the cache holds for `rel` while its staged blob
+    /// hashes to `staged`.
+    fn cached_plain(&self, rel: &Path, staged: &str) -> Option<String> {
+        self.with_cache(|c| {
+            c.entries()
+                .get(&cache_key(rel))
+                .filter(|e| e.staged == staged)
+                .map(|e| e.plain.clone())
+        })
+    }
+
+    fn remember(&self, rel: &Path, plain: String, staged: String) {
+        self.with_cache(|c| {
+            let entry = CacheEntry { plain, staged };
+            if c.entries().insert(cache_key(rel), entry.clone()) != Some(entry) {
+                c.dirty = true;
+            }
+        })
+    }
+
+    fn forget(&self, rel: &Path) {
+        self.with_cache(|c| {
+            if c.entries().remove(&cache_key(rel)).is_some() {
+                c.dirty = true;
+            }
+        })
+    }
+
+    fn save_cache(&self) -> Result<()> {
+        self.with_cache(PlainCache::save)
+    }
+
+    /// Secret by the local matcher, by `rel` itself or, for a "Keep both"
+    /// copy `<stem>.restored[.N]<ext>`, by the source it was restored from.
+    pub fn is_secret(&self, rel: &Path) -> bool {
+        let secret = |p: &Path| self.matcher.classify(p) == Some(Sensitivity::Secret);
+        secret(rel) || restored_sources(rel).iter().any(|p| secret(p))
+    }
+
+    /// Whether new bytes for `rel` are sealed because of its class alone.
+    fn seals(&self, rel: &Path) -> bool {
+        self.recipient.is_some() && self.is_secret(rel)
+    }
+
+    /// Seal `plain` for `rel` and remember the pair. Needs only the
+    /// recipient, never the identity.
+    pub fn seal(&self, rel: &Path, recipient: &Recipient, plain: &[u8]) -> Result<Vec<u8>> {
+        let sealed =
+            crypt::seal(recipient, plain).map_err(|e| anyhow!("sealing {}: {e}", rel.display()))?;
+        self.remember(rel, sha_hex(plain), sha_hex(&sealed));
+        Ok(sealed)
+    }
+
+    /// Open `envelope`. `None` when no identity is loaded or the envelope
+    /// names another key (wrong key = locked); a damaged envelope with this
+    /// key's fingerprint is an error.
+    pub fn open(&self, rel: &Path, envelope: &[u8]) -> Result<Option<Vec<u8>>> {
+        let identity = self.identity.read().unwrap_or_else(|e| e.into_inner());
+        let Some(identity) = identity.as_ref() else {
+            return Ok(None);
+        };
+        let Some(fp) = crypt::envelope_fingerprint(envelope) else {
+            bail!("{} holds a malformed envelope", rel.display());
+        };
+        if fp != crypt::fingerprint(&identity.recipient()) {
+            return Ok(None);
+        }
+        crypt::open(identity, envelope)
+            .map(Some)
+            .map_err(|e| anyhow!("opening {}: {e}", rel.display()))
+    }
+
+    /// Whether the staged envelope `staged` holds `live`'s plaintext: from
+    /// the cache when it knows this blob, else by opening it (and filling
+    /// the cache). `None` when it would have to open it and cannot.
+    fn holds_plain(&self, rel: &Path, staged: &[u8], live: &[u8]) -> Result<Option<bool>> {
+        let staged_hash = sha_hex(staged);
+        if let Some(plain) = self.cached_plain(rel, &staged_hash) {
+            return Ok(Some(plain == sha_hex(live)));
+        }
+        let Some(plain) = self.open(rel, staged)? else {
+            return Ok(None);
+        };
+        self.remember(rel, sha_hex(&plain), staged_hash);
+        Ok(Some(plain == live))
+    }
+
+    /// The plaintext of `state` for a live write: as is unless it is an
+    /// envelope, which is opened, or refused with [`Locked`].
+    fn open_state<'a>(&self, rel: &Path, state: &'a FileState) -> Result<Cow<'a, FileState>> {
+        if !crypt::is_envelope(&state.bytes) {
+            return Ok(Cow::Borrowed(state));
+        }
+        match self.open(rel, &state.bytes)? {
+            Some(bytes) => Ok(Cow::Owned(FileState {
+                bytes,
+                executable: state.executable,
+            })),
+            None => Err(locked(rel)),
+        }
+    }
+}
+
+fn locked(rel: &Path) -> anyhow::Error {
+    Locked {
+        paths: vec![rel.to_path_buf()],
+    }
+    .into()
+}
+
+/// The rels a "Keep both" copy `<stem>.restored[.N]<ext>` may have been
+/// restored from (see [`write_restored_sibling`]). `x.restored.1` is either
+/// copy 1 of `x` or the first copy of `x.1`, so both are returned.
+fn restored_sources(rel: &Path) -> Vec<PathBuf> {
+    let Some(name) = rel.file_name().and_then(OsStr::to_str) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (at, _) in name.match_indices(".restored") {
+        let (stem, rest) = (&name[..at], &name[at + ".restored".len()..]);
+        if stem.is_empty() {
+            continue;
+        }
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let ext = |s: &str| !s.is_empty() && !s.contains('.');
+        let mut add = |source: String| out.push(rel.with_file_name(source));
+        match rest.strip_prefix('.') {
+            None if rest.is_empty() => add(stem.to_string()),
+            None => {}
+            Some(tail) => match tail.split_once('.') {
+                None if digits(tail) => {
+                    add(stem.to_string());
+                    add(format!("{stem}.{tail}"));
+                }
+                None if ext(tail) => add(format!("{stem}.{tail}")),
+                None => {}
+                Some((n, e)) if digits(n) && ext(e) => add(format!("{stem}.{e}")),
+                Some(_) => {}
+            },
+        }
+    }
+    out
+}
+
 /// Copy a tracked root into its staging worktree, scoped by `entries` and
 /// filtered by `ignore_text` (gitignore syntax; the caller reads
 /// `<staging>/.dotloreignore` or passes a default). Files `guard` blocks are
@@ -158,7 +440,34 @@ pub fn root_to_staging(
     limits: Limits,
     guard: Option<&ReincludeGuard>,
 ) -> Result<MirrorReport> {
-    mirror_root(root, staging, entries, ignore_text, limits, guard, None)
+    root_to_staging_codec(root, staging, entries, ignore_text, limits, guard, None)
+}
+
+/// [`root_to_staging`] through `codec` (see [`Codec`]): Secret or sticky
+/// files are staged as envelopes, an unchanged plaintext keeps its staged
+/// envelope, and staged plaintext of a Secret path is resealed once, opaque
+/// paths included. A staged envelope it would have to open while locked is
+/// left alone, and the pass then fails with [`Locked`] naming every such
+/// path. `None` is exactly [`root_to_staging`].
+pub fn root_to_staging_codec(
+    root: &Path,
+    staging: &Path,
+    entries: &EntryList,
+    ignore_text: &str,
+    limits: Limits,
+    guard: Option<&ReincludeGuard>,
+    codec: Option<&Codec>,
+) -> Result<MirrorReport> {
+    mirror_root(
+        root,
+        staging,
+        entries,
+        ignore_text,
+        limits,
+        guard,
+        None,
+        codec,
+    )
 }
 
 /// [`root_to_staging`] that skips reading a file pair whose live and staging
@@ -172,6 +481,31 @@ pub fn root_to_staging_cached(
     limits: Limits,
     guard: Option<&ReincludeGuard>,
     cache: &mut StatCache,
+) -> Result<MirrorReport> {
+    root_to_staging_codec_cached(
+        root,
+        staging,
+        entries,
+        ignore_text,
+        limits,
+        guard,
+        cache,
+        None,
+    )
+}
+
+/// [`root_to_staging_codec`] with the stat cache of
+/// [`root_to_staging_cached`]. A stat-cache hit on a Secret path whose
+/// staged blob is still plaintext is ignored, so the reseal is not skipped.
+pub fn root_to_staging_codec_cached(
+    root: &Path,
+    staging: &Path,
+    entries: &EntryList,
+    ignore_text: &str,
+    limits: Limits,
+    guard: Option<&ReincludeGuard>,
+    cache: &mut StatCache,
+    codec: Option<&Codec>,
 ) -> Result<MirrorReport> {
     // A clock before 1970 or 2 s after it records nothing.
     cache.cutoff_ns = SystemTime::now()
@@ -187,6 +521,7 @@ pub fn root_to_staging_cached(
         limits,
         guard,
         Some(cache),
+        codec,
     )
 }
 
@@ -198,6 +533,7 @@ fn mirror_root(
     limits: Limits,
     guard: Option<&ReincludeGuard>,
     mut cache: Option<&mut StatCache>,
+    codec: Option<&Codec>,
 ) -> Result<MirrorReport> {
     let md = fs::symlink_metadata(root)
         .with_context(|| format!("tracked root {} is unreadable", root.display()))?;
@@ -241,13 +577,17 @@ fn mirror_root(
     fs::create_dir_all(staging)?;
     let keep: HashSet<&Path> = want.keys().map(PathBuf::as_path).collect();
     report.changed = delete_stale(staging, Path::new(""), &keep, &opaque, entries)?;
+    let mut locked = Vec::new();
     for (rel, &(_, walked)) in &want {
         // `delete_stale` ran above with `keep` built from `want`, which holds
         // `rel`, so a skipped entry keeps whatever staging already has.
         let dst = staging.join(rel);
-        let copied = match cache.as_deref_mut() {
-            Some(cache) => copy_if_changed_cached(root, rel, &dst, walked, Some(cache))?,
-            None => copy_if_changed(root, rel, &dst)?,
+        let copied = match (codec, cache.as_deref_mut()) {
+            (Some(codec), cache) => {
+                copy_if_changed_codec(root, rel, &dst, walked, cache, codec, &mut locked)?
+            }
+            (None, Some(cache)) => copy_if_changed_cached(root, rel, &dst, walked, Some(cache))?,
+            (None, None) => copy_if_changed(root, rel, &dst)?,
         };
         match copied {
             Some(changed) => report.changed |= changed,
@@ -258,7 +598,54 @@ fn mirror_root(
     if let Some(cache) = cache {
         cache.entries.retain(|rel, _| want.contains_key(rel));
     }
+    if let Some(codec) = codec {
+        // Opaque paths are never read from the root, but their staged
+        // plaintext of a Secret path is resealed all the same.
+        if codec.recipient.is_some() {
+            for rel in &opaque {
+                report.changed |= reseal_staged(staging, rel, entries, codec)?;
+            }
+        }
+        codec.save_cache()?;
+        if !locked.is_empty() {
+            locked.sort();
+            return Err(Locked { paths: locked }.into());
+        }
+    }
     Ok(report)
+}
+
+/// Seal, in place, every staged plaintext file at or under the opaque `rel`
+/// that `codec` classes Secret. Never follows a symlink, never touches a
+/// staging-private name. Returns whether anything was sealed.
+fn reseal_staged(staging: &Path, rel: &Path, entries: &EntryList, codec: &Codec) -> Result<bool> {
+    let Some(recipient) = codec.recipient.as_ref() else {
+        return Ok(false);
+    };
+    if protected(rel) {
+        return Ok(false);
+    }
+    let path = staging.join(rel);
+    let Ok(md) = fs::symlink_metadata(&path) else {
+        return Ok(false);
+    };
+    if md.is_dir() {
+        let mut changed = false;
+        for entry in fs::read_dir(&path).with_context(|| format!("reading {}", path.display()))? {
+            changed |= reseal_staged(staging, &rel.join(entry?.file_name()), entries, codec)?;
+        }
+        return Ok(changed);
+    }
+    if !md.is_file() || !entries.contains_rel(rel) || !codec.is_secret(rel) {
+        return Ok(false);
+    }
+    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    if crypt::is_envelope(&bytes) {
+        return Ok(false);
+    }
+    let sealed = codec.seal(rel, recipient, &bytes)?;
+    fs::write(&path, sealed).with_context(|| format!("writing {}", path.display()))?;
+    Ok(true)
 }
 
 /// Apply staging changes back to the live root.
@@ -279,6 +666,22 @@ pub fn apply_to_root(
     changes: &[(Status, PathBuf)],
     snap: &Snapshot,
     trash: &Path,
+) -> Result<Vec<PathBuf>> {
+    apply_to_root_codec(staging, root, changes, snap, trash, None)
+}
+
+/// [`apply_to_root`] through `codec`: a staged envelope is opened and its
+/// plaintext written, and the codec cache learns the pair (saved before the
+/// live write). One this Mac cannot open fails the call with [`Locked`]
+/// before anything for that path is kept in the trash or written. `snap`
+/// holds plaintext expectations. `None` is exactly [`apply_to_root`].
+pub fn apply_to_root_codec(
+    staging: &Path,
+    root: &Path,
+    changes: &[(Status, PathBuf)],
+    snap: &Snapshot,
+    trash: &Path,
+    codec: Option<&Codec>,
 ) -> Result<Vec<PathBuf>> {
     let mut skipped = Vec::new();
     for (status, rel) in changes {
@@ -327,10 +730,21 @@ pub fn apply_to_root(
                 // root half-applied and re-fail on every retry.
                 match fs::symlink_metadata(&src) {
                     Ok(md) if md.file_type().is_file() => {
+                        let plain = match codec {
+                            Some(codec) => Some(open_staged(codec, rel, &src)?),
+                            None => None,
+                        };
                         if let Some(old) = &current {
                             keep_in_trash(trash, rel, old)?;
                         }
-                        write_atomic(&src, &target)?
+                        match plain {
+                            Some(bytes) => write_atomic_bytes(
+                                &bytes,
+                                is_exec(md.permissions().mode()),
+                                &target,
+                            )?,
+                            None => write_atomic(&src, &target)?,
+                        }
                     }
                     _ => skipped.push(rel.clone()),
                 }
@@ -350,6 +764,20 @@ pub fn apply_to_root(
         }
     }
     Ok(skipped)
+}
+
+/// The bytes to write live for the staged regular file `src`: as is, or the
+/// plaintext of an envelope, whose pair the codec cache learns and saves
+/// first. An envelope this Mac cannot open is a [`Locked`] error.
+fn open_staged(codec: &Codec, rel: &Path, src: &Path) -> Result<Vec<u8>> {
+    let staged = fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+    if !crypt::is_envelope(&staged) {
+        return Ok(staged);
+    }
+    let plain = codec.open(rel, &staged)?.ok_or_else(|| locked(rel))?;
+    codec.remember(rel, sha_hex(&plain), sha_hex(&staged));
+    codec.save_cache()?;
+    Ok(plain)
 }
 
 /// Copy the live bytes about to be deleted or overwritten to `<trash>/<rel>`.
@@ -421,6 +849,7 @@ pub(crate) enum Restored {
 /// [`restore_state_to_root`]. Trash copies are 0600/0700, so only their exec
 /// bit carries over: a new file gets the same 0644/0755 a sync-created one
 /// would.
+#[cfg(test)]
 pub(crate) fn restore_to_root(
     root: &Path,
     rel: &Path,
@@ -428,8 +857,21 @@ pub(crate) fn restore_to_root(
     displaced: &Path,
     on_existing: OnExisting,
 ) -> Result<Restored> {
+    restore_to_root_codec(root, rel, src, displaced, on_existing, None)
+}
+
+/// [`restore_to_root`] that opens an envelope source through `codec` (see
+/// [`restore_state_to_root_codec`]).
+pub(crate) fn restore_to_root_codec(
+    root: &Path,
+    rel: &Path,
+    src: &Path,
+    displaced: &Path,
+    on_existing: OnExisting,
+    codec: Option<&Codec>,
+) -> Result<Restored> {
     let state = read_restore_source(src)?;
-    restore_state_to_root(root, rel, &state, displaced, on_existing)
+    restore_state_to_root_codec(root, rel, &state, displaced, on_existing, codec)
 }
 
 /// Restore `state` into the live root at `rel`, on the user's request.
@@ -444,6 +886,7 @@ pub(crate) fn restore_to_root(
 /// never lost: `Ask` writes nothing, `Replace` first keeps it in `displaced`
 /// (see [`keep_in_trash`]; a failed copy aborts before the live file is
 /// touched), and `KeepBoth` writes a new `.restored` sibling instead.
+#[cfg(test)]
 pub(crate) fn restore_state_to_root(
     root: &Path,
     rel: &Path,
@@ -451,6 +894,23 @@ pub(crate) fn restore_state_to_root(
     displaced: &Path,
     on_existing: OnExisting,
 ) -> Result<Restored> {
+    restore_state_to_root_codec(root, rel, state, displaced, on_existing, None)
+}
+
+/// [`restore_state_to_root`] of the plaintext of `state`: an envelope is
+/// opened through `codec` before any check or write, and one this Mac
+/// cannot open is a [`Locked`] error with nothing written. The codec cache
+/// is not touched: the restored bytes are not the staged blob.
+pub(crate) fn restore_state_to_root_codec(
+    root: &Path,
+    rel: &Path,
+    state: &FileState,
+    displaced: &Path,
+    on_existing: OnExisting,
+    codec: Option<&Codec>,
+) -> Result<Restored> {
+    let state = open_restore_state(codec, rel, state)?;
+    let state = state.as_ref();
     let current = match restore_check_state(root, rel, state)? {
         Check::Done(out) => return Ok(out),
         Check::Missing => {
@@ -470,11 +930,20 @@ pub(crate) fn restore_state_to_root(
     }
 }
 
-/// What [`restore_to_root`] with `OnExisting::Ask` would return, writing
-/// nothing: `Written(rel)` here means "would be written". Lets a batch
-/// restore find every `Exists` before it writes a single file.
-pub(crate) fn restore_preview(root: &Path, rel: &Path, src: &Path) -> Result<Restored> {
-    Ok(match restore_check(root, rel, src)? {
+/// What [`restore_to_root_codec`] with `OnExisting::Ask` would return,
+/// writing nothing: `Written(rel)` here means "would be written". Lets a
+/// batch restore find every `Exists` before it writes a single file. An
+/// envelope source is compared as its plaintext (see
+/// [`restore_state_to_root_codec`]).
+pub(crate) fn restore_preview_codec(
+    root: &Path,
+    rel: &Path,
+    src: &Path,
+    codec: Option<&Codec>,
+) -> Result<Restored> {
+    let state = read_restore_source(src)?;
+    let state = open_restore_state(codec, rel, &state)?;
+    Ok(match restore_check_state(root, rel, state.as_ref())? {
         Check::Done(out) => out,
         Check::Missing => Restored::Written(rel.to_path_buf()),
         Check::Differs { .. } => Restored::Exists,
@@ -503,9 +972,17 @@ fn read_restore_source(src: &Path) -> Result<FileState> {
     })
 }
 
-/// Every guard of [`restore_to_root`], none of its writes.
-fn restore_check(root: &Path, rel: &Path, src: &Path) -> Result<Check> {
-    restore_check_state(root, rel, &read_restore_source(src)?)
+/// `state` as a restore writes it: opened through `codec` when it is an
+/// envelope; as is otherwise (the live writers refuse an envelope).
+fn open_restore_state<'a>(
+    codec: Option<&Codec>,
+    rel: &Path,
+    state: &'a FileState,
+) -> Result<Cow<'a, FileState>> {
+    match codec {
+        Some(codec) => codec.open_state(rel, state),
+        None => Ok(Cow::Borrowed(state)),
+    }
 }
 
 /// Every guard of [`restore_state_to_root`], none of its writes.
@@ -530,8 +1007,10 @@ fn restore_check_state(root: &Path, rel: &Path, state: &FileState) -> Result<Che
 
 /// Write `state` to a new `<stem>.restored.<ext>`, `<stem>.restored.1.<ext>`,
 /// ... next to `rel`, never touching `rel` itself. `create_new` (`O_EXCL`)
-/// treats any existing name, a planted symlink included, as taken.
+/// treats any existing name, a planted symlink included, as taken. Refuses
+/// envelope bytes, like [`write_atomic_bytes`].
 fn write_restored_sibling(root: &Path, rel: &Path, state: &FileState) -> Result<Restored> {
+    refuse_envelope(&state.bytes, &root.join(rel))?;
     let name = Path::new(rel.file_name().unwrap_or_default());
     let stem = name.file_stem().unwrap_or_default().to_string_lossy();
     let ext = name
@@ -923,6 +1402,106 @@ fn copy_if_changed_cached(
     fs::write(dst, &bytes).with_context(|| format!("writing {}", dst.display()))?;
     fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
     Ok(Some(true))
+}
+
+/// [`copy_if_changed_cached`] through `codec`. Compared by plaintext: a
+/// staged envelope holding the live bytes is kept (cache hit, or opened on a
+/// miss); one this Mac cannot open is left alone and `rel` pushed to
+/// `locked`. New bytes are sealed when `rel` is Secret or its staged blob was
+/// an envelope (sticky), and a Secret path's staged plaintext is resealed
+/// even when it equals the live file. A stat-cache hit is ignored for such a
+/// path, so the reseal is never skipped. A path that is neither Secret nor
+/// staged as an envelope compares and copies exactly as without a codec.
+fn copy_if_changed_codec(
+    root: &Path,
+    rel: &Path,
+    dst: &Path,
+    walked: Option<StatKey>,
+    mut cache: Option<&mut StatCache>,
+    codec: &Codec,
+    locked: &mut Vec<PathBuf>,
+) -> Result<Option<bool>> {
+    let reseal = codec.seals(rel);
+    if let Some(cache) = cache.as_deref_mut() {
+        if let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) {
+            if l == walked
+                && fs::symlink_metadata(dst).is_ok_and(|d| d.is_file() && StatKey::of(&d) == s)
+                && (!reseal || staged_is_envelope(dst))
+            {
+                return Ok(Some(false));
+            }
+        }
+        cache.entries.remove(rel);
+    }
+    // The same from-root, no-follow read as `copy_if_changed_cached`.
+    let mut src = match open_chain(root, rel, false) {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+    let md = src.metadata()?;
+    if !md.is_file() {
+        return Ok(None);
+    }
+    let live = StatKey::of(&md);
+    let executable = is_exec(md.permissions().mode());
+    let mut bytes = Vec::new();
+    src.read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", root.join(rel).display()))?;
+
+    let mut sticky = false;
+    match fs::symlink_metadata(dst) {
+        Ok(dmd) if dmd.is_file() => {
+            let same_mode = is_exec(dmd.permissions().mode()) == executable;
+            let staged = fs::read(dst)?;
+            if crypt::is_envelope(&staged) {
+                sticky = true;
+                match codec.holds_plain(rel, &staged, &bytes)? {
+                    None => {
+                        locked.push(rel.to_path_buf());
+                        return Ok(Some(false));
+                    }
+                    Some(true) if same_mode => {
+                        record(cache, rel, live, &dmd);
+                        return Ok(Some(false));
+                    }
+                    // Only the exec bit moved: no new envelope for it.
+                    Some(true) => {
+                        fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
+                        return Ok(Some(true));
+                    }
+                    Some(false) => {}
+                }
+            } else if same_mode && staged == bytes && !reseal {
+                record(cache, rel, live, &dmd);
+                return Ok(Some(false));
+            }
+        }
+        Ok(dmd) if dmd.is_dir() => fs::remove_dir_all(dst)?,
+        Ok(_) => fs::remove_file(dst)?,
+        Err(_) => {}
+    }
+    let out = match codec.recipient.as_ref() {
+        Some(recipient) if reseal || sticky => codec.seal(rel, recipient, &bytes)?,
+        _ => {
+            codec.forget(rel);
+            bytes
+        }
+    };
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dst, &out).with_context(|| format!("writing {}", dst.display()))?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
+    Ok(Some(true))
+}
+
+/// Whether the regular file `path` starts with the envelope magic. Reads
+/// only the magic's length.
+fn staged_is_envelope(path: &Path) -> bool {
+    let mut head = [0u8; crypt::MAGIC.len()];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok_and(|()| crypt::is_envelope(&head))
 }
 
 /// Remember that `rel`'s live file at `live` matched its staging copy at
@@ -1378,8 +1957,11 @@ fn write_atomic(src: &Path, dst: &Path) -> Result<()> {
 
 /// Write `bytes` to `dst` atomically: a private temp file beside it, synced,
 /// then renamed over it. An existing regular `dst` keeps its permissions;
-/// only the exec bit follows `executable` (see [`mode_like`]).
+/// only the exec bit follows `executable` (see [`mode_like`]). Bytes that
+/// start with the envelope magic are refused before anything is created: a
+/// ciphertext never lands in a live file.
 fn write_atomic_bytes(bytes: &[u8], executable: bool, dst: &Path) -> Result<()> {
+    refuse_envelope(bytes, dst)?;
     let mode = mode_like(dst, executable);
 
     let dir = dst
@@ -1424,6 +2006,14 @@ fn write_atomic_bytes(bytes: &[u8], executable: bool, dst: &Path) -> Result<()> 
         let _ = fs::remove_file(&tmp);
     }
     res.with_context(|| format!("writing {}", dst.display()))
+}
+
+/// The fail-closed guard of every live writer.
+fn refuse_envelope(bytes: &[u8], dst: &Path) -> Result<()> {
+    if crypt::is_envelope(bytes) {
+        bail!("refusing to write encrypted bytes to {}", dst.display());
+    }
+    Ok(())
 }
 
 // --- shared ---------------------------------------------------------------
@@ -2356,6 +2946,7 @@ mod tests {
             Limits::default(),
             None,
             Some(cache),
+            None,
         )
         .unwrap()
     }
@@ -3823,5 +4414,304 @@ mod tests {
         assert_eq!(files(&outside), vec!["keep.md".to_string()]);
         assert!(!root.join(".dotloreproject").exists());
         assert!(!displaced.exists());
+    }
+
+    /// A ciphertext must never land in a live file: both live writers refuse
+    /// bytes that start with the envelope magic, and leave nothing behind.
+    #[test]
+    fn live_writers_refuse_envelope_bytes() {
+        let td = TempDir::new().unwrap();
+        let mut bytes = crate::crypt::MAGIC.to_vec();
+        bytes.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7]);
+
+        let dst = td.path().join("auth.json");
+        assert!(write_atomic_bytes(&bytes, false, &dst).is_err());
+
+        let state = FileState {
+            bytes,
+            executable: false,
+        };
+        let out = write_restored_sibling(td.path(), Path::new("auth.json"), &state);
+        assert!(!matches!(out, Ok(Restored::Written(_))), "{out:?}");
+
+        assert_eq!(files(td.path()), Vec::<String>::new());
+    }
+
+    /// A codec sealing to a fresh unlocked identity with the builtin Secret
+    /// patterns; its cache lives in `<staging>/.git`.
+    fn codec_for(staging: &Path) -> (Codec, crypt::Identity) {
+        fs::create_dir_all(staging.join(".git")).unwrap();
+        let id = crypt::generate().unwrap();
+        let handle = Arc::new(std::sync::RwLock::new(Some(id.clone())));
+        let codec = Codec::new(
+            Some(id.recipient()),
+            handle,
+            SensitiveMatcher::default_secret(),
+            staging,
+        );
+        (codec, id)
+    }
+
+    /// A fresh codec (empty in-memory cache) over the same staging and key,
+    /// with `identity` loaded and `matcher` as the user's patterns.
+    fn codec_like(
+        codec: &Codec,
+        staging: &Path,
+        identity: Option<crypt::Identity>,
+        matcher: SensitiveMatcher,
+    ) -> Codec {
+        let handle = Arc::new(std::sync::RwLock::new(identity));
+        Codec::new(codec.recipient, handle, matcher, staging)
+    }
+
+    fn codec_pass(
+        root: &Path,
+        staging: &Path,
+        keys: &[&str],
+        codec: &Codec,
+    ) -> Result<MirrorReport> {
+        root_to_staging_codec(
+            root,
+            staging,
+            &tracked(keys),
+            "",
+            Limits::default(),
+            None,
+            Some(codec),
+        )
+    }
+
+    fn opened(id: &crypt::Identity, path: &Path) -> Vec<u8> {
+        crypt::open(id, &fs::read(path).unwrap()).unwrap()
+    }
+
+    fn locked_paths(err: &anyhow::Error) -> Vec<PathBuf> {
+        err.downcast_ref::<Locked>()
+            .unwrap_or_else(|| panic!("not a Locked error: {err:#}"))
+            .paths
+            .clone()
+    }
+
+    /// Secret files are staged sealed, others as is; a staged envelope stays
+    /// sealed when the matcher no longer calls it Secret (sticky); with no
+    /// recipient nothing is sealed.
+    #[test]
+    fn codec_seals_secret_files_and_keeps_staged_envelopes_sealed() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, id) = codec_for(&staging);
+        let keys = [".netrc", "notes.md"];
+        put(&root.join(".netrc"), "TOKEN=1");
+        put(&root.join("notes.md"), "hi");
+
+        assert!(codec_pass(&root, &staging, &keys, &codec).unwrap().changed);
+        assert!(crypt::is_envelope(
+            &fs::read(staging.join(".netrc")).unwrap()
+        ));
+        assert_eq!(opened(&id, &staging.join(".netrc")), b"TOKEN=1");
+        assert_eq!(fs::read(staging.join("notes.md")).unwrap(), b"hi");
+
+        let unmatched = codec_like(
+            &codec,
+            &staging,
+            Some(id.clone()),
+            SensitiveMatcher::new(&[]).unwrap(),
+        );
+        put(&root.join(".netrc"), "TOKEN=2");
+        assert!(
+            codec_pass(&root, &staging, &keys, &unmatched)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(opened(&id, &staging.join(".netrc")), b"TOKEN=2");
+
+        let mut plain = codec_like(
+            &codec,
+            &staging,
+            Some(id),
+            SensitiveMatcher::default_secret(),
+        );
+        plain.recipient = None;
+        put(&root.join(".netrc"), "TOKEN=3");
+        assert!(codec_pass(&root, &staging, &keys, &plain).unwrap().changed);
+        assert_eq!(fs::read(staging.join(".netrc")).unwrap(), b"TOKEN=3");
+    }
+
+    /// Unchanged plaintext never produces a new envelope: a cache hit keeps
+    /// it, a cache miss opens and compares. A miss while locked or under
+    /// another key is `Locked` and leaves staging alone; an edit while
+    /// locked is still captured when the cache knows the staged blob.
+    #[test]
+    fn codec_keeps_the_staged_envelope_for_unchanged_plaintext() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, id) = codec_for(&staging);
+        let cache_file = staging.join(".git").join(CODEC_CACHE);
+        let keys = [".netrc"];
+        put(&root.join(".netrc"), "A");
+        codec_pass(&root, &staging, &keys, &codec).unwrap();
+        let sealed = fs::read(staging.join(".netrc")).unwrap();
+
+        assert!(!codec_pass(&root, &staging, &keys, &codec).unwrap().changed);
+        assert_eq!(fs::read(staging.join(".netrc")).unwrap(), sealed);
+
+        fs::remove_file(&cache_file).unwrap();
+        let fresh = codec_like(
+            &codec,
+            &staging,
+            Some(id.clone()),
+            SensitiveMatcher::default_secret(),
+        );
+        assert!(!codec_pass(&root, &staging, &keys, &fresh).unwrap().changed);
+        assert_eq!(fs::read(staging.join(".netrc")).unwrap(), sealed);
+        assert!(cache_file.exists());
+
+        let other = crypt::generate().unwrap();
+        fs::remove_file(&cache_file).unwrap();
+        for identity in [None, Some(other)] {
+            let cold = codec_like(
+                &codec,
+                &staging,
+                identity,
+                SensitiveMatcher::default_secret(),
+            );
+            let err = codec_pass(&root, &staging, &keys, &cold).unwrap_err();
+            assert_eq!(locked_paths(&err), [PathBuf::from(".netrc")]);
+            assert_eq!(fs::read(staging.join(".netrc")).unwrap(), sealed);
+        }
+
+        *codec.identity.write().unwrap() = None;
+        put(&root.join(".netrc"), "B");
+        assert!(codec_pass(&root, &staging, &keys, &codec).unwrap().changed);
+        assert_eq!(opened(&id, &staging.join(".netrc")), b"B");
+    }
+
+    /// A Secret path's staged plaintext is sealed from the staged bytes even
+    /// when live equals staged behind a stat-cache hit (a "Keep both" copy,
+    /// Secret by its source) or the live file is never read (over the size
+    /// limit); the next pass changes nothing.
+    #[test]
+    fn codec_reseals_staged_plaintext_of_secret_paths() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, id) = codec_for(&staging);
+        let entries = tracked(&["auth.restored.json", ".npmrc"]);
+        put(&root.join("auth.restored.json"), "same");
+        put(&staging.join("auth.restored.json"), "same");
+        put(&root.join(".npmrc"), "much longer than the limit");
+        put(&staging.join(".npmrc"), "old");
+        let mut cache = warm_cache();
+        cache.plant(&root, &staging, Path::new("auth.restored.json"));
+
+        let run = |cache: &mut StatCache| {
+            root_to_staging_codec_cached(
+                &root,
+                &staging,
+                &entries,
+                "",
+                tiny_limits(8),
+                None,
+                cache,
+                Some(&codec),
+            )
+            .unwrap()
+        };
+        assert!(run(&mut cache).changed);
+        assert_eq!(opened(&id, &staging.join("auth.restored.json")), b"same");
+        assert_eq!(opened(&id, &staging.join(".npmrc")), b"old");
+
+        let snapshot = || {
+            (
+                fs::read(staging.join("auth.restored.json")).unwrap(),
+                fs::read(staging.join(".npmrc")).unwrap(),
+            )
+        };
+        let before = snapshot();
+        assert!(!run(&mut cache).changed);
+        assert_eq!(snapshot(), before);
+    }
+
+    /// Apply and restore write the plaintext of an envelope, and the apply
+    /// teaches the cache the pair; locked, they fail with `Locked` and write
+    /// nothing to the live root or the trash.
+    #[test]
+    fn codec_apply_and_restore_write_plaintext_or_nothing_when_locked() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let tx = td.path().join("tx");
+        let trash = td.path().join("trash");
+        let (codec, id) = codec_for(&staging);
+        let rec = id.recipient();
+        let rel = PathBuf::from(".netrc");
+        put(&tx.join(&rel), "");
+        fs::write(tx.join(&rel), crypt::seal(&rec, b"NEW").unwrap()).unwrap();
+        put(&root.join(&rel), "OLD");
+        let mut snap = Snapshot::new();
+        snap.insert(
+            rel.clone(),
+            Some(FileState {
+                bytes: b"OLD".to_vec(),
+                executable: false,
+            }),
+        );
+        let changes = [(Status::Modified, rel.clone())];
+        let locked_codec = codec_like(&codec, &staging, None, SensitiveMatcher::default_secret());
+
+        let err = apply_to_root_codec(&tx, &root, &changes, &snap, &trash, Some(&locked_codec))
+            .unwrap_err();
+        assert_eq!(locked_paths(&err), [rel.clone()]);
+        assert_eq!(fs::read(root.join(&rel)).unwrap(), b"OLD");
+        assert!(!trash.exists());
+
+        let left = apply_to_root_codec(&tx, &root, &changes, &snap, &trash, Some(&codec)).unwrap();
+        assert!(left.is_empty());
+        assert_eq!(fs::read(root.join(&rel)).unwrap(), b"NEW");
+        assert_eq!(fs::read(trash.join(&rel)).unwrap(), b"OLD");
+        // The saved cache knows the applied envelope: a locked capture of
+        // the unchanged live file keeps it.
+        let fresh_locked = codec_like(&codec, &staging, None, SensitiveMatcher::default_secret());
+        let staged = fs::read(tx.join(&rel)).unwrap();
+        assert!(
+            !codec_pass(&root, &tx, &[".netrc"], &fresh_locked)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(fs::read(tx.join(&rel)).unwrap(), staged);
+
+        let hist = FileState {
+            bytes: crypt::seal(&rec, b"HIST").unwrap(),
+            executable: false,
+        };
+        let displaced = td.path().join("displaced");
+        let restore = |codec: &Codec| {
+            restore_state_to_root_codec(
+                &root,
+                &rel,
+                &hist,
+                &displaced,
+                OnExisting::Replace,
+                Some(codec),
+            )
+        };
+        let err = restore(&locked_codec).unwrap_err();
+        assert_eq!(locked_paths(&err), [rel.clone()]);
+        assert_eq!(fs::read(root.join(&rel)).unwrap(), b"NEW");
+        assert!(!displaced.exists());
+
+        assert_eq!(restore(&codec).unwrap(), Restored::Written(rel.clone()));
+        assert_eq!(fs::read(root.join(&rel)).unwrap(), b"HIST");
+    }
+
+    #[test]
+    fn restored_copies_map_back_to_their_sources() {
+        let srcs = |rel: &str| restored_sources(Path::new(rel));
+        assert_eq!(srcs(".npmrc.restored"), [PathBuf::from(".npmrc")]);
+        assert_eq!(srcs("a/auth.restored.json"), [PathBuf::from("a/auth.json")]);
+        assert_eq!(srcs("auth.restored.2.json"), [PathBuf::from("auth.json")]);
+        assert_eq!(
+            srcs("id_rsa.restored.1"),
+            [PathBuf::from("id_rsa"), PathBuf::from("id_rsa.1")]
+        );
+        assert!(srcs("notes.md").is_empty());
     }
 }

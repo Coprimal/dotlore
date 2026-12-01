@@ -30,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::crypt;
 use crate::git::Git;
 use crate::project::{self, EntryList};
 use crate::repo::{self, Transaction, Winner};
@@ -137,9 +138,26 @@ pub fn list(git: &Git) -> Result<Vec<Conflict>> {
 /// same stem, same extension — are dropped, so resolving `settings.json`
 /// cannot delete a sibling of `settings.md` or of `sub/settings.json`.
 /// `main` is untouched; the transaction finalizes it after guarded apply.
+///
+/// With the transaction's codec sealing (a recipient is set), `content` is
+/// committed sealed when `live` is Secret or its staged blob already is an
+/// envelope (sticky), unless `content` is an envelope itself.
 pub fn resolve(tx: &Transaction, live: &Path, siblings: &[PathBuf], content: &[u8]) -> Result<()> {
     let live_spec = pathspec(live)?;
-    write_regular(&tx.worktree.join(live), content)?;
+    let path = tx.worktree.join(live);
+    let sealed = match tx.codec() {
+        Some(codec) => match codec.recipient.as_ref() {
+            Some(recipient)
+                if !crypt::is_envelope(content)
+                    && (codec.is_secret(live) || staged_envelope(&path)) =>
+            {
+                Some(codec.seal(live, recipient, content)?)
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    write_regular(&path, sealed.as_deref().unwrap_or(content))?;
     for sibling in siblings {
         match parse_sibling(sibling) {
             Some(c) if c.live == live => {}
@@ -158,6 +176,13 @@ pub fn resolve(tx: &Transaction, live: &Path, siblings: &[PathBuf], content: &[u
     tx.git
         .ok(&["commit", "-m", &format!("resolve {}", live.display())])?;
     Ok(())
+}
+
+/// Whether the regular file at `path` (a transaction worktree's staged
+/// copy) is an envelope. A symlink or a missing file is not.
+fn staged_envelope(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|md| md.is_file())
+        && fs::read(path).is_ok_and(|b| crypt::is_envelope(&b))
 }
 
 // --- presence: delete vs re-add -------------------------------------------
@@ -1561,6 +1586,47 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// With a sealing codec, the chosen text of a Secret path is committed
+    /// sealed, so is a non-Secret path whose staged blob is an envelope
+    /// (sticky), and an envelope handed in is committed as it is.
+    #[test]
+    fn resolve_seals_a_secret_path_once() {
+        let home = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let mut repo =
+            Repo::init(home.path(), "proj-claude", root.path(), "Mac A Pro", ID_A).unwrap();
+        let id = crypt::generate().unwrap();
+        let staging = repo.staging.clone();
+        repo.set_codec(crate::mirror::Codec::new(
+            Some(id.recipient()),
+            std::sync::Arc::new(std::sync::RwLock::new(Some(id.clone()))),
+            crate::project::SensitiveMatcher::default_secret(),
+            &staging,
+        ));
+        let sealed = |plain: &[u8]| crypt::seal(&id.recipient(), plain).unwrap();
+        write(&repo.staging, ".npmrc", &sealed(b"TOKEN=base\n"));
+        write(&repo.staging, "notes.md", &sealed(b"sticky\n"));
+        repo.git.ok(&["add", "-A"]).unwrap();
+        repo.git.ok(&["commit", "-m", "seed"]).unwrap();
+
+        let tx = repo.begin_tx(PK, "HEAD", resolve_index).unwrap();
+        let head = |rel: &str| raw(&tx.git, &["cat-file", "blob", &format!("HEAD:{rel}")]).unwrap();
+
+        resolve(&tx, Path::new(".npmrc"), &[], b"TOKEN=chosen\n").unwrap();
+        let blob = head(".npmrc");
+        assert!(crypt::is_envelope(&blob));
+        assert_eq!(crypt::open(&id, &blob).unwrap(), b"TOKEN=chosen\n");
+
+        let envelope = sealed(b"TOKEN=other\n");
+        resolve(&tx, Path::new(".npmrc"), &[], &envelope).unwrap();
+        assert_eq!(head(".npmrc"), envelope);
+
+        resolve(&tx, Path::new("notes.md"), &[], b"edited\n").unwrap();
+        let blob = head("notes.md");
+        assert!(crypt::is_envelope(&blob));
+        assert_eq!(crypt::open(&id, &blob).unwrap(), b"edited\n");
     }
 
     // --- presence: delete vs re-add ----------------------------------------

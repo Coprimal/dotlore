@@ -7,7 +7,9 @@
 //! beside its `epoch.json` (see [`CloudTop`]). Settings snapshots live at
 //! `<base>/_settings/<device-id>/<seq:06>.json`; `_settings` is never a slug,
 //! since an underscore cannot appear in one, and follows the same write-once
-//! rule. Nothing here is ever rewritten or deleted.
+//! rule. Password-wrapped keys of an encrypted epoch live at
+//! `<base>/_keys/<seq:06>-<device-id>.json`, write-once too. Nothing here is
+//! ever rewritten or deleted.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -24,10 +26,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::crypt::{KeyWrap, Recipient};
 use crate::project::{plain_name, stub_inner};
 
 /// Per-device settings snapshots live here, beside the slug directories.
 const SETTINGS_DIR: &str = "_settings";
+
+/// Password-wrapped private keys of an encrypted epoch live here, beside the
+/// slug directories; like `_settings`, never a slug.
+const KEYS_DIR: &str = "_keys";
+
+/// A key wrap is a few hundred bytes; anything past this is not one.
+pub const MAX_KEY_WRAP_BYTES: u64 = 4 * 1024;
 
 /// Per-slug metadata, written once by the device that creates the slug.
 ///
@@ -113,6 +123,22 @@ struct DeviceFile {
     name: String,
 }
 
+/// What an epoch's `_keys` holds for one recipient, see
+/// [`Cloud::newest_key_wrap`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum KeyLookup {
+    /// No candidate wrap and no stub that could be one.
+    None,
+    /// The newest file is still an iCloud stub; it was asked to download.
+    Stub,
+    /// The newest candidate wrap and the name it was read from.
+    Found {
+        seq: u64,
+        device: String,
+        wrap: KeyWrap,
+    },
+}
+
 /// The newest settings snapshot of one device, see [`Cloud::newest_settings`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SettingsRead {
@@ -166,8 +192,11 @@ impl fmt::Display for CloudRefused {
 
 impl std::error::Error for CloudRefused {}
 
-/// The highest `epoch.json` format this build understands.
+/// The `epoch.json` format a plain wipe writes: no recipient.
 pub const EPOCH_FORMAT: u32 = 1;
+
+/// The `epoch.json` format of an encrypted epoch: it names a recipient.
+pub const EPOCH_FORMAT_ENCRYPTED: u32 = 2;
 
 /// `epoch.json` is a few hundred bytes; anything past this is not one.
 pub const MAX_EPOCH_BYTES: u64 = 64 * 1024;
@@ -287,10 +316,20 @@ fn read_epoch_file(path: &Path) -> Option<Epoch> {
 }
 
 /// The directory name is the only trustworthy id; every slug must be one a
-/// staging repo accepts. A newer `format` is not rejected here: the engine
-/// decides what an unknown format means.
+/// staging repo accepts. A plain epoch names no recipient and an encrypted
+/// one a well-formed recipient. A newer `format` is not rejected here: the
+/// engine decides what an unknown format means.
 fn valid_epoch(e: &Epoch, dir_id: &str) -> bool {
+    let recipient_ok = match e.format {
+        EPOCH_FORMAT => e.recipient.is_none(),
+        EPOCH_FORMAT_ENCRYPTED => e
+            .recipient
+            .as_deref()
+            .is_some_and(|r| Recipient::parse(r).is_ok()),
+        _ => true,
+    };
     e.id == dir_id
+        && recipient_ok
         && valid_device(&e.created_by)
         && e.slugs.iter().all(|s| crate::repo::valid_slug(s))
 }
@@ -675,6 +714,63 @@ impl Cloud {
         out
     }
 
+    /// Writes `wrap` as `_keys/<seq:06>-<device_id>.json` once; an existing
+    /// file of that name, or its iCloud stub (asked to download), is kept as
+    /// it is, so a caller never reuses a `(seq, device)` pair for other bytes.
+    pub fn write_key_wrap(&self, device_id: &str, seq: u64, wrap: &KeyWrap) -> Result<()> {
+        self.gate.check()?;
+        // Past six digits the name no longer matches what `key_wrap_names`
+        // accepts: the wrap would be published but invisible everywhere.
+        if seq >= 1_000_000 {
+            bail!("key wrap seq {seq} exceeds the six-digit name format");
+        }
+        if !valid_device(device_id) {
+            bail!("invalid device id {device_id:?}");
+        }
+        let name = format!("{seq:06}-{device_id}.json");
+        let dir = self.base.join(KEYS_DIR);
+        let path = checked(&dir, &name)?;
+        if !path.exists() && dir.join(format!(".{name}.icloud")).exists() {
+            download_stub(&path);
+            return Ok(());
+        }
+        write_once(&path, &serde_json::to_vec(wrap)?)
+    }
+
+    /// The newest wrap in `_keys` for `recipient` in epoch `epoch_id`:
+    /// highest seq, then smallest device id. Only a wrap naming that epoch
+    /// and the recipient's fingerprint is a candidate; an unreadable,
+    /// oversized or unparseable file is skipped. A stub that outranks every
+    /// candidate wins as [`KeyLookup::Stub`] (it may be a newer password's
+    /// wrap, so an older one is not offered meanwhile) and is asked to
+    /// download.
+    pub fn newest_key_wrap(&self, epoch_id: &str, recipient: &Recipient) -> KeyLookup {
+        let dir = self.base.join(KEYS_DIR);
+        let fp: String = crate::crypt::fingerprint(recipient)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut names = key_wrap_names(&dir);
+        // Descending seq, ascending device, a plain file before its stub.
+        names.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (seq, device, stub) in names {
+            let path = dir.join(format!("{seq:06}-{device}.json"));
+            if stub {
+                if path.exists() {
+                    continue;
+                }
+                download_stub(&path);
+                return KeyLookup::Stub;
+            }
+            if let Some(wrap) =
+                read_key_wrap(&path).filter(|w| w.epoch_id == epoch_id && w.fingerprint == fp)
+            {
+                return KeyLookup::Found { seq, device, wrap };
+            }
+        }
+        KeyLookup::None
+    }
+
     /// Records `name` for `device_id` under `slug`. The first name goes to
     /// `device.json`; a rename adds `name-<unix ms>.json` beside it, since no
     /// cloud file is ever rewritten. A no-op when the newest name already
@@ -934,6 +1030,50 @@ fn settings_seqs(dir: &Path) -> Vec<(u64, bool)> {
             Some((digits.parse().ok()?, stub))
         })
         .collect()
+}
+
+/// Every `<seq:06>-<device>.json` in a `_keys` dir, with whether it is an
+/// iCloud stub (`.<name>.icloud`).
+fn key_wrap_names(dir: &Path) -> Vec<(u64, String, bool)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().into_string().ok()?;
+            let (inner, stub) = match file
+                .strip_prefix('.')
+                .and_then(|n| n.strip_suffix(".icloud"))
+            {
+                Some(inner) => (inner, true),
+                None => (file.as_str(), false),
+            };
+            let (digits, device) = inner.strip_suffix(".json")?.split_once('-')?;
+            if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if !valid_device(device) {
+                return None;
+            }
+            Some((digits.parse().ok()?, device.to_string(), stub))
+        })
+        .collect()
+}
+
+/// A wrap file that parses, read up to one byte past
+/// [`MAX_KEY_WRAP_BYTES`], so a huge planted file is never read in full.
+fn read_key_wrap(path: &Path) -> Option<KeyWrap> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_KEY_WRAP_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_KEY_WRAP_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The bytes of a snapshot file `settings::parse` accepts. Reads at most one
@@ -1931,7 +2071,7 @@ mod tests {
 
         // A newer format still reads: the engine decides what to do with it.
         let mut newer = epoch(ID, 1);
-        newer.format = 2;
+        newer.format = 3;
         put(&newer, 0);
         assert_eq!(t.read_epoch(ID), EpochRead::Present(newer));
 
@@ -1946,6 +2086,145 @@ mod tests {
             assert_eq!(t.read_epoch(ID), EpochRead::Absent, "{e:?} pad {pad}");
         }
         assert_eq!(t.read_epoch("../x"), EpochRead::Absent);
+    }
+
+    /// A plain epoch names no recipient and an encrypted one a well-formed
+    /// recipient; anything else reads like a directory still in flight.
+    #[test]
+    fn an_epoch_recipient_must_match_its_format() {
+        let td = TempDir::new().unwrap();
+        let t = top(&td);
+        let dir = t.base.join(format!("e-{ID}"));
+        fs::create_dir_all(&dir).unwrap();
+        let read = |format: u32, recipient: Option<String>| {
+            let e = Epoch {
+                format,
+                recipient,
+                ..epoch(ID, 1)
+            };
+            let _ = fs::remove_file(dir.join("epoch.json"));
+            t.write_epoch_once(&e).unwrap();
+            t.read_epoch(ID)
+        };
+        let good = crate::crypt::generate().unwrap().recipient().to_hex();
+
+        assert!(matches!(
+            read(EPOCH_FORMAT_ENCRYPTED, Some(good.clone())),
+            EpochRead::Present(_)
+        ));
+        assert!(matches!(read(EPOCH_FORMAT, None), EpochRead::Present(_)));
+        for (format, recipient) in [
+            (EPOCH_FORMAT_ENCRYPTED, None),
+            (EPOCH_FORMAT_ENCRYPTED, Some(good.to_uppercase())),
+            (EPOCH_FORMAT_ENCRYPTED, Some(good[..62].to_string())),
+            (EPOCH_FORMAT_ENCRYPTED, Some(format!("{good}00"))),
+            (EPOCH_FORMAT, Some(good.clone())),
+        ] {
+            assert_eq!(
+                read(format, recipient.clone()),
+                EpochRead::Absent,
+                "format {format} recipient {recipient:?}"
+            );
+        }
+    }
+
+    fn key_wrap(epoch_id: &str, fingerprint: &str) -> KeyWrap {
+        KeyWrap {
+            epoch_id: epoch_id.to_string(),
+            fingerprint: fingerprint.to_string(),
+            kdf: crate::crypt::KdfParams::DEFAULT,
+            salt: "00".repeat(16),
+            nonce: "00".repeat(12),
+            sealed: "00".repeat(48),
+        }
+    }
+
+    fn fp_hex(r: &Recipient) -> String {
+        crate::crypt::fingerprint(r)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_key_wrap_is_written_once() {
+        let td = TempDir::new().unwrap();
+        let c = cloud(&td);
+        let r = crate::crypt::generate().unwrap().recipient();
+        let id = "a".repeat(32);
+        let first = key_wrap(ID, &fp_hex(&r));
+        c.write_key_wrap(&id, 1, &first).unwrap();
+
+        let mut other = first.clone();
+        other.salt = "11".repeat(16);
+        c.write_key_wrap(&id, 1, &other).unwrap();
+
+        let keys = c.base.join("_keys");
+        assert_eq!(dir_names(&keys), vec![format!("000001-{id}.json")]);
+        assert_eq!(
+            c.newest_key_wrap(ID, &r),
+            KeyLookup::Found {
+                seq: 1,
+                device: id.clone(),
+                wrap: first
+            }
+        );
+        assert!(c.write_key_wrap("../x", 2, &other).is_err());
+        assert!(c.write_key_wrap(&id, 1_000_000, &other).is_err());
+        let stub = format!(".000002-{id}.json.icloud");
+        fs::write(keys.join(&stub), "").unwrap();
+        c.write_key_wrap(&id, 2, &other).unwrap();
+        assert_eq!(
+            dir_names(&keys),
+            vec![stub, format!("000001-{id}.json")],
+            "a wrap was written beside a stub of its name"
+        );
+    }
+
+    /// Highest seq, then smallest device id, among the wraps of this epoch
+    /// and recipient; a newer stub holds back an older readable wrap.
+    #[test]
+    fn the_newest_matching_key_wrap_is_chosen() {
+        let td = TempDir::new().unwrap();
+        let c = cloud(&td);
+        let r = crate::crypt::generate().unwrap().recipient();
+        let other = crate::crypt::generate().unwrap().recipient();
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        let keys = c.base.join("_keys");
+        assert_eq!(c.newest_key_wrap(ID, &r), KeyLookup::None);
+
+        let mine = key_wrap(ID, &fp_hex(&r));
+        c.write_key_wrap(&b, 2, &mine).unwrap();
+        c.write_key_wrap(&a, 2, &mine).unwrap();
+        c.write_key_wrap(&a, 1, &mine).unwrap();
+        c.write_key_wrap(&a, 3, &key_wrap("fedcba9876543210", &fp_hex(&r)))
+            .unwrap();
+        c.write_key_wrap(&b, 3, &key_wrap(ID, &fp_hex(&other)))
+            .unwrap();
+        // Oversized: valid JSON padded past the cap.
+        let mut big = serde_json::to_vec(&mine).unwrap();
+        big.extend(vec![b' '; MAX_KEY_WRAP_BYTES as usize]);
+        fs::write(keys.join(format!("000004-{a}.json")), big).unwrap();
+        fs::write(keys.join(format!("000005-{a}.json")), "{not json").unwrap();
+        fs::write(keys.join("000009-not_a_device.json"), "").unwrap();
+
+        assert_eq!(
+            c.newest_key_wrap(ID, &r),
+            KeyLookup::Found {
+                seq: 2,
+                device: a.clone(),
+                wrap: mine.clone()
+            }
+        );
+        assert!(matches!(
+            c.newest_key_wrap(ID, &other),
+            KeyLookup::Found { seq: 3, device, .. } if device == b
+        ));
+        let stranger = crate::crypt::generate().unwrap().recipient();
+        assert_eq!(c.newest_key_wrap(ID, &stranger), KeyLookup::None);
+
+        fs::write(keys.join(format!(".000006-{b}.json.icloud")), "").unwrap();
+        assert_eq!(c.newest_key_wrap(ID, &r), KeyLookup::Stub);
     }
 
     #[test]
@@ -1993,6 +2272,7 @@ mod tests {
         }));
         refused(c.write_device_name("s", &id, "Mac"));
         refused(c.publish_settings(&id, 1, &snapshot_bytes(1)));
+        refused(c.write_key_wrap(&id, 1, &key_wrap(ID, "00")));
         assert!(!c.base.exists(), "a refused write left files behind");
 
         gate.set_open(true);

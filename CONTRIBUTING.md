@@ -167,7 +167,7 @@ Synced files hold API keys: widening permissions, leaving temp copies, or loggin
 
 ## Dependencies
 
-Locked to `anyhow`, `serde`, `serde_json`, `ignore`, `notify` (`tempfile` for tests). Prefer stdlib; a new crate needs a reason.
+Locked to `anyhow`, `serde`, `serde_json`, `ignore`, `notify` (`tempfile` for tests), plus the RustCrypto crates for sensitive-file encryption (`crypt.rs`): `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`, `zeroize`, `getrandom`. They give an age-style recipient encryption (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, Argon2id password wrap) without the `age` crate's ~58 packages. Prefer stdlib; a new crate needs a reason.
 
 ## Tests
 
