@@ -118,6 +118,8 @@ pnpm build              # → <target>/release/bundle/{macos/Dotlore.app, dmg/*.
 
 `<target>` is `/Volumes/Thi2TB/cargo-target/dotlore` with the SSD config, or `src-tauri/target` without it.
 
+For a local test build, `pnpm build --bundles app` builds only `Dotlore.app`. It skips the DMG, whose script opens and resizes a Finder window on every build. Without the signing key, the build still ends with an error after the `.app` is written.
+
 To build the signed and notarized release bundle without typing any secret (they come from the Keychain), run `pnpm release --expect-version <version> --build-only`. `pnpm release --expect-version <version>` also tags and publishes the release from this Mac. Setup and runbook: [`.github/release-setup.md`](.github/release-setup.md).
 
 ## 🌐 Website

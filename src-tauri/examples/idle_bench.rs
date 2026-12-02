@@ -1,8 +1,8 @@
 //! Idle benchmark helper: seeds a synthetic fixture and times engine cycles.
 //!
 //! ```text
-//! idle_bench seed   --out DIR --shape f1|f3 --scale N [--devices D]
-//! idle_bench cycles --out DIR -k K
+//! idle_bench seed   --out DIR --shape f1|f3 --scale N [--devices D] [--receive-only]
+//! idle_bench cycles --out DIR -k K [--daemon-path]
 //! ```
 //!
 //! `seed` builds `DIR/home` (the state dir), `DIR/user` (the user home, with
@@ -11,8 +11,16 @@
 //! and `DIR/dev<k>/user`. Every extra device links the same slugs and
 //! publishes, so device 1's cycles check its bundles with `needs_merge`.
 //!
+//! `--receive-only` (two devices only) swaps the roles: device 2 adds and
+//! publishes every root, and the measured device 1 only links them onto empty
+//! folders, so it never publishes a bundle of its own.
+//!
 //! `cycles` times device 1's `sync_all` (one first cycle, then K idle ones)
 //! and one `tracked_files` pass over all roots, and writes `DIR/cycles.json`.
+//! `--daemon-path` times the daemon's pass instead (`ensure_epoch`,
+//! `sync_settings`, `root_slugs`, then `sync_root_watched` per root with no
+//! watcher generations and without the daemon's hand-off sleep) and writes
+//! `DIR/daemon-cycles.json`, leaving `cycles.json` to `bench-idle.sh`.
 //!
 //! Reads only argv: no environment, no shell. Uses only the public API.
 
@@ -87,8 +95,8 @@ fn main() -> Result<()> {
         Some("seed") => seed(&args[1..]),
         Some("cycles") => cycles(&args[1..]),
         _ => bail!(
-            "usage:\n  idle_bench seed --out DIR --shape f1|f3 --scale N [--devices D]\n  \
-             idle_bench cycles --out DIR -k K"
+            "usage:\n  idle_bench seed --out DIR --shape f1|f3 --scale N [--devices D] \
+             [--receive-only]\n  idle_bench cycles --out DIR -k K [--daemon-path]"
         ),
     }
 }
@@ -109,6 +117,14 @@ fn flags(args: &[String], allowed: &[&str]) -> Result<Vec<(String, String)>> {
         out.push((flag.clone(), value));
     }
     Ok(out)
+}
+
+/// `args` without every `name` switch (a flag with no value), and whether
+/// it was there.
+fn switch(args: &[String], name: &str) -> (Vec<String>, bool) {
+    let rest: Vec<String> = args.iter().filter(|a| *a != name).cloned().collect();
+    let on = rest.len() != args.len();
+    (rest, on)
 }
 
 fn flag<'a>(flags: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -185,7 +201,8 @@ fn check_base_counts() -> Result<()> {
 }
 
 fn seed(args: &[String]) -> Result<()> {
-    let f = flags(args, &["--out", "--shape", "--scale", "--devices"])?;
+    let (args, receive_only) = switch(args, "--receive-only");
+    let f = flags(&args, &["--out", "--shape", "--scale", "--devices"])?;
     let out = PathBuf::from(required(&f, "--out")?);
     let shape = required(&f, "--shape")?.to_string();
     let factor = match shape.as_str() {
@@ -197,6 +214,9 @@ fn seed(args: &[String]) -> Result<()> {
     let devices = positive(flag(&f, "--devices").unwrap_or("2"), "--devices")?;
     if devices > MAX_DEVICES {
         bail!("--devices must be at most {MAX_DEVICES}");
+    }
+    if receive_only && devices != 2 {
+        bail!("--receive-only needs --devices 2");
     }
     check_base_counts()?;
 
@@ -221,21 +241,44 @@ fn seed(args: &[String]) -> Result<()> {
     let specs = root_specs(factor * scale);
     let expected: usize = specs.iter().map(|s| s.count).sum();
     println!(
-        "seeding {shape} scale {scale}: {} roots, {expected} files, {devices} device(s)",
-        specs.len()
+        "seeding {shape} scale {scale}: {} roots, {expected} files, {devices} device(s){}",
+        specs.len(),
+        if receive_only { ", receive-only" } else { "" }
     );
 
-    // Device 1 creates every slug.
     let provider = out.join("provider");
     fs::create_dir_all(&provider)?;
-    let user1 = out.join("user");
-    for (r, spec) in specs.iter().enumerate() {
-        write_root(&user1.join(&spec.rel), r, spec)?;
+    let mut dev1 = if receive_only {
+        seed_receive_only(&out, &provider, &specs)?
+    } else {
+        seed_shared(&out, &provider, &specs, devices)?
+    };
+
+    let tracked = tracked_total(&mut dev1)?;
+    if tracked != expected {
+        bail!("device 1 tracks {tracked} files, expected {expected}");
     }
-    let mut engines = vec![device_engine(&out.join("home"), &user1, &provider, 1)?];
-    for spec in &specs {
+
+    let fixture = json!({
+        "shape": shape,
+        "scale": scale,
+        "devices": devices,
+        "receive_only": receive_only,
+    });
+    fs::write(
+        out.join("fixture.json"),
+        serde_json::to_string_pretty(&fixture)? + "\n",
+    )?;
+    println!("seeded {} ({tracked} tracked files)", out.display());
+    Ok(())
+}
+
+/// Adds every root on `engine`'s device and checks the seed skipped nothing
+/// and the manifest's agent flag.
+fn add_all(engine: &mut Engine, user: &Path, specs: &[RootSpec], k: usize) -> Result<()> {
+    for spec in specs {
         let t = Instant::now();
-        let report = engines[0].add_root(&user1.join(&spec.rel), Some(&spec.slug))?;
+        let report = engine.add_root(&user.join(&spec.rel), Some(&spec.slug))?;
         if !report.skipped_folders.is_empty() || !report.skipped_too_large.is_empty() {
             bail!(
                 "{}: seed skipped folders {:?} and files {:?}",
@@ -244,7 +287,7 @@ fn seed(args: &[String]) -> Result<()> {
                 report.skipped_too_large
             );
         }
-        let agent = engines[0]
+        let agent = engine
             .cloud
             .read_manifest(&spec.slug)
             .ok_or_else(|| anyhow!("{}: no manifest", spec.slug))?
@@ -253,12 +296,67 @@ fn seed(args: &[String]) -> Result<()> {
             bail!("{}: manifest is_agent is {agent}", spec.slug);
         }
         println!(
-            "  dev1 add {} ({} files) {:.0} ms",
+            "  dev{k} add {} ({} files) {:.0} ms",
             spec.slug,
             spec.count,
             ms(t)
         );
     }
+    Ok(())
+}
+
+/// Device 2 adds and publishes every root; device 1 only links them, and
+/// must end with no bundle of its own.
+fn seed_receive_only(out: &Path, provider: &Path, specs: &[RootSpec]) -> Result<Engine> {
+    let user2 = out.join("dev2").join("user");
+    for (r, spec) in specs.iter().enumerate() {
+        write_root(&user2.join(&spec.rel), r, spec)?;
+    }
+    let mut author = device_engine(&out.join("dev2").join("home"), &user2, provider, 2)?;
+    add_all(&mut author, &user2, specs, 2)?;
+
+    let user1 = out.join("user");
+    for spec in specs {
+        fs::create_dir_all(user1.join(&spec.rel))?;
+    }
+    let mut dev1 = device_engine(&out.join("home"), &user1, provider, 1)?;
+    let t = Instant::now();
+    for spec in specs {
+        dev1.link_root(&spec.slug, &user1.join(&spec.rel))?;
+    }
+    println!("  dev1 linked {} roots {:.0} ms", specs.len(), ms(t));
+
+    // Device 1 last; everything must be Synced.
+    let st = sync_logged(&mut dev1, 1)?;
+    require_synced(&st).context("dev1 did not settle")?;
+    let st = sync_logged(&mut author, 2)?;
+    require_synced(&st).context("dev2 did not settle")?;
+    let st = sync_logged(&mut dev1, 1)?;
+    require_synced(&st).context("dev1 did not settle")?;
+
+    for spec in specs {
+        if !dev1.cloud.has_bundles(&spec.slug, &device_id(2))? {
+            bail!("dev2 published no bundle for {}", spec.slug);
+        }
+        if dev1.cloud.has_bundles(&spec.slug, &device_id(1))? {
+            bail!(
+                "dev1 published a bundle for {}; not receive-only",
+                spec.slug
+            );
+        }
+    }
+    Ok(dev1)
+}
+
+/// Device 1 adds and publishes every root; every other device links them
+/// and publishes one edit per root.
+fn seed_shared(out: &Path, provider: &Path, specs: &[RootSpec], devices: usize) -> Result<Engine> {
+    let user1 = out.join("user");
+    for (r, spec) in specs.iter().enumerate() {
+        write_root(&user1.join(&spec.rel), r, spec)?;
+    }
+    let mut engines = vec![device_engine(&out.join("home"), &user1, provider, 1)?];
+    add_all(&mut engines[0], &user1, specs, 1)?;
 
     // Every other device links the same slugs onto empty folders. A linked
     // device has nothing new to publish, so it edits one file per root; its
@@ -268,12 +366,12 @@ fn seed(args: &[String]) -> Result<()> {
     for k in 2..=devices {
         let dev = out.join(format!("dev{k}"));
         let user = dev.join("user");
-        for spec in &specs {
+        for spec in specs {
             fs::create_dir_all(user.join(&spec.rel))?;
         }
-        let mut engine = device_engine(&dev.join("home"), &user, &provider, k)?;
+        let mut engine = device_engine(&dev.join("home"), &user, provider, k)?;
         let t = Instant::now();
-        for spec in &specs {
+        for spec in specs {
             engine.add_root(&user.join(&spec.rel), Some(&spec.slug))?;
         }
         println!("  dev{k} linked {} roots {:.0} ms", specs.len(), ms(t));
@@ -299,25 +397,13 @@ fn seed(args: &[String]) -> Result<()> {
 
     for k in 2..=devices {
         let id = device_id(k);
-        for spec in &specs {
+        for spec in specs {
             if !engines[0].cloud.has_bundles(&spec.slug, &id)? {
                 bail!("dev{k} published no bundle for {}", spec.slug);
             }
         }
     }
-
-    let tracked = tracked_total(&mut engines[0])?;
-    if tracked != expected {
-        bail!("device 1 tracks {tracked} files, expected {expected}");
-    }
-
-    let fixture = json!({ "shape": shape, "scale": scale, "devices": devices });
-    fs::write(
-        out.join("fixture.json"),
-        serde_json::to_string_pretty(&fixture)? + "\n",
-    )?;
-    println!("seeded {} ({tracked} tracked files)", out.display());
-    Ok(())
+    Ok(engines.swap_remove(0))
 }
 
 fn sync_logged(engine: &mut Engine, k: usize) -> Result<Vec<(String, RootStatus)>> {
@@ -451,7 +537,8 @@ fn content(pool: &[u8], root: usize, i: usize, size: u64) -> Vec<u8> {
 // --- cycles ----------------------------------------------------------------
 
 fn cycles(args: &[String]) -> Result<()> {
-    let f = flags(args, &["--out", "-k"])?;
+    let (args, daemon_path) = switch(args, "--daemon-path");
+    let f = flags(&args, &["--out", "-k"])?;
     let out = PathBuf::from(required(&f, "--out")?);
     let k = positive(required(&f, "-k")?, "-k")?;
     let fixture_path = out.join("fixture.json");
@@ -465,9 +552,16 @@ fn cycles(args: &[String]) -> Result<()> {
     let user = out.join("user");
     let cfg = Config::load(&home)?;
     let mut engine = Engine::new(&home, &user, cfg)?;
+    let pass = |engine: &mut Engine| {
+        if daemon_path {
+            daemon_pass(engine)
+        } else {
+            engine.sync_all()
+        }
+    };
 
     let t = Instant::now();
-    let st = engine.sync_all()?;
+    let st = pass(&mut engine)?;
     let first_ms = ms(t);
     require_synced(&st).context("first cycle")?;
     println!("first cycle: {first_ms:.1} ms ({} roots)", st.len());
@@ -475,7 +569,7 @@ fn cycles(args: &[String]) -> Result<()> {
     let mut idle = Vec::with_capacity(k);
     for i in 1..=k {
         let t = Instant::now();
-        let st = engine.sync_all()?;
+        let st = pass(&mut engine)?;
         let elapsed = ms(t);
         require_synced(&st).with_context(|| format!("idle cycle {i}"))?;
         println!("idle cycle {i}: {elapsed:.1} ms");
@@ -500,20 +594,47 @@ fn cycles(args: &[String]) -> Result<()> {
     println!("tracked_files_ms: {tracked_ms:.1}");
 
     let report = json!({
+        "mode": if daemon_path { "daemon-path" } else { "sync_all" },
         "shape": fixture["shape"],
         "scale": fixture["scale"],
         "devices": fixture["devices"],
+        "receive_only": fixture["receive_only"],
         "tracked_total": tracked,
         "first_ms": round1(first_ms),
         "idle_ms_median": round1(median),
         "idle_ms_max": round1(max),
         "tracked_files_ms": round1(tracked_ms),
     });
+    // Its own file: bench-idle.sh reads cycles.json's idle_ms_median for the
+    // sample length, which must stay the sync_all figure.
+    let name = if daemon_path {
+        "daemon-cycles.json"
+    } else {
+        "cycles.json"
+    };
     fs::write(
-        out.join("cycles.json"),
+        out.join(name),
         serde_json::to_string_pretty(&report)? + "\n",
     )?;
     Ok(())
+}
+
+/// One daemon pass as `daemon::cycle` runs it, minus the watcher (no
+/// generations, so no root is skipped) and the hand-off sleep between roots:
+/// epoch, settings, then each root on its own.
+fn daemon_pass(engine: &mut Engine) -> Result<Vec<(String, RootStatus)>> {
+    if let Err(e) = engine.ensure_epoch() {
+        eprintln!("idle_bench: epoch: {e:#}");
+    }
+    if let Err(e) = engine.sync_settings() {
+        eprintln!("idle_bench: settings sync: {e:#}");
+    }
+    let mut out = Vec::new();
+    for slug in engine.root_slugs()? {
+        let status = engine.sync_root_watched(&slug, None)?;
+        out.push((slug, status));
+    }
+    Ok(out)
 }
 
 // --- shared ----------------------------------------------------------------

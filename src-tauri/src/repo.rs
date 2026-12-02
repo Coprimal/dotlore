@@ -19,12 +19,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::{self, valid_device, Cloud, Listing};
+use crate::cloud::{self, valid_device, Cloud, Listing, StubRequest};
 use crate::crypt;
 use crate::git::Git;
 use crate::mirror::{self, FileState, Snapshot, Status};
@@ -77,6 +78,9 @@ impl std::error::Error for PlaintextRefused {}
 /// git tree or the cloud, dropped with the staging repo by a wipe and
 /// archived with it on a rejoin.
 const HELD_FILE: &str = "dotlore-held.json";
+
+/// The per-provider delivery state, `<staging>/.git/dotlore-state.json`.
+const STATE_FILE: &str = "dotlore-state.json";
 
 /// Held-ledger format; a file written by a newer build is refused.
 const HELD_VERSION: u32 = 1;
@@ -261,7 +265,7 @@ pub struct Repo {
     pub limits: Limits,
     /// Sensitive patterns for the [`mirror::ReincludeGuard`]. Engine
     /// overwrites from config.
-    pub sensitive: SensitiveMatcher,
+    pub sensitive: Arc<SensitiveMatcher>,
     /// Set when [`Repo::commit_local`] on this handle kept a copy of a
     /// deleted file in the trash. See [`Repo::wrote_trash`].
     wrote_trash: AtomicBool,
@@ -373,7 +377,7 @@ impl Repo {
             home: home.to_path_buf(),
             device_name: device_name.to_string(),
             limits: Limits::default(),
-            sensitive: SensitiveMatcher::default_secret(),
+            sensitive: Arc::new(SensitiveMatcher::default_secret()),
             wrote_trash: AtomicBool::new(false),
             codec: None,
         })
@@ -435,7 +439,7 @@ impl Repo {
         Ok(Some(mirror::ReincludeGuard::new(
             &self.root,
             &self.never_ignore_text(),
-            self.sensitive.clone(),
+            Arc::clone(&self.sensitive),
         )?))
     }
 
@@ -651,8 +655,21 @@ impl Repo {
     /// Returns the device ids that have a remote ref afterwards.
     pub fn fetch_bundles(&self, cloud: &Cloud, mode: FetchMode) -> Result<Vec<String>> {
         let key = provider_key(cloud);
+        let mut state = self.load_state()?;
+        // Read without `provider_slot`, as `consumed_covers` does: a slot of
+        // another path only fails once a bundle is there to fetch.
+        let no_consumed = BTreeMap::new();
+        let consumed = match state.providers.get(&key) {
+            Some(slot) if slot.path == cloud.base => &slot.consumed,
+            _ => &no_consumed,
+        };
+        // Only the stubs this fetch would take once they materialise.
+        let request = StubRequest::Unconsumed {
+            skip: (mode == FetchMode::Normal).then_some(self.my_id.as_str()),
+            consumed,
+        };
         let mut by_device: BTreeMap<String, Vec<(u64, PathBuf)>> = BTreeMap::new();
-        for b in cloud.list_bundles(&self.slug) {
+        for b in cloud.list_bundles_requesting(&self.slug, request) {
             if !valid_device(&b.device) {
                 continue;
             }
@@ -665,7 +682,6 @@ impl Repo {
             list.sort_by_key(|(seq, _)| *seq);
         }
 
-        let mut state = self.load_state()?;
         loop {
             let mut fetched_any = false;
             for (device, list) in &by_device {
@@ -719,6 +735,8 @@ impl Repo {
     /// Whether a bundle still in the cloud carries `commit`: one of ours, or
     /// one from a device whose fetched head contains it.
     fn cloud_carries(&self, cloud: &Cloud, key: &str, commit: &str) -> Result<bool> {
+        #[cfg(feature = "bench-counters")]
+        eprintln!("dotlore-bench: has_bundles {}", self.slug);
         if cloud.has_bundles(&self.slug, &self.my_id)? {
             return Ok(true);
         }
@@ -733,7 +751,12 @@ impl Repo {
             else {
                 continue;
             };
-            if self.git.is_ancestor(commit, head) && cloud.has_bundles(&self.slug, d)? {
+            if !self.git.is_ancestor(commit, head) {
+                continue;
+            }
+            #[cfg(feature = "bench-counters")]
+            eprintln!("dotlore-bench: has_bundles {}", self.slug);
+            if cloud.has_bundles(&self.slug, d)? {
                 return Ok(true);
             }
         }
@@ -743,6 +766,8 @@ impl Repo {
     /// Whether this device sent to `cloud` but nothing there carries what it
     /// sent any more: a suspected wipe. iCloud placeholders count as present.
     pub fn own_data_lost(&self, cloud: &Cloud) -> Result<bool> {
+        #[cfg(feature = "bench-counters")]
+        eprintln!("dotlore-bench: own_data_lost {}", self.slug);
         let key = provider_key(cloud);
         match self.git.rev(&format!("refs/dotlore/sent/{key}")) {
             Some(s) => Ok(!self.cloud_carries(cloud, &key, &s)?),
@@ -1418,18 +1443,7 @@ impl Repo {
     /// objects and remote refs are not in it. Metadata only: no read and no
     /// spawn.
     pub fn staging_fingerprint(&self) -> Fingerprint {
-        let dot_git = self.staging.join(".git");
-        let paths = [
-            dot_git.join("index"),
-            dot_git.join("HEAD"),
-            dot_git.join("refs").join("heads").join("main"),
-            dot_git.join("packed-refs"),
-            self.state_path(),
-            self.staging.join(project::PROJECT_FILE),
-            self.staging.join(project::IGNORE_FILE),
-            self.staging.join(project::PROJECT_IGNORE_FILE),
-        ];
-        Fingerprint(paths.iter().map(|p| stat_key(p)).collect())
+        staging_print(&self.staging)
     }
 
     /// Whether this provider's `consumed` already covers every other
@@ -1846,7 +1860,7 @@ impl Repo {
     // --- delivery state ---------------------------------------------------
 
     fn state_path(&self) -> PathBuf {
-        self.staging.join(".git").join("dotlore-state.json")
+        self.staging.join(".git").join(STATE_FILE)
     }
 
     fn load_state(&self) -> Result<State> {
@@ -2618,6 +2632,51 @@ struct Journal {
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct Fingerprint(Vec<Option<StatKey>>);
 
+/// The files [`Repo::staging_fingerprint`] stats in the staging repo at
+/// `staging`.
+fn fingerprint_paths(staging: &Path) -> Vec<PathBuf> {
+    let dot_git = staging.join(".git");
+    vec![
+        dot_git.join("index"),
+        dot_git.join("HEAD"),
+        dot_git.join("refs").join("heads").join("main"),
+        dot_git.join("packed-refs"),
+        dot_git.join(STATE_FILE),
+        staging.join(project::PROJECT_FILE),
+        staging.join(project::IGNORE_FILE),
+        staging.join(project::PROJECT_IGNORE_FILE),
+    ]
+}
+
+/// [`Repo::staging_fingerprint`] of the staging repo at `staging`, without
+/// opening it.
+pub fn staging_print(staging: &Path) -> Fingerprint {
+    fingerprint_of(&fingerprint_paths(staging))
+}
+
+fn fingerprint_of(paths: &[PathBuf]) -> Fingerprint {
+    Fingerprint(paths.iter().map(|p| stat_key(p)).collect())
+}
+
+/// Stat keys of what [`Repo::published_to`] and [`Repo::own_data_lost`]
+/// read in the staging repo at `staging` for `cloud`: the
+/// [`Repo::staging_fingerprint`] files (the delivery state, `packed-refs`)
+/// plus the loose `refs/dotlore/sent/<provider key>`. Remote refs are not
+/// in it: only [`Repo::fetch_bundles`] moves them, and it saves the
+/// delivery state with each. No `Repo`, no read and no spawn.
+pub fn own_data_print(staging: &Path, cloud: &Cloud) -> Fingerprint {
+    let mut paths = fingerprint_paths(staging);
+    paths.push(
+        staging
+            .join(".git")
+            .join("refs")
+            .join("dotlore")
+            .join("sent")
+            .join(provider_key(cloud)),
+    );
+    fingerprint_of(&paths)
+}
+
 #[derive(PartialEq, Eq, Clone, Debug)]
 struct StatKey {
     dev: u64,
@@ -2956,6 +3015,12 @@ fn stage_worktree(git: &Git, worktree: &Path) -> Result<()> {
 /// (literal pathspecs; the whole index when empty) whose worktree file no
 /// longer holds the link text leaves the index, so the next add records a
 /// regular file. One untouched since checkout stays as it is.
+///
+/// `git ls-files -m` decides "no longer holds": under `core.symlinks=false`
+/// it compares a regular file with the link blob, from the index stat when
+/// that still matches and by content otherwise. After the `ls-files -s`
+/// listing, one `-m` spawn per chunk of such entries, never one per entry,
+/// and none when there are none.
 pub(crate) fn unstage_overwritten_links(
     git: &Git,
     worktree: &Path,
@@ -2970,7 +3035,7 @@ pub(crate) fn unstage_overwritten_links(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let mut drop = Vec::new();
+    let mut links = Vec::new();
     // "<mode> SP <oid> SP <stage> TAB <path>"
     for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
@@ -2978,7 +3043,7 @@ pub(crate) fn unstage_overwritten_links(
         };
         let meta = String::from_utf8_lossy(&entry[..tab]);
         let f: Vec<&str> = meta.split(' ').collect();
-        let ["120000", oid, "0"] = f.as_slice() else {
+        let ["120000", _, "0"] = f.as_slice() else {
             continue;
         };
         let Ok(rel) = std::str::from_utf8(&entry[tab + 1..]) else {
@@ -2990,8 +3055,23 @@ pub(crate) fn unstage_overwritten_links(
         {
             continue;
         }
-        if fs::read(&path)? != blob_bytes(git, oid)? {
-            drop.push(literal(rel));
+        links.push(literal(rel));
+    }
+    let mut drop = Vec::new();
+    for chunk in links.chunks(ADD_CHUNK) {
+        let mut args = vec!["ls-files", "-m", "-z", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        let out = git.run(&args)?;
+        if !out.status.success() {
+            bail!(
+                "git ls-files -m failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        for rel in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            if let Ok(rel) = std::str::from_utf8(rel) {
+                drop.push(literal(rel));
+            }
         }
     }
     for chunk in drop.chunks(ADD_CHUNK) {
@@ -3332,7 +3412,7 @@ fn desired_state(
 
 /// Whether `codec` holds the key the envelope header `head` names. A header
 /// too short to name one counts as openable, so opening it reports it.
-fn can_open(codec: &mirror::Codec, head: &[u8]) -> bool {
+pub(crate) fn can_open(codec: &mirror::Codec, head: &[u8]) -> bool {
     let identity = codec.identity.read().unwrap_or_else(|e| e.into_inner());
     match (identity.as_ref(), crypt::envelope_fingerprint(head)) {
         (None, _) => false,

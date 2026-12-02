@@ -20,7 +20,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -59,6 +59,10 @@ const ALREADY_DECIDED: &str =
 
 /// The ChaCha20-Poly1305 tag at the end of every envelope.
 pub(crate) const POLY1305_TAG_LEN: usize = 16;
+
+/// Files larger than this are not loaded into the webview. A conflict side
+/// over it is held by its size only and resolves as binary.
+pub const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The `_keys/` sequence number of an epoch's first wrap.
 const FIRST_WRAP_SEQ: u64 = 1;
@@ -102,6 +106,9 @@ pub struct SiblingView {
     pub path: PathBuf,
     pub blob: String,
     pub bytes: Vec<u8>,
+    /// `Some(size)` when the side is over [`MAX_PREVIEW_BYTES`]: `bytes` is
+    /// then empty, and the side resolves from `blob`, as binary.
+    pub too_large: Option<u64>,
     pub loser_id8: String,
     pub loser_name: String,
 }
@@ -119,6 +126,8 @@ pub struct ResolutionSnapshot {
     pub live_blob: String,
     pub live_executable: bool,
     pub live_bytes: Vec<u8>,
+    /// As [`SiblingView::too_large`], for the live side.
+    pub live_too_large: Option<u64>,
     /// What the real root holds, or `None` when the file is absent there.
     pub root: Option<FileState>,
     pub siblings: Vec<SiblingView>,
@@ -163,6 +172,111 @@ pub enum FileSync {
     Held,
 }
 
+/// File count and byte total of [`Engine::tracked_files`]'s list, without
+/// building it. Mirrors `TrackedStats` in `src/lib/roots.ts`.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TrackedStats {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// What [`Engine::tracked_plan`] read under the home lock. Running it walks
+/// the live root and reads the staging index without the engine.
+pub struct TrackedPlan {
+    live_path: PathBuf,
+    git: Git,
+    entries: project::EntryList,
+    ignore: String,
+    guard: Option<mirror::ReincludeGuard>,
+    limits: Limits,
+    held: BTreeMap<PathBuf, repo::HeldEntry>,
+    matcher: Arc<SensitiveMatcher>,
+}
+
+impl TrackedPlan {
+    /// Root-relative files, sorted by `rel` (see [`Engine::tracked_files`]).
+    pub fn files(&self) -> Result<Vec<TrackedFile>> {
+        let (live, staged) = self.walk()?;
+        let mut by_rel = BTreeMap::new();
+        for (rel, bytes, too_large) in live {
+            let state = if too_large {
+                FileSync::TooLarge
+            } else {
+                FileSync::Synced
+            };
+            by_rel.insert(
+                rel.clone(),
+                TrackedFile {
+                    sensitivity: self.matcher.classify(Path::new(&rel)),
+                    rel,
+                    bytes,
+                    state,
+                },
+            );
+        }
+        for rel in staged {
+            by_rel.entry(rel.clone()).or_insert(TrackedFile {
+                sensitivity: self.matcher.classify(Path::new(&rel)),
+                rel,
+                bytes: 0,
+                state: FileSync::Pending,
+            });
+        }
+        for (rel, e) in &self.held {
+            let Some(file) = rel.to_str().and_then(|r| by_rel.get_mut(r)) else {
+                continue;
+            };
+            if !e.superseded && file.state != FileSync::TooLarge {
+                file.state = FileSync::Held;
+            }
+        }
+        Ok(by_rel.into_values().collect())
+    }
+
+    /// Count and byte total of [`TrackedPlan::files`]: a staged path with no
+    /// live file counts with 0 bytes, as it lists `Pending` there.
+    pub fn stats(&self) -> Result<TrackedStats> {
+        let (live, staged) = self.walk()?;
+        let bytes = live.iter().map(|(_, bytes, _)| bytes).sum();
+        let live: BTreeSet<String> = live.into_iter().map(|(rel, _, _)| rel).collect();
+        let pending = staged.iter().filter(|rel| !live.contains(*rel)).count();
+        Ok(TrackedStats {
+            files: live.len() + pending,
+            bytes,
+        })
+    }
+
+    /// Live include-list files as (`rel`, bytes, too large), from the same
+    /// walk as `mirror::walk` (none when the root is missing), and the staged
+    /// include-list paths. Both leave out internals.
+    fn walk(&self) -> Result<(Vec<(String, u64, bool)>, Vec<String>)> {
+        let staged = self.git.ok(&["ls-files", "-z"])?;
+        let staged: Vec<String> = staged
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .filter(|s| !is_internal(s))
+            .filter(|s| self.entries.contains_rel(Path::new(s)))
+            .map(|s| s.to_string())
+            .collect();
+        let mut live = Vec::new();
+        if root_present(&self.live_path) {
+            for (rel, bytes, too_large) in mirror::list_live(
+                &self.live_path,
+                &self.entries,
+                &self.ignore,
+                self.limits,
+                self.guard.as_ref(),
+            )? {
+                let rel = rel.to_string_lossy().into_owned();
+                if !is_internal(&rel) {
+                    live.push((rel, bytes, too_large));
+                }
+            }
+        }
+        Ok((live, staged))
+    }
+}
+
 /// What [`Engine::add_root`] seeded, plus files the first mirror skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddRootReport {
@@ -193,7 +307,7 @@ pub struct AddSeed {
     /// The codec parts, so the seed seals before its first commit: the
     /// joined epoch's recipient, the user's sensitive patterns, the identity.
     recipient: Option<Recipient>,
-    sensitive: SensitiveMatcher,
+    sensitive: Arc<SensitiveMatcher>,
     identity: IdentityHandle,
     /// A wipe's re-add or a rejoin's seed: the root's own lists, seeded in
     /// place of `patterns`.
@@ -748,6 +862,90 @@ pub struct Engine {
     /// `(top provider key, joined epoch id)` the `cloud` field was last set
     /// for, so [`Engine::set_cloud_root`] sees a change.
     cloud_scope: Option<(String, Option<String>)>,
+    /// Per-slug memo of [`Engine::own_data_gone`]. In memory only; a `Mutex`
+    /// because the cycle holds `&self`.
+    own_data: Mutex<std::collections::HashMap<String, OwnDataMemo>>,
+    /// The last [`Engine::sensitive_matcher`], keyed by the configured
+    /// pattern list it was built from. A `Mutex` because the cycle holds
+    /// `&self`.
+    matcher: Mutex<Option<(Option<Vec<String>>, Arc<SensitiveMatcher>)>>,
+    /// Per slug, the inputs under which [`Engine::migrate_root`] last
+    /// refused every builtin addition it checked. In memory only.
+    refused: std::collections::HashMap<String, RefusedKey>,
+}
+
+/// What a [`Engine::migrate_root`] refusal was decided from: the candidate
+/// lines, the stat of each one's live path (an entry added to or removed
+/// from the folder moves it), the ignore text, the limits and the sensitive
+/// list, plus the staging fingerprint, so any staging change checks again.
+/// A change deeper in a refused folder alone is seen only then (or after a
+/// restart). Read before the checks run, so a change during them moves the
+/// next key.
+#[derive(PartialEq, Eq)]
+struct RefusedKey {
+    staging: repo::Fingerprint,
+    patterns: Vec<String>,
+    live: Vec<Option<DirStat>>,
+    ignore: String,
+    limits: (u64, u64),
+    sensitive: Option<Vec<String>>,
+}
+
+/// What [`Engine::own_data_gone`] found for one slug, each part filled when
+/// first needed.
+#[derive(Default)]
+struct OwnDataMemo {
+    /// This device's bundle directory, its [`DirStat`] (`None`: absent) and
+    /// what `has_bundles` answered for it.
+    own: Option<(PathBuf, Option<DirStat>, bool)>,
+    /// What `published` and `lost` are valid for.
+    key: Option<OwnDataKey>,
+    /// [`Repo::published_to`].
+    published: Option<bool>,
+    /// [`Repo::own_data_lost`].
+    lost: Option<bool>,
+}
+
+/// A directory as `has_bundles` reads it (symlinks followed). Adding,
+/// removing or renaming an entry moves its mtime and ctime; a directory
+/// made again moves them too.
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct DirStat {
+    dev: u64,
+    ino: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+/// The [`DirStat`] of `dir`, `None` when it does not exist. Any other
+/// failure is an error, so the caller reads the directory instead.
+fn dir_stat(dir: &Path) -> std::io::Result<Option<DirStat>> {
+    use std::os::unix::fs::MetadataExt;
+    let m = match fs::metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+    Ok(Some(DirStat {
+        dev: m.dev(),
+        ino: m.ino(),
+        mtime_ns: ns(m.mtime(), m.mtime_nsec()),
+        ctime_ns: ns(m.ctime(), m.ctime_nsec()),
+    }))
+}
+
+/// What the published / `sent` fallback reads, from stats and directory
+/// entries alone: the cloud folder, the staging repo's
+/// [`repo::own_data_print`] (delivery state, `main`, `sent`) and the slug's
+/// sorted bundle names of every device (`cloud_carries` asks about peers
+/// too). Read before the check runs, so a change during it moves the next
+/// key.
+#[derive(PartialEq, Eq)]
+struct OwnDataKey {
+    base: PathBuf,
+    staging: repo::Fingerprint,
+    bundles: Vec<cloud::ListedBundle>,
 }
 
 impl Engine {
@@ -783,6 +981,9 @@ impl Engine {
             held_waiting: Mutex::new(std::collections::HashMap::new()),
             settings_merged: false,
             cloud_scope: None,
+            own_data: Mutex::new(std::collections::HashMap::new()),
+            matcher: Mutex::new(None),
+            refused: std::collections::HashMap::new(),
         };
         e.set_cloud_root()?;
         Ok(e)
@@ -1893,7 +2094,10 @@ impl Engine {
         self.reload(&g)?;
         let repo = self.repo_for(&self.root_cfg(slug)?)?;
         for oid in blobs {
-            if crypt::is_envelope(&blob_bytes(&repo.git, oid)?) {
+            // The magic is all `is_envelope` reads.
+            let cap = crypt::MAGIC.len() as u64;
+            let (head, _) = repo.git.run_capped(&["cat-file", "blob", oid], cap)?;
+            if crypt::is_envelope(&head) {
                 return Ok(true);
             }
         }
@@ -2002,70 +2206,30 @@ impl Engine {
     /// (`MirrorReport::locked`) has no incoming change waiting and no
     /// record outside that pass, so it lists as usual.
     pub fn tracked_files(&mut self, slug: &str) -> Result<Vec<TrackedFile>> {
+        self.tracked_plan(slug)?.files()
+    }
+
+    /// The inputs of [`Engine::tracked_files`], read under the home lock.
+    /// The walk and `git ls-files` run in [`TrackedPlan::files`] or
+    /// [`TrackedPlan::stats`], so a caller can release the engine mutex
+    /// first.
+    pub fn tracked_plan(&mut self, slug: &str) -> Result<TrackedPlan> {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
         let root = self.root_cfg(slug)?;
         let repo = self.repo_for(&root)?;
-        let entries = repo.project_file()?.tracked();
-        let ignore = repo.ignore_text(&self.home_dir);
-        let guard = repo.reinclude_guard()?;
-        let limits = Limits::from_config(&self.cfg);
-        let staged = repo.git.ok(&["ls-files", "-z"])?;
-        let held = repo.held()?;
-        let live_path = root.path.clone();
-        let matcher = self.sensitive_matcher();
+        let plan = TrackedPlan {
+            entries: repo.project_file()?.tracked(),
+            ignore: repo.ignore_text(&self.home_dir),
+            guard: repo.reinclude_guard()?,
+            limits: Limits::from_config(&self.cfg),
+            held: repo.held()?,
+            live_path: root.path.clone(),
+            matcher: self.sensitive_matcher(),
+            git: repo.git,
+        };
         drop(g);
-
-        let staged: Vec<String> = staged
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .filter(|s| !is_internal(s))
-            .filter(|s| entries.contains_rel(Path::new(s)))
-            .map(|s| s.to_string())
-            .collect();
-
-        let mut by_rel = BTreeMap::new();
-        if root_present(&live_path) {
-            for (rel, bytes, too_large) in
-                mirror::list_live(&live_path, &entries, &ignore, limits, guard.as_ref())?
-            {
-                let rel = rel.to_string_lossy().into_owned();
-                if is_internal(&rel) {
-                    continue;
-                }
-                let state = if too_large {
-                    FileSync::TooLarge
-                } else {
-                    FileSync::Synced
-                };
-                by_rel.insert(
-                    rel.clone(),
-                    TrackedFile {
-                        sensitivity: matcher.classify(Path::new(&rel)),
-                        rel,
-                        bytes,
-                        state,
-                    },
-                );
-            }
-        }
-        for rel in staged {
-            by_rel.entry(rel.clone()).or_insert(TrackedFile {
-                sensitivity: matcher.classify(Path::new(&rel)),
-                rel,
-                bytes: 0,
-                state: FileSync::Pending,
-            });
-        }
-        for (rel, e) in &held {
-            let Some(file) = rel.to_str().and_then(|r| by_rel.get_mut(r)) else {
-                continue;
-            };
-            if !e.superseded && file.state != FileSync::TooLarge {
-                file.state = FileSync::Held;
-            }
-        }
-        Ok(by_rel.into_values().collect())
+        Ok(plan)
     }
 
     /// Explicit include-list keys for `slug`, including missing/empty entries.
@@ -2416,7 +2580,10 @@ impl Engine {
     /// tombstone is never re-tracked. Unlike a manual track there is no
     /// warning to confirm, so a folder holding a Secret file is skipped and
     /// left for the user to track by hand. A current root with nothing to
-    /// add runs no `git`.
+    /// add runs no `git`. A refusal is remembered under a [`RefusedKey`], so
+    /// an unchanged root is not walked again every cycle; a change deeper
+    /// than the folder's own entries (a secret removed, a file shrunk under
+    /// the limits) is seen after the next staging change.
     ///
     /// Waits while the root is missing or its first history has not arrived:
     /// writing then would fork the history its peers publish.
@@ -2470,37 +2637,63 @@ impl Engine {
         // are all refused must not pay for a `git` call every cycle.
         let repo = self.repo_for(root)?;
         if !patterns.is_empty() {
+            // Stats before the reads and checks they key.
+            let staging_print = repo.staging_fingerprint();
+            let live = patterns
+                .iter()
+                .map(|l| dir_stat(&root.path.join(l.trim_end_matches('/'))).unwrap_or(None))
+                .collect();
             let never = new_ignore
                 .clone()
                 .unwrap_or_else(|| repo.never_ignore_text());
             let ignore = repo::join_ignore(&never, &repo.project_ignore_text());
             let limits = Limits::from_config(&self.cfg);
-            let (seeded, _) = project::seed(&root.path, &patterns, &ignore, limits)?;
-            let matcher = self.sensitive_matcher();
-            patterns.retain(|key| {
-                if !seeded.entries.contains_key(key) {
-                    return false;
-                }
-                if !key.ends_with('/') {
-                    return true;
-                }
-                let rel = Path::new(key.trim_end_matches('/'));
-                match secret_descendants(&root.path, rel, &ignore, limits, &matcher) {
-                    Ok((secrets, _)) if secrets.is_empty() => true,
-                    Ok((secrets, _)) => {
-                        eprintln!(
-                            "dotlore: {}: not tracking {key}, it holds secrets: {}",
-                            root.slug,
-                            secrets.join(", ")
-                        );
-                        false
+            let key = RefusedKey {
+                staging: staging_print,
+                patterns: patterns.clone(),
+                live,
+                ignore: ignore.clone(),
+                limits: (limits.max_file_bytes, limits.max_seed_folder_bytes),
+                sensitive: self.cfg.sensitive_patterns.clone(),
+            };
+            if self.refused.get(&root.slug) == Some(&key) {
+                patterns.clear();
+            } else {
+                let (seeded, _) = project::seed(&root.path, &patterns, &ignore, limits)?;
+                let matcher = self.sensitive_matcher();
+                let mut failed = false;
+                patterns.retain(|key| {
+                    if !seeded.entries.contains_key(key) {
+                        return false;
                     }
-                    Err(e) => {
-                        eprintln!("dotlore: {}: checking {key}: {e:#}", root.slug);
-                        false
+                    if !key.ends_with('/') {
+                        return true;
                     }
+                    let rel = Path::new(key.trim_end_matches('/'));
+                    match secret_descendants(&root.path, rel, &ignore, limits, &matcher) {
+                        Ok((secrets, _)) if secrets.is_empty() => true,
+                        Ok((secrets, _)) => {
+                            eprintln!(
+                                "dotlore: {}: not tracking {key}, it holds secrets: {}",
+                                root.slug,
+                                secrets.join(", ")
+                            );
+                            false
+                        }
+                        Err(e) => {
+                            eprintln!("dotlore: {}: checking {key}: {e:#}", root.slug);
+                            failed = true;
+                            false
+                        }
+                    }
+                });
+                // A failed check is tried again next cycle.
+                if patterns.is_empty() && !failed {
+                    self.refused.insert(root.slug.clone(), key);
+                } else {
+                    self.refused.remove(&root.slug);
                 }
-            });
+            }
         }
         if current && patterns.is_empty() {
             return Ok(());
@@ -2548,9 +2741,19 @@ impl Engine {
     }
 
     /// Matcher for the effective sensitive list. A stored list that no longer
-    /// builds falls back to the builtin one.
-    pub(crate) fn sensitive_matcher(&self) -> SensitiveMatcher {
-        sensitive_matcher_of(&self.cfg)
+    /// builds falls back to the builtin one. Built once per pattern list and
+    /// shared: the key is compared on every call, so a reload or a settings
+    /// merge that changes the list builds a new one.
+    pub(crate) fn sensitive_matcher(&self) -> Arc<SensitiveMatcher> {
+        let mut memo = self.matcher.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*memo {
+            Some((key, m)) if *key == self.cfg.sensitive_patterns => Arc::clone(m),
+            _ => {
+                let m = Arc::new(sensitive_matcher_of(&self.cfg));
+                *memo = Some((self.cfg.sensitive_patterns.clone(), Arc::clone(&m)));
+                m
+            }
+        }
     }
 
     /// `slug`'s include-list and ignore text, the two inputs of the mirror walk.
@@ -2830,6 +3033,23 @@ impl Engine {
         let snap = self.snapshot(&repo, &cloud, slug, live)?;
         drop(g);
         Ok(snap)
+    }
+
+    /// The whole plaintext of one conflict side by its pinned `blob`, for a
+    /// side the snapshot held by size only. One this Mac cannot open is
+    /// refused ([`mirror::Locked`]), never returned sealed.
+    pub fn conflict_blob(&mut self, slug: &str, rel: &Path, blob: &str) -> Result<Vec<u8>> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let repo = self.repo_for(&self.root_cfg(slug)?)?;
+        let bytes = opened(&repo, rel, blob_bytes(&repo.git, blob)?);
+        drop(g);
+        if crypt::is_envelope(&bytes) {
+            return Err(anyhow::Error::new(mirror::Locked {
+                paths: vec![rel.to_path_buf()],
+            }));
+        }
+        Ok(bytes)
     }
 
     /// Save a resolution, but only if every version still matches `snapshot`.
@@ -3714,6 +3934,10 @@ impl Engine {
         // The cloud lost this slug under us: list it again so other devices
         // can link it; `publish` then sends the whole history.
         facts.main = repo.git.rev("refs/heads/main");
+        #[cfg(feature = "bench-counters")]
+        if facts.main.is_some() {
+            eprintln!("dotlore-bench: has_bundles {}", root.slug);
+        }
         if facts.main.is_some() && !cloud.has_bundles(&root.slug, &self.cfg.device_id)? {
             cloud.write_manifest_once(&Manifest {
                 slug: root.slug.clone(),
@@ -4226,7 +4450,7 @@ impl Engine {
             let with_git = full || timers.suspected_wipe_since.is_some();
             let suspected = epoch_lost
                 || self.cfg.roots.iter().any(|r| {
-                    self.own_data_gone(&self.cloud, &r.slug, with_git)
+                    self.own_data_gone(&self.cloud, &r.slug, with_git, false)
                         .unwrap_or(false)
                 });
             if !suspected {
@@ -4448,7 +4672,10 @@ impl Engine {
                 continue;
             }
             let link = if listed.contains(&slug) {
-                let arrived = readable && !permit.list_bundles(&slug).is_empty();
+                let arrived = readable
+                    && !permit
+                        .list_bundles_requesting(&slug, cloud::StubRequest::All)
+                        .is_empty();
                 if !arrived && !grace_over {
                     continue;
                 }
@@ -4555,20 +4782,83 @@ impl Engine {
     /// Stricter than `own_data_lost` alone: once we published, a peer's
     /// bundle carrying what we sent does not count, since a wipe deletes
     /// those too, just later.
-    fn own_data_gone(&self, cloud: &Cloud, slug: &str, with_git: bool) -> Result<bool> {
-        if cloud.has_bundles(slug, &self.cfg.device_id)? {
-            return Ok(false);
-        }
-        if !self.home.join("repos").join(slug).join(".git").exists() {
+    ///
+    /// Memoized per slug in two stages, each under a key read before its
+    /// check runs. `has_bundles` for this device is kept while its bundle
+    /// directory stats the same (one stat, as cheap as the readdir it
+    /// saves). Only without own bundles, the published / `sent` fallback is
+    /// kept under an [`OwnDataKey`]. An idle pass then re-checks unchanged
+    /// state from stats and directory entries alone. `fresh` reads this
+    /// device's bundle directory again whatever the memo holds: every write
+    /// asks that way.
+    fn own_data_gone(
+        &self,
+        cloud: &Cloud,
+        slug: &str,
+        with_git: bool,
+        fresh: bool,
+    ) -> Result<bool> {
+        // `None` when the directory cannot be keyed: `has_bundles` runs.
+        let own_dir = cloud
+            .slug_dir(slug)
+            .ok()
+            .map(|d| d.join("devices").join(&self.cfg.device_id));
+        let own_stat = own_dir.as_deref().and_then(|d| dir_stat(d).ok());
+        let mut memo = self.own_data.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = memo.entry(slug.to_string()).or_default();
+        let kept = match (&m.own, &own_dir, own_stat) {
+            (Some((dir, stat, own)), Some(d), Some(s)) if !fresh && dir == d && *stat == s => {
+                Some(*own)
+            }
+            _ => None,
+        };
+        let own = match kept {
+            Some(own) => own,
+            None => {
+                #[cfg(feature = "bench-counters")]
+                eprintln!("dotlore-bench: has_bundles {slug}");
+                let own = cloud.has_bundles(slug, &self.cfg.device_id)?;
+                m.own = own_dir.zip(own_stat).map(|(d, s)| (d, s, own));
+                own
+            }
+        };
+        let staging = self.home.join("repos").join(slug);
+        if own || !staging.join(".git").exists() {
             return Ok(false);
         }
         let Some(root) = self.cfg.roots.iter().find(|r| r.slug == slug) else {
             return Ok(false);
         };
+        let key = OwnDataKey {
+            base: cloud.base.clone(),
+            staging: repo::own_data_print(&staging, cloud),
+            bundles: cloud.bundle_listing(slug).entries,
+        };
+        if m.key.as_ref() != Some(&key) {
+            m.key = Some(key);
+            m.published = None;
+            m.lost = None;
+        }
         // Published here, or `sent` (set by adoption too) carried by nothing
         // left in the cloud; git runs only for the second.
-        let repo = self.repo_for(root)?;
-        Ok(repo.published_to(cloud)? || (with_git && repo.own_data_lost(cloud)?))
+        let mut repo = None;
+        let published = match m.published {
+            Some(p) => p,
+            None => *m
+                .published
+                .insert(repo.insert(self.repo_for(root)?).published_to(cloud)?),
+        };
+        if published || !with_git {
+            return Ok(published);
+        }
+        if m.lost.is_none() {
+            let repo = match repo {
+                Some(r) => r,
+                None => self.repo_for(root)?,
+            };
+            m.lost = Some(repo.own_data_lost(cloud)?);
+        }
+        Ok(m.lost == Some(true))
     }
 
     /// Refuse a cycle's next cloud write when the gate is closed, or when
@@ -4579,7 +4869,7 @@ impl Engine {
         if !cloud.gate().is_open() {
             return Err(anyhow::Error::new(CloudRefused));
         }
-        if !self.own_data_gone(cloud, slug, true)? {
+        if !self.own_data_gone(cloud, slug, true, true)? {
             return Ok(());
         }
         let since = self
@@ -4809,7 +5099,7 @@ impl Engine {
             .rev("HEAD")
             .ok_or_else(|| anyhow!("{slug} has no commit yet"))?;
         let (live_blob, live_executable) = tree_entry(&repo.git, "HEAD", live)?;
-        let live_bytes = opened(repo, live, blob_bytes(&repo.git, &live_blob)?);
+        let (live_bytes, live_too_large) = conflict_side(repo, live, &live_blob)?;
         let names = cloud.device_names(slug);
         let mut siblings = Vec::new();
         for c in conflict::list(&repo.git)? {
@@ -4817,8 +5107,10 @@ impl Engine {
                 continue;
             }
             let (blob, _) = tree_entry(&repo.git, "HEAD", &c.sibling)?;
+            let (bytes, too_large) = conflict_side(repo, &c.sibling, &blob)?;
             siblings.push(SiblingView {
-                bytes: opened(repo, &c.sibling, blob_bytes(&repo.git, &blob)?),
+                bytes,
+                too_large,
                 blob,
                 path: c.sibling,
                 loser_name: device_name(&names, &c.loser_id8),
@@ -4833,6 +5125,7 @@ impl Engine {
             live_blob,
             live_executable,
             live_bytes,
+            live_too_large,
             root: root_state(&live_root_path(repo, live)?)?,
             siblings,
         })
@@ -5788,6 +6081,43 @@ fn opened(repo: &Repo, rel: &Path, bytes: Vec<u8>) -> Vec<u8> {
         }
         _ => bytes,
     }
+}
+
+/// One conflict side as the resolver holds it: its bytes as [`opened`]
+/// returns them, or no bytes and `Some(size)` when they are over
+/// [`MAX_PREVIEW_BYTES`]. An over-cap blob is never read whole. One that is
+/// an envelope this Mac cannot open keeps its header instead, so the
+/// resolver refuses it as it does a smaller one.
+fn conflict_side(repo: &Repo, rel: &Path, oid: &str) -> Result<(Vec<u8>, Option<u64>)> {
+    // An envelope's plaintext is this much shorter, so one that may still
+    // fit is read whole.
+    let overhead = (crypt::HEADER_LEN + POLY1305_TAG_LEN) as u64;
+    let cap = MAX_PREVIEW_BYTES.saturating_add(overhead);
+    let (mut bytes, over) = repo.git.run_capped(&["cat-file", "blob", oid], cap)?;
+    if over {
+        let sealed = crypt::is_envelope(&bytes);
+        if sealed && !repo.codec().is_some_and(|c| repo::can_open(c, &bytes)) {
+            bytes.truncate(crypt::HEADER_LEN);
+            return Ok((bytes, None));
+        }
+        let size = repo.git.ok(&["cat-file", "-s", oid])?;
+        let size: u64 = size
+            .parse()
+            .with_context(|| format!("unexpected blob size {size:?}"))?;
+        let size = if sealed {
+            size.saturating_sub(overhead)
+        } else {
+            size
+        };
+        return Ok((Vec::new(), Some(size)));
+    }
+    let bytes = opened(repo, rel, bytes);
+    let len = bytes.len() as u64;
+    // Still sealed: kept, so the resolver refuses it.
+    if len > MAX_PREVIEW_BYTES && !crypt::is_envelope(&bytes) {
+        return Ok((Vec::new(), Some(len)));
+    }
+    Ok((bytes, None))
 }
 
 const MAIN: &str = "refs/heads/main";
@@ -7043,6 +7373,41 @@ mod tests {
         );
     }
 
+    /// A refusal is remembered while nothing it was decided from moves. A
+    /// secret removed deep in the folder leaves the folder's own stat as it
+    /// was, so the next staging change is what checks again.
+    #[test]
+    fn a_refused_builtin_folder_is_checked_again_after_a_staging_change() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        let user_home = TempDir::new().unwrap();
+        a.engine.home_dir = user_home.path().canonicalize().unwrap();
+        let codex = a.engine.home_dir.join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("AGENTS.md"), "a\n").unwrap();
+        a.engine.add_root(&codex, Some("home-codex")).unwrap();
+        fs::create_dir_all(codex.join("memories/deep")).unwrap();
+        fs::write(codex.join("memories/MEMORY.md"), "m\n").unwrap();
+        fs::write(codex.join("memories/deep/auth.json"), "{}\n").unwrap();
+        a.engine.sync_root("home-codex").unwrap();
+        assert_eq!(
+            rels(&a.engine.tracked_files("home-codex").unwrap()),
+            ["AGENTS.md"]
+        );
+        // Settles the staging fingerprint the refusal is remembered under.
+        a.engine.sync_root("home-codex").unwrap();
+
+        fs::remove_file(codex.join("memories/deep/auth.json")).unwrap();
+        fs::write(codex.join("AGENTS.md"), "b\n").unwrap();
+        // The first cycle commits the edit; the next one sees it.
+        a.engine.sync_root("home-codex").unwrap();
+        a.engine.sync_root("home-codex").unwrap();
+        assert_eq!(
+            rels(&a.engine.tracked_files("home-codex").unwrap()),
+            ["AGENTS.md", "memories/MEMORY.md"]
+        );
+    }
+
     #[test]
     fn set_pattern_catalog_after_add_root_leaves_the_include_list_unchanged() {
         let provider = TempDir::new().unwrap();
@@ -7353,6 +7718,49 @@ mod tests {
         assert!(
             !staged.lines().any(|l| l == "docs/huge.bin"),
             "too-large file must not be in git ls-files:\n{staged}"
+        );
+    }
+
+    #[test]
+    fn tracked_stats_match_the_tracked_file_list() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        write(&a, "README.md", b"not in the include-list\n");
+        write(&a, "docs/a.md", b"aaaa");
+        write(&a, "docs/gone.md", b"staged, then deleted\n");
+        write(&a, "docs/credentials.json", b"{}\n");
+        write(&a, "docs/cache/x.md", b"ignored\n");
+        add(&mut a);
+        a.engine
+            .set_project_ignore("proj-claude", "docs/cache/\n".into())
+            .unwrap();
+        a.engine.set_max_file_mb(1).unwrap();
+        write(&a, "docs/huge.bin", &vec![b'x'; 1024 * 1024 + 1]);
+        fs::remove_file(a.root.path().join("docs/gone.md")).unwrap();
+
+        let files = a.engine.tracked_files("proj-claude").unwrap();
+        let tier = |rel: &str| files.iter().find(|f| f.rel == rel).map(|f| f.state);
+        assert_eq!(tier("docs/gone.md"), Some(FileSync::Pending));
+        assert_eq!(tier("docs/huge.bin"), Some(FileSync::TooLarge));
+        assert!(files
+            .iter()
+            .any(|f| f.sensitivity == Some(project::Sensitivity::Secret)));
+        assert_eq!(tier("docs/cache/x.md"), None);
+        assert_eq!(tier("README.md"), None);
+
+        let stats = a
+            .engine
+            .tracked_plan("proj-claude")
+            .unwrap()
+            .stats()
+            .unwrap();
+        assert_eq!(
+            stats,
+            TrackedStats {
+                files: files.len(),
+                bytes: files.iter().map(|f| f.bytes).sum(),
+            }
         );
     }
 
@@ -8027,6 +8435,81 @@ mod tests {
         let b_root = b.root.path().to_path_buf();
         b.engine.link_root("proj-claude", &b_root).unwrap();
         assert_eq!(fs::read(b_root.join("CLAUDE.md")).unwrap(), b"one\n");
+    }
+
+    /// The own-data memo answers idle passes, never past a change in the
+    /// slug's cloud bundles: own bundles vanishing between two passes, with
+    /// the staging repo untouched, still start the wipe grace.
+    #[test]
+    fn own_bundles_vanishing_between_passes_start_the_grace() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let cloud = cloud_of(&a);
+        let suspected = |a: &Dev| {
+            Config::load(a.home.path())
+                .unwrap()
+                .epoch_timers
+                .get(&top_key(&cloud.base))
+                .and_then(|t| t.suspected_wipe_since)
+        };
+        // Two passes, so the second one answers from the memo.
+        a.engine.ensure_epoch().unwrap();
+        a.engine.ensure_epoch().unwrap();
+        assert_eq!(suspected(&a), None);
+        assert!(a.engine.cloud.gate().is_open());
+
+        let own = cloud
+            .slug_dir("proj-claude")
+            .unwrap()
+            .join("devices")
+            .join("a".repeat(32));
+        fs::remove_dir_all(own).unwrap();
+        a.engine.ensure_epoch().unwrap();
+        assert!(
+            suspected(&a).is_some(),
+            "a memo hit hid the vanished bundles"
+        );
+        assert!(!a.engine.cloud.gate().is_open());
+    }
+
+    /// The same for a root this Mac only received: the peer bundles that
+    /// carry its `sent` vanishing, with its staging repo untouched, still
+    /// start the wipe grace.
+    #[test]
+    fn peer_bundles_vanishing_under_a_received_root_start_the_grace() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let mut b = device(provider.path(), 'b');
+        let b_root = b.root.path().to_path_buf();
+        b.engine.link_root("proj-claude", &b_root).unwrap();
+        let cloud = cloud_of(&b);
+        let devices = cloud.slug_dir("proj-claude").unwrap().join("devices");
+        assert!(
+            !cloud.has_bundles("proj-claude", &"b".repeat(32)).unwrap(),
+            "B published"
+        );
+        let suspected = |b: &Dev| {
+            Config::load(b.home.path())
+                .unwrap()
+                .epoch_timers
+                .get(&top_key(&cloud.base))
+                .and_then(|t| t.suspected_wipe_since)
+        };
+        b.engine.ensure_epoch().unwrap();
+        b.engine.ensure_epoch().unwrap();
+        assert_eq!(suspected(&b), None);
+
+        fs::remove_dir_all(devices.join("a".repeat(32))).unwrap();
+        b.engine.ensure_epoch().unwrap();
+        assert!(
+            suspected(&b).is_some(),
+            "a memo hit hid the vanished peer bundles"
+        );
+        assert!(!b.engine.cloud.gate().is_open());
     }
 
     #[test]

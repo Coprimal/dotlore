@@ -75,6 +75,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
         .invoke_handler(tauri::generate_handler![
             commands::list_roots,
             commands::tracked_files,
+            commands::tracked_stats,
             commands::read_file,
             commands::conflicts,
             commands::open_resolution,

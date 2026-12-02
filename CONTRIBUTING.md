@@ -112,7 +112,7 @@ pnpm bench:idle --app "$BENCH_BIN" --fixture "$TMPDIR/dotlore-bench/F1"
 BENCH_BIN=/Volumes/Thi2TB/cargo-target/dotlore/release/bundle/macos/Dotlore.app/Contents/MacOS/dotlore
 ```
 
-Do not use `pnpm build`: `scripts/build.sh` ignores its arguments, builds `universal-apple-darwin`, and needs the updater signing key.
+Do not use `pnpm build` here: `scripts/build.sh` builds `universal-apple-darwin` and needs the updater signing key.
 
 **PASS** ("idle near zero"), read from the F1 window-open row (the F3 window-open row only for scaling):
 

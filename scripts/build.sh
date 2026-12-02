@@ -83,6 +83,11 @@ print(json.dumps({"bundle": {"macOS": {"signingIdentity": os.environ["APPLE_SIGN
 ')")
 fi
 
+# Extra arguments go to `tauri build` as they are. A local test build uses
+# `pnpm build --bundles app`: it skips the DMG, whose script drives Finder
+# (opens and resizes the mounted volume's window) on every build.
+tauri_args+=("$@")
+
 # The target dir comes from Cargo's config: a repo-root .cargo/config.toml
 # (gitignored, e.g. an external SSD) or else src-tauri/target. An
 # inherited CARGO_TARGET_DIR would override that config, so drop it, then ask

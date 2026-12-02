@@ -58,7 +58,7 @@ import {
   reportError,
   setBanner,
   subscribeWork,
-  trackedFiles,
+  trackedStats,
 } from "@/lib/ipc";
 import { type LeaveTarget, shouldPromptLeave } from "@/lib/leave-guard";
 import {
@@ -102,14 +102,7 @@ function isLinked(roots: RootRow[], slug: string | null): boolean {
   return roots.find((row) => row.slug === slug)?.linked === true;
 }
 
-function statsOf(files: { bytes: number }[]): TrackedStats {
-  return {
-    files: files.length,
-    bytes: files.reduce((sum, file) => sum + file.bytes, 0),
-  };
-}
-
-/** Counts per slug; `null` when `trackedFiles` failed. Never rejects. */
+/** Counts per slug; `null` when `trackedStats` failed. Never rejects. */
 async function loadTrackedCounts(
   roots: RootRow[],
 ): Promise<Record<string, TrackedStats | null>> {
@@ -117,8 +110,7 @@ async function loadTrackedCounts(
     roots.map(async (row) => {
       if (!row.linked) return [row.slug, emptyTrackedStats] as const;
       try {
-        const files = await trackedFiles(row.slug);
-        return [row.slug, statsOf(files)] as const;
+        return [row.slug, await trackedStats(row.slug)] as const;
       } catch {
         return [row.slug, null] as const;
       }

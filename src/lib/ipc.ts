@@ -1,5 +1,6 @@
 import { isDemoRefusal } from "./demo";
 import { errorMessage } from "./errors";
+import type { TrackedStats } from "./roots";
 import { call, on, type UnlistenFn } from "./tauri-gate";
 import {
   isAlreadyDecided,
@@ -227,6 +228,11 @@ export function listRoots(): Promise<RootRow[]> {
 
 export function trackedFiles(slug: string): Promise<TrackedFile[]> {
   return call("tracked_files", { slug });
+}
+
+/** `trackedFiles`' count and byte total, without the file list. */
+export function trackedStats(slug: string): Promise<TrackedStats> {
+  return call("tracked_stats", { slug });
 }
 
 export function readFile(slug: string, rel: string): Promise<FileContent> {

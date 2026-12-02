@@ -76,17 +76,21 @@ pub struct ReincludeGuard {
     never: Gitignore,
     builtin: Gitignore,
     floor: Gitignore,
-    sensitive: SensitiveMatcher,
+    sensitive: Arc<SensitiveMatcher>,
 }
 
 impl ReincludeGuard {
     /// `never_text` is the never-list alone, without the project list.
-    pub fn new(root: &Path, never_text: &str, sensitive: SensitiveMatcher) -> Result<Self> {
+    pub fn new(
+        root: &Path,
+        never_text: &str,
+        sensitive: impl Into<Arc<SensitiveMatcher>>,
+    ) -> Result<Self> {
         Ok(ReincludeGuard {
             never: build_ignore(root, never_text)?,
             builtin: build_ignore(root, &NEVER_REINCLUDE.join("\n"))?,
             floor: build_ignore(root, &NEVER_FLOOR.join("\n"))?,
-            sensitive,
+            sensitive: sensitive.into(),
         })
     }
 
@@ -286,13 +290,13 @@ impl Codec {
     pub fn new(
         recipient: Option<Recipient>,
         identity: IdentityHandle,
-        matcher: SensitiveMatcher,
+        matcher: impl Into<Arc<SensitiveMatcher>>,
         staging: &Path,
     ) -> Codec {
         Codec {
             recipient,
             identity,
-            matcher: Arc::new(matcher),
+            matcher: matcher.into(),
             cache: Arc::new(Mutex::new(PlainCache {
                 path: staging.join(".git").join(CODEC_CACHE),
                 entries: None,
@@ -673,6 +677,16 @@ fn mirror_root(
         // `delete_stale` ran above with `keep` built from `want`, which holds
         // `rel`, so a skipped entry keeps whatever staging already has.
         let dst = staging.join(rel);
+        let held = holds.contains_key(rel.as_path());
+        // A full stat-cache hit opens, reads and writes nothing: skip it
+        // before the guard below, which costs an `lstat` per component.
+        if !held
+            && cache.as_deref().is_some_and(|c| {
+                stat_hit(c, rel, &dst, walked, codec.is_some_and(|k| k.seals(rel)))
+            })
+        {
+            continue;
+        }
         // A symlinked parent a peer's tree checked out in staging would
         // redirect the write or delete below outside staging: never follow
         // it. A symlink at the leaf is removed, not followed, and replaced.
@@ -1495,12 +1509,8 @@ fn copy_if_changed_cached(
     mut cache: Option<&mut StatCache>,
 ) -> Result<Option<bool>> {
     if let Some(cache) = cache.as_deref_mut() {
-        if let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) {
-            if l == walked
-                && fs::symlink_metadata(dst).is_ok_and(|d| d.is_file() && StatKey::of(&d) == s)
-            {
-                return Ok(Some(false));
-            }
+        if stat_hit(cache, rel, dst, walked, false) {
+            return Ok(Some(false));
         }
         cache.entries.remove(rel);
     }
@@ -1540,6 +1550,24 @@ fn copy_if_changed_cached(
     Ok(Some(true))
 }
 
+/// A full `cache` hit for `rel`: `walked` equals the recorded live key and
+/// an `lstat` of `dst` the recorded staging key. A path to be resealed
+/// (`reseal`) hits only while its staged blob already is an envelope.
+fn stat_hit(
+    cache: &StatCache,
+    rel: &Path,
+    dst: &Path,
+    walked: Option<StatKey>,
+    reseal: bool,
+) -> bool {
+    let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) else {
+        return false;
+    };
+    l == walked
+        && fs::symlink_metadata(dst).is_ok_and(|d| d.is_file() && StatKey::of(&d) == s)
+        && (!reseal || staged_is_envelope(dst))
+}
+
 /// [`copy_if_changed_cached`] through `codec`. Compared by plaintext: a
 /// staged envelope holding the live bytes is kept (cache hit, or opened on a
 /// miss); one this Mac cannot open is left alone and `rel` pushed to
@@ -1559,13 +1587,8 @@ fn copy_if_changed_codec(
 ) -> Result<Option<bool>> {
     let reseal = codec.seals(rel);
     if let Some(cache) = cache.as_deref_mut() {
-        if let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) {
-            if l == walked
-                && fs::symlink_metadata(dst).is_ok_and(|d| d.is_file() && StatKey::of(&d) == s)
-                && (!reseal || staged_is_envelope(dst))
-            {
-                return Ok(Some(false));
-            }
+        if stat_hit(cache, rel, dst, walked, reseal) {
+            return Ok(Some(false));
         }
         cache.entries.remove(rel);
     }
@@ -3390,6 +3413,29 @@ mod tests {
             StatKey::of(&fs::symlink_metadata(&dst).unwrap());
         assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
         assert_eq!(fs::read(&dst).unwrap(), b"evil");
+    }
+
+    /// H2 with the stat cache: the guard runs after the hit check, so a
+    /// staging parent swapped for a symlink makes a miss, and the miss is
+    /// never written through it.
+    #[test]
+    fn a_stat_cache_miss_under_a_symlinked_staging_parent_writes_nothing() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("x/a.md"), "live");
+        let mut cache = warm_cache();
+        assert!(cached(&root, &staging, &["x/a.md"], &mut cache).changed);
+        assert!(!cached(&root, &staging, &["x/a.md"], &mut cache).changed);
+        assert!(cache.entries.contains_key(Path::new("x/a.md")));
+
+        let outside = td.path().join("outside");
+        put(&outside.join("a.md"), "outside");
+        fs::remove_dir_all(staging.join("x")).unwrap();
+        symlink(&outside, staging.join("x")).unwrap();
+        let rep = cached(&root, &staging, &["x/a.md"], &mut cache);
+
+        assert_eq!(fs::read(outside.join("a.md")).unwrap(), b"outside");
+        assert_eq!(rep.skipped_symlinks, vec![PathBuf::from("x/a.md")]);
     }
 
     /// Safety: keys taken inside the racy window are never recorded, so a

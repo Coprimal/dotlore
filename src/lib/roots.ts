@@ -39,7 +39,7 @@ export type SeedingRoot = {
   name: string;
 };
 
-/** File count and byte total for one project, from its tracked-file list. */
+/** File count and byte total for one project. Mirrors `engine::TrackedStats`. */
 export type TrackedStats = {
   files: number;
   bytes: number;

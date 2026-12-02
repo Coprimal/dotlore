@@ -370,18 +370,27 @@ impl AppState {
                 daemon_tx,
                 rx,
                 move |status| {
+                    #[cfg(feature = "bench-counters")]
+                    eprintln!("dotlore-bench: status emit");
                     let _ = handle.emit("dotlore://status", payload_from(&daemon_engine, status));
                     // A pass may have dropped the identity (the joined
                     // epoch changed) or installed one (encryption enabled).
                     session.sync(&handle);
                 },
                 move |running| {
+                    #[cfg(feature = "bench-counters")]
+                    eprintln!(
+                        "dotlore-bench: cycle {}",
+                        if running { "start" } else { "end" }
+                    );
                     let _ = cycle_handle.emit("dotlore://cycle", running);
                 },
                 // First cycle only: a partial payload. The UI overlays
                 // statuses by slug, so the roots not reached yet keep
                 // `Checking`.
                 move |so_far| {
+                    #[cfg(feature = "bench-counters")]
+                    eprintln!("dotlore-bench: status emit (root)");
                     let _ = root_handle.emit(
                         "dotlore://status",
                         payload_from(&root_engine, Ok(so_far.to_vec())),
@@ -557,6 +566,7 @@ mod tests {
             live_blob: "0".into(),
             live_executable: false,
             live_bytes: b"x".to_vec(),
+            live_too_large: None,
             root: None,
             siblings: vec![],
         }

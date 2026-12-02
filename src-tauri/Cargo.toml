@@ -62,6 +62,12 @@ objc2-foundation = { version = "0.3.0", default-features = false, features = [
     "NSValue",
 ] }
 
+[features]
+# Bench-only: `dotlore-bench: …` lines on stderr that scripts/bench-idle.sh
+# counts (encryption_status calls, status emits, daemon cycles). Off in every
+# normal build.
+bench-counters = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

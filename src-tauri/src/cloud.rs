@@ -11,7 +11,7 @@
 //! `<base>/_keys/<seq:06>-<device-id>.json`, write-once too. Nothing here is
 //! ever rewritten or deleted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -90,6 +90,33 @@ pub struct Bundle {
     pub device: String,
     pub seq: u64,
     pub path: PathBuf,
+}
+
+/// Which iCloud bundle stubs [`Cloud::list_bundles_requesting`] asks to
+/// download.
+pub enum StubRequest<'a> {
+    /// Every stub.
+    All,
+    /// Only a stub whose seq is past `consumed[device]` (0 when absent),
+    /// never one of `skip`'s: what a fetch takes once it materialises.
+    Unconsumed {
+        skip: Option<&'a str>,
+        consumed: &'a BTreeMap<String, u64>,
+    },
+}
+
+impl StubRequest<'_> {
+    /// Whether the stub of `device`'s file `inner` is asked for.
+    fn wants(&self, device: &str, inner: &str) -> bool {
+        match self {
+            StubRequest::All => true,
+            StubRequest::Unconsumed { skip, consumed } => {
+                *skip != Some(device)
+                    && bundle_seq(inner)
+                        .is_some_and(|seq| seq > consumed.get(device).copied().unwrap_or(0))
+            }
+        }
+    }
 }
 
 /// One bundle name seen by [`Cloud::bundle_listing`]: a plain bundle file or
@@ -449,17 +476,37 @@ impl Cloud {
     /// Every visible bundle, sorted by `(device, seq)`.
     ///
     /// Only regular files named exactly six ASCII digits plus `.bundle`
-    /// count. iCloud dataless stubs (`.<name>.icloud`) trigger a best-effort
-    /// download and are skipped for this pass.
+    /// count. iCloud dataless stubs (`.<name>.icloud`) are skipped and not
+    /// downloaded; [`Cloud::list_bundles_requesting`] asks for them.
     pub fn list_bundles(&self, slug: &str) -> Vec<Bundle> {
+        self.scan_bundles(slug, None).0
+    }
+
+    /// [`Cloud::list_bundles`], plus a best-effort download of the stubs
+    /// `request` names. They stay skipped for this pass.
+    pub fn list_bundles_requesting(&self, slug: &str, request: StubRequest) -> Vec<Bundle> {
+        let (bundles, stubs) = self.scan_bundles(slug, Some(&request));
+        for stub in stubs {
+            download_stub(&stub);
+        }
+        bundles
+    }
+
+    /// The bundles, and the materialised paths of the stubs `request` names.
+    fn scan_bundles(
+        &self,
+        slug: &str,
+        request: Option<&StubRequest>,
+    ) -> (Vec<Bundle>, Vec<PathBuf>) {
         let mut out = Vec::new();
+        let mut stubs = Vec::new();
         let devices = match self.slug_dir(slug) {
             Ok(d) => d.join("devices"),
-            Err(_) => return out,
+            Err(_) => return (out, stubs),
         };
         let dev_dirs = match fs::read_dir(&devices) {
             Ok(d) => d,
-            Err(_) => return out,
+            Err(_) => return (out, stubs),
         };
         for dev in dev_dirs.flatten() {
             let dev_dir = dev.path();
@@ -483,8 +530,8 @@ impl Cloud {
                     // `"...icloud"` yields `"."` and `"....icloud"` yields
                     // `".."`; every constructed cloud path goes through the
                     // same guard.
-                    if plain_name(inner) {
-                        download_stub(&dev_dir.join(inner));
+                    if plain_name(inner) && request.is_some_and(|r| r.wants(&device, inner)) {
+                        stubs.push(dev_dir.join(inner));
                     }
                     continue;
                 }
@@ -504,7 +551,8 @@ impl Cloud {
             }
         }
         out.sort_by(|a, b| a.device.cmp(&b.device).then(a.seq.cmp(&b.seq)));
-        out
+        stubs.sort();
+        (out, stubs)
     }
 
     /// Every bundle name under `slug`, iCloud stubs included, plus whether
@@ -945,7 +993,7 @@ impl Cloud {
     /// every file directly in `devices/<device>/`.
     ///
     /// Reads the directories itself rather than going through `list_bundles`,
-    /// which asks iCloud to download every stub it meets — a status poll must
+    /// which skips stubs, and never asks for a download — a status poll must
     /// not pull files back down. A `.<name>.icloud` stub is an evicted file,
     /// and iCloud only evicts what it has uploaded, so it counts as uploaded
     /// without asking `probe`. `*.part` temp files are mid-publish and never
@@ -1484,8 +1532,14 @@ mod tests {
         })
         .unwrap();
 
-        let entry = |seq, is_stub| ListedBundle {
-            device: "dev1".into(),
+        // A peer with one consumed stub (2) and one unconsumed stub (3).
+        let peer_dir = c.slug_dir("s").unwrap().join("devices").join("dev2");
+        fs::create_dir_all(&peer_dir).unwrap();
+        fs::write(peer_dir.join(".000002.bundle.icloud"), "").unwrap();
+        fs::write(peer_dir.join(".000003.bundle.icloud"), "").unwrap();
+
+        let entry = |device: &str, seq, is_stub| ListedBundle {
+            device: device.into(),
             seq,
             is_stub,
         };
@@ -1493,9 +1547,26 @@ mod tests {
             c.bundle_listing("s"),
             Listing {
                 manifest: true,
-                entries: vec![entry(1, false), entry(2, true)],
+                entries: vec![
+                    entry("dev1", 1, false),
+                    entry("dev1", 2, true),
+                    entry("dev2", 2, true),
+                    entry("dev2", 3, true),
+                ],
             }
         );
+
+        // As dev1: its own stub and the consumed peer stub are listed but
+        // never requested; only the unconsumed peer stub is.
+        let consumed = BTreeMap::from([("dev2".to_string(), 2)]);
+        let request = StubRequest::Unconsumed {
+            skip: Some("dev1"),
+            consumed: &consumed,
+        };
+        let (bundles, requested) = c.scan_bundles("s", Some(&request));
+        assert_eq!(bundles.iter().map(|b| b.seq).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(requested, vec![peer_dir.join("000003.bundle")]);
+        assert!(c.scan_bundles("s", None).1.is_empty());
     }
 
     #[test]

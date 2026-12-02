@@ -33,7 +33,7 @@ use crate::engine::{
     self, AddRootStart, ConflictView, DeletedFile, Engine, EntryKind, EntryView, HistoryVersion,
     ImportAgentsReport, InspectedEntry, PendingChange, ResolutionSnapshot, ResolveOutcome,
     RestoreChoice, RestoreResult, RootStatus, Seen, SiblingView, TrackOutcome, TrackedFile,
-    WipeReport,
+    TrackedPlan, TrackedStats, WipeReport, MAX_PREVIEW_BYTES,
 };
 use crate::git;
 use crate::mirror;
@@ -51,9 +51,6 @@ const ICLOUD: &str = "Library/Mobile Documents/com~apple~CloudDocs";
 /// Inside `~`, where File Provider clients such as Google Drive, Dropbox and
 /// OneDrive mount each account.
 const CLOUD_STORAGE: &str = "Library/CloudStorage";
-
-/// Files larger than this are not loaded into the webview.
-const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
 /// What a content command returns while encryption is on, Dotlore is
 /// locked and the content is Secret, sticky or sealed (README design rule
@@ -261,6 +258,8 @@ pub async fn list_roots(state: State<'_, AppState>) -> Result<Vec<RootRow>, Stri
     .map_err(front_msg)?
 }
 
+/// The engine mutex is held only while [`Engine::tracked_plan`] reads the
+/// inputs; the live walk and `git ls-files` run after it is released.
 #[tauri::command]
 pub async fn tracked_files(
     state: State<'_, AppState>,
@@ -268,14 +267,37 @@ pub async fn tracked_files(
 ) -> Result<Vec<TrackedFile>, String> {
     let engine = state.shared_engine()?;
     tauri::async_runtime::spawn_blocking(move || {
-        engine
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .tracked_files(&slug)
+        tracked_plan(&engine, &slug)?
+            .files()
             .map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// [`tracked_files`]'s count and byte total, without the file list.
+#[tauri::command]
+pub async fn tracked_stats(
+    state: State<'_, AppState>,
+    slug: String,
+) -> Result<TrackedStats, String> {
+    let engine = state.shared_engine()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        tracked_plan(&engine, &slug)?
+            .stats()
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `slug`'s [`TrackedPlan`]. The engine guard drops when this returns.
+fn tracked_plan(engine: &SharedEngine, slug: &str) -> Result<TrackedPlan, String> {
+    engine
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tracked_plan(slug)
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -382,7 +404,15 @@ pub async fn resolve_binary(
     let snap = state
         .get_snapshot(&slug, &rel)
         .ok_or_else(|| "open the conflict first".to_string())?;
-    let content = binary_content(&snap, &keep, sibling.as_deref())?;
+    let engine = state.shared_engine().map_err(front_msg)?;
+    let session = state.session.clone();
+    let held = snap.clone();
+    let content = tauri::async_runtime::spawn_blocking(move || {
+        let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
+        binary_content(&mut e, &session.identity, &held, &keep, sibling.as_deref())
+    })
+    .await
+    .map_err(front_msg)??;
     // Resolving a live path clears every sibling of that path; the chosen
     // content is the one survivor.
     let discarded: Vec<PathBuf> = snap.siblings.iter().map(|s| s.path.clone()).collect();
@@ -975,6 +1005,8 @@ pub async fn wipe_cloud_data(
 /// Encryption state for the UI; see [`EncryptionStatusDto`].
 #[tauri::command]
 pub async fn encryption_status(state: State<'_, AppState>) -> Result<EncryptionStatusDto, String> {
+    #[cfg(feature = "bench-counters")]
+    eprintln!("dotlore-bench: encryption_status");
     let engine = state.shared_engine().map_err(front_msg)?;
     let identity = state.session.identity.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1689,9 +1721,13 @@ pub fn login_item_enabled(state: State<'_, AppState>) -> bool {
     login_item::is_enabled(&state.home_dir)
 }
 
+/// Off the main thread: `launchctl` can take a while.
 #[tauri::command]
-pub fn set_login_item(state: State<'_, AppState>, on: bool) -> Result<(), String> {
-    login_item::set(&state.home_dir, on).map_err(front_err)
+pub async fn set_login_item(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    let home_dir = state.home_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || login_item::set(&home_dir, on).map_err(front_err))
+        .await
+        .map_err(front_msg)?
 }
 
 /// True once after the tray's Settings row built the window.
@@ -1763,20 +1799,41 @@ async fn apply_resolution(
     Ok(result)
 }
 
-/// Bytes of the chosen side, taken from the held snapshot.
+/// Bytes of the chosen side, taken from the held snapshot. A side it holds
+/// by size only ([`SiblingView::too_large`]) is read whole from its pinned
+/// blob.
 fn binary_content(
+    engine: &mut Engine,
+    identity: &IdentityHandle,
     snap: &ResolutionSnapshot,
     keep: &str,
     sibling: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    match (keep, sibling) {
-        ("live", None) => Ok(snap.live_bytes.clone()),
-        ("live", Some(_)) => Err(front_msg("sibling only applies with keep other")),
-        ("other", s) => Ok(pick_other(snap, s)?.bytes.clone()),
-        (other, _) => Err(front_msg(format!(
-            "keep must be live or other, not {other}"
-        ))),
+    let (rel, blob, bytes, too_large) = match (keep, sibling) {
+        ("live", None) => (
+            &snap.live,
+            &snap.live_blob,
+            &snap.live_bytes,
+            snap.live_too_large,
+        ),
+        ("live", Some(_)) => return Err(front_msg("sibling only applies with keep other")),
+        ("other", s) => {
+            let side = pick_other(snap, s)?;
+            (&side.path, &side.blob, &side.bytes, side.too_large)
+        }
+        (other, _) => {
+            return Err(front_msg(format!(
+                "keep must be live or other, not {other}"
+            )))
+        }
+    };
+    if too_large.is_none() {
+        return Ok(bytes.clone());
     }
+    let gate = Gate::load(&engine.home, identity, &snap.slug)?;
+    engine
+        .conflict_blob(&snap.slug, rel, blob)
+        .map_err(|e| gate.content_err(e))
 }
 
 fn pick_other<'a>(
@@ -1907,13 +1964,20 @@ fn background_disk() {
     }
 }
 
-/// Valid UTF-8 on every side, or the whole resolution is binary.
+/// Valid UTF-8 on every side and none over the preview cap, or the whole
+/// resolution is binary.
 fn binary_mode(snap: &ResolutionSnapshot) -> bool {
-    std::str::from_utf8(&snap.live_bytes).is_err()
+    snap.live_too_large.is_some()
+        || std::str::from_utf8(&snap.live_bytes).is_err()
         || snap
             .siblings
             .iter()
-            .any(|s| std::str::from_utf8(&s.bytes).is_err())
+            .any(|s| s.too_large.is_some() || std::str::from_utf8(&s.bytes).is_err())
+}
+
+/// A side's size: the real one for a side held by size only.
+fn side_len(bytes: &[u8], too_large: Option<u64>) -> usize {
+    too_large.map_or(bytes.len(), |n| n as usize)
 }
 
 fn utf8_text(bytes: &[u8], binary: bool) -> Option<String> {
@@ -1929,7 +1993,7 @@ fn sibling_dto(view: &SiblingView, me: &str, binary: bool) -> SiblingDto {
         device_name: view.loser_name.clone(),
         is_me: view.loser_id8 == me,
         text: utf8_text(&view.bytes, binary),
-        bytes_len: view.bytes.len(),
+        bytes_len: side_len(&view.bytes, view.too_large),
     }
 }
 
@@ -1952,7 +2016,7 @@ pub(crate) fn resolution_dto(
         live: snap.live.to_string_lossy().into_owned(),
         live_text: utf8_text(&snap.live_bytes, binary),
         binary,
-        live_bytes_len: snap.live_bytes.len(),
+        live_bytes_len: side_len(&snap.live_bytes, snap.live_too_large),
         siblings: snap
             .siblings
             .iter()
@@ -3993,6 +4057,56 @@ mod tests {
         unlock_sync(&fx.engine.home.clone(), &key, PASSWORD).unwrap();
         let (_, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
         assert!(dto.secret, "a sticky resolution is not marked Secret");
+    }
+
+    /// A conflict side over the preview cap is held by its size only and
+    /// resolves as binary; one exactly at the cap is still text.
+    #[test]
+    fn a_conflict_side_over_the_preview_cap_is_binary() {
+        let mut fx = fixture();
+        let key = IdentityHandle::default();
+        let slug = fx.slug.clone();
+        let cap = MAX_PREVIEW_BYTES as usize;
+        let plant = |fx: &Fx, len: usize| {
+            let sibling = "CLAUDE.conflict-bbbbbbbb-abc1234.md";
+            let staging = fx.engine.home.join("repos").join(&fx.slug);
+            fs::write(staging.join(sibling), vec![b'a'; len]).unwrap();
+            let git = staging_git(fx);
+            git.ok(&["add", "-A"]).unwrap();
+            git.ok(&["commit", "-m", "conflict"]).unwrap();
+        };
+
+        plant(&fx, cap);
+        let (_, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, "CLAUDE.md").unwrap();
+        assert!(!dto.binary, "a side at the cap is not text");
+        assert_eq!(dto.siblings[0].bytes_len, cap);
+        assert_eq!(dto.siblings[0].text.as_deref().map(str::len), Some(cap));
+
+        // Just over the cap (read whole, then measured), and far over it
+        // (never read whole).
+        let mut snap = None;
+        for len in [cap + 1, 2 * cap] {
+            plant(&fx, len);
+            let (s, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, "CLAUDE.md").unwrap();
+            assert!(dto.binary, "a side of {len} bytes is not binary");
+            assert!(dto.live_text.is_none() && dto.siblings[0].text.is_none());
+            assert_eq!(dto.siblings[0].bytes_len, len, "not the real size");
+            assert_eq!(dto.live_bytes_len, b"one\n".len());
+            snap = Some(s);
+        }
+        let snap = snap.unwrap();
+
+        // Keeping it writes all of it, not the empty bytes the snapshot held.
+        let content = binary_content(&mut fx.engine, &key, &snap, "other", None).unwrap();
+        assert_eq!(content, vec![b'a'; 2 * cap]);
+        let discard: Vec<PathBuf> = snap.siblings.iter().map(|s| s.path.clone()).collect();
+        let out =
+            apply_resolution_sync(&mut fx.engine, &key, &slug, &snap, &discard, &content).unwrap();
+        assert!(matches!(out, ResolveOutcome::Applied(_)), "{out:?}");
+        assert_eq!(
+            fs::read(fx.root.path().join("CLAUDE.md")).unwrap(),
+            vec![b'a'; 2 * cap]
+        );
     }
 
     #[test]
