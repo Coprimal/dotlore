@@ -185,6 +185,15 @@ describe("overlayStatuses", () => {
     expect(overlayStatuses([previous], [linkedRow({ rev: "r2" })])[0]?.rev).toBe("r2");
     expect(overlayStatuses([previous], [linkedRow({ rev: null })])[0]?.rev).toBe("r1");
   });
+
+  it("keeps a row's identity when the payload changes nothing in it", () => {
+    const previous = linkedRow({ status: { kind: "Conflicts", detail: 1 }, rev: "r1" });
+    // Every push is freshly deserialized: equal values, new objects.
+    const same = linkedRow({ status: { kind: "Conflicts", detail: 1 }, rev: "r1" });
+    expect(overlayStatuses([previous], [same])[0]).toBe(previous);
+    expect(overlayStatuses([previous], [{ ...same, rev: null }])[0]).toBe(previous);
+    expect(overlayStatuses([previous], [{ ...same, rev: "r2" }])[0]).not.toBe(previous);
+  });
 });
 
 describe("revsToReload", () => {

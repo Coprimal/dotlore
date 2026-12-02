@@ -1,3 +1,5 @@
+import { memo } from "react";
+
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
@@ -84,7 +86,12 @@ type TreeNodeProps = {
   onHistory?: (rel: string) => void;
 };
 
-export function TreeNode({
+/**
+ * Memoized: a status push re-renders `FileTree`, and a row whose props did
+ * not change skips it. Named apart so its own children use the memoized
+ * `TreeNode`.
+ */
+export const TreeNode = memo(function TreeNodeRow({
   node,
   depth,
   selectedRel,
@@ -266,7 +273,7 @@ export function TreeNode({
       ) : null}
     </>
   );
-}
+});
 
 function StatusMark({ status }: { status: FileStatus }) {
   return (

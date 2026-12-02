@@ -21,7 +21,7 @@ import {
 import {
   BLOCKED,
   encryptionStatus,
-  listenStatus,
+  listenCycle,
   reportError,
   wipeCloudData,
   type WipeOptions,
@@ -189,9 +189,10 @@ export function WipeCloudDataAlert({
     }
   }
 
-  // Read on open and again on every `dotlore://status` push while open: the
-  // first merged read is pinned as what the user saw, later reads only show
-  // whether the cloud moved on since (README design rule 11).
+  // Read on open and again at the end of every daemon cycle while open (an
+  // unchanged `dotlore://status` is not sent again): the first merged read
+  // is pinned as what the user saw, later reads only show whether the cloud
+  // moved on since (README design rule 11).
   useEffect(() => {
     if (!open) return;
     let live = true;
@@ -210,7 +211,9 @@ export function WipeCloudDataAlert({
         });
     };
     read();
-    const unlisten = listenStatus(read);
+    const unlisten = listenCycle((running) => {
+      if (!running) read();
+    });
     return () => {
       live = false;
       void unlisten.then((stop) => stop());

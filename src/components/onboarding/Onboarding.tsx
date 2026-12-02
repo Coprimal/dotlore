@@ -26,8 +26,8 @@ import { errorMessage } from "@/lib/errors";
 import {
   encryptionStatus,
   finishOnboarding,
+  listenCycle,
   listenSession,
-  listenStatus,
 } from "@/lib/ipc";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import {
@@ -376,14 +376,17 @@ function EncryptionStep({
     setLatestSettled(settled(next));
   }, []);
 
-  // `joining` / `settings_merged` change only on status pushes; unlocking
-  // pushes a session event.
+  // `joining` / `settings_merged` change only in a daemon cycle, and an
+  // unchanged status is not pushed again: read at each cycle's end.
+  // Unlocking pushes a session event.
   useEffect(() => {
     void read();
-    const unStatus = listenStatus(() => void read());
+    const unCycle = listenCycle((running) => {
+      if (!running) void read();
+    });
     const unSession = listenSession(() => void read());
     return () => {
-      void unStatus.then((stop) => stop());
+      void unCycle.then((stop) => stop());
       void unSession.then((stop) => stop());
     };
   }, [read]);

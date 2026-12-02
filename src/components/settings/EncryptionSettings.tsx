@@ -52,8 +52,8 @@ import {
   confirmDowngrade,
   dismissEncryptionNotice,
   encryptionStatus,
+  listenCycle,
   listenSession,
-  listenStatus,
   lock,
   reportError,
   setEncryptionChoice,
@@ -69,8 +69,9 @@ import {
 } from "@/lib/types";
 
 /**
- * `encryption_status`, read on mount and again on every `dotlore://status`
- * and `dotlore://session` push. `null` until the first read lands.
+ * `encryption_status`, read on mount and again at the end of every daemon
+ * cycle (an unchanged `dotlore://status` is not sent again) and on every
+ * `dotlore://session` push. `null` until the first read lands.
  */
 export function useEncryptionStatus(): [EncryptionStatus | null, () => void] {
   const [status, setStatus] = useState<EncryptionStatus | null>(null);
@@ -85,10 +86,12 @@ export function useEncryptionStatus(): [EncryptionStatus | null, () => void] {
 
   useEffect(() => {
     refresh();
-    const unStatus = listenStatus(() => refresh());
+    const unCycle = listenCycle((running) => {
+      if (!running) refresh();
+    });
     const unSession = listenSession(() => refresh());
     return () => {
-      void unStatus.then((fn) => fn());
+      void unCycle.then((fn) => fn());
       void unSession.then((fn) => fn());
     };
   }, [refresh]);

@@ -14,7 +14,7 @@ import { listEntries, reportError } from "@/lib/ipc";
 import { useRoots } from "@/lib/roots";
 import type { EntryView } from "@/lib/types";
 
-import { loadSensitiveFiles, type SensitiveProject } from "./sensitive-files";
+import { loadSensitiveFiles, sensitiveReloadKey, type SensitiveProject } from "./sensitive-files";
 import { SensitiveTree, type SensitiveSelection } from "./SensitiveTree";
 
 const NOTICE = "Files that match your sensitive patterns, in every project.";
@@ -37,7 +37,8 @@ function Centered({ children }: { children: ReactNode }) {
 }
 
 export function SensitivePanel() {
-  const { locked, cycleGen } = useRoots();
+  const { locked, roots } = useRoots();
+  const reloadKey = sensitiveReloadKey(roots);
   const [status] = useEncryptionStatus();
   const unlocked = status?.unlocked === true;
   const [projects, setProjects] = useState<SensitiveProject[] | null>(null);
@@ -60,10 +61,11 @@ export function SensitivePanel() {
     }
   }, []);
 
-  // A cycle or an unlock can change tracked files; `reload` keeps a selection that still exists.
+  // A root whose rev moved, or an unlock, can change tracked files; `reload` keeps a
+  // selection that still exists.
   useEffect(() => {
     void reload();
-  }, [reload, cycleGen, unlocked]);
+  }, [reload, reloadKey, unlocked]);
 
   function targetOf(slug: string, rel: string): EntryView | null {
     return untrackTarget(rel, "file", entries[slug] ?? []);

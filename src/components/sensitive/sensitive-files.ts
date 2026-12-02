@@ -1,6 +1,6 @@
 import { listRoots, trackedFiles } from "@/lib/ipc";
 import { compareAlpha, compareRoots } from "@/lib/order";
-import type { TrackedFile } from "@/lib/types";
+import type { RootRow, TrackedFile } from "@/lib/types";
 
 /** One project's Secret files. */
 export type SensitiveProject = {
@@ -28,4 +28,15 @@ export async function loadSensitiveFiles(): Promise<SensitiveProject[]> {
     groups.push({ slug: row.slug, displayName: row.name, root: row.path, files });
   });
   return groups;
+}
+
+/**
+ * What the Sensitive list depends on from the status pushes: the roots and each one's
+ * change key. A cycle that changed nothing keeps the same key, so the list is not reloaded.
+ */
+export function sensitiveReloadKey(rows: RootRow[]): string {
+  return rows
+    .map((row) => `${row.slug}:${row.linked ? 1 : 0}:${row.rev ?? ""}`)
+    .sort()
+    .join("\n");
 }

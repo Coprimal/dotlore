@@ -2,7 +2,7 @@ import { createContext, useContext, useSyncExternalStore } from "react";
 
 import { getWorkSnapshot, subscribeWork, type ErrorLogEntry } from "./ipc";
 
-import type { LinkableRow, RootRow } from "./types";
+import type { LinkableRow, RootRow, RootStatus } from "./types";
 
 export type AppView =
   | "root"
@@ -262,11 +262,17 @@ export function overlayStatuses(rows: RootRow[], live: RootRow[]): RootRow[] {
   const bySlug = new Map(live.map((row) => [row.slug, row]));
   return rows.map((row) => {
     const next = row.linked ? bySlug.get(row.slug) : undefined;
+    if (!next) return row;
     // A rev-less payload (`notify`) carries no information: keep the last rev.
-    return next
-      ? { ...row, status: next.status, rev: next.rev ?? row.rev }
-      : row;
+    const rev = next.rev ?? row.rev;
+    // The same row when nothing in it moved, so memoized readers skip it.
+    if (rev === row.rev && sameStatus(next.status, row.status)) return row;
+    return { ...row, status: next.status, rev };
   });
+}
+
+function sameStatus(a: RootStatus, b: RootStatus): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /** The linked slugs whose rev moved since their counts were loaded. */

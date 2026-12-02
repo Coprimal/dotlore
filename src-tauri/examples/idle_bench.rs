@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! idle_bench seed   --out DIR --shape f1|f3 --scale N [--devices D] [--receive-only]
+//!                   [--choice plain]
 //! idle_bench cycles --out DIR -k K [--daemon-path]
 //! ```
 //!
@@ -14,6 +15,9 @@
 //! `--receive-only` (two devices only) swaps the roles: device 2 adds and
 //! publishes every root, and the measured device 1 only links them onto empty
 //! folders, so it never publishes a bundle of its own.
+//!
+//! `--choice plain` records device 1's encryption choice last, as the app's
+//! `set_encryption_choice` command does; without it the fixture is undecided.
 //!
 //! `cycles` times device 1's `sync_all` (one first cycle, then K idle ones)
 //! and one `tracked_files` pass over all roots, and writes `DIR/cycles.json`.
@@ -96,7 +100,7 @@ fn main() -> Result<()> {
         Some("cycles") => cycles(&args[1..]),
         _ => bail!(
             "usage:\n  idle_bench seed --out DIR --shape f1|f3 --scale N [--devices D] \
-             [--receive-only]\n  idle_bench cycles --out DIR -k K [--daemon-path]"
+             [--receive-only] [--choice plain]\n  idle_bench cycles --out DIR -k K [--daemon-path]"
         ),
     }
 }
@@ -202,7 +206,10 @@ fn check_base_counts() -> Result<()> {
 
 fn seed(args: &[String]) -> Result<()> {
     let (args, receive_only) = switch(args, "--receive-only");
-    let f = flags(&args, &["--out", "--shape", "--scale", "--devices"])?;
+    let f = flags(
+        &args,
+        &["--out", "--shape", "--scale", "--devices", "--choice"],
+    )?;
     let out = PathBuf::from(required(&f, "--out")?);
     let shape = required(&f, "--shape")?.to_string();
     let factor = match shape.as_str() {
@@ -258,12 +265,22 @@ fn seed(args: &[String]) -> Result<()> {
     if tracked != expected {
         bail!("device 1 tracks {tracked} files, expected {expected}");
     }
+    let choice = flag(&f, "--choice");
+    if let Some(choice) = choice {
+        dev1.set_encryption_choice(choice, None)?;
+        let info = dev1.encryption_status()?;
+        if info.choice.as_deref() != Some(choice) {
+            bail!("device 1 choice is {:?}, expected {choice:?}", info.choice);
+        }
+        println!("  dev1 encryption choice {choice}");
+    }
 
     let fixture = json!({
         "shape": shape,
         "scale": scale,
         "devices": devices,
         "receive_only": receive_only,
+        "choice": choice,
     });
     fs::write(
         out.join("fixture.json"),

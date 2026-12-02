@@ -18,8 +18,8 @@ import {
 import { isDemoMode, onDemoModeEnd } from "@/lib/demo";
 import {
   encryptionStatus,
+  listenCycle,
   listenSession,
-  listenStatus,
   onboardingState,
 } from "@/lib/ipc";
 import { useRoots, useTaskLabel, useTrackConfirm } from "@/lib/roots";
@@ -115,8 +115,9 @@ function TipButton({
 
 /**
  * Hosted once in `App`, next to `UnlockDialog`. Re-evaluates on launch, after
- * a refresh or a root's `rev` change, on every `dotlore://status` and
- * `dotlore://session` push, and when a task (such as a track) finishes.
+ * a refresh or a root's `rev` change, on every `dotlore://session` push, at
+ * a daemon cycle's end until the last read is settled with no prompt a cycle
+ * could open, and when a task (such as a track) finishes.
  */
 export function EncryptionUpgradePrompt({
   initialState = "none",
@@ -150,6 +151,16 @@ export function EncryptionUpgradePrompt({
    * choice re-pins it, whichever `evaluate` that is.
    */
   const repinRef = useRef(false);
+  /**
+   * The last read found merged settings, no join or approval waiting, and
+   * no prompt that a daemon cycle could open: cycle ends read nothing until
+   * another trigger reads again. A cycle event carries no encryption state.
+   * Safe only because `Session::sync` (src-tauri/src/state.rs) emits
+   * `dotlore://session` whenever `encryption_on`, `unlocked` or `notice`
+   * changes, and every session event reads again: if that payload drops one
+   * of those fields, a quiet prompt stops seeing remote changes.
+   */
+  const quietRef = useRef(false);
   // The info dialog focuses itself, not "Later": a focused button opens its
   // tooltip at once.
   const infoRef = useRef<HTMLDivElement>(null);
@@ -202,12 +213,18 @@ export function EncryptionUpgradePrompt({
   }, []);
 
   const evaluate = useCallback(
-    async (): Promise<void> => {
+    async (fromPush = false): Promise<void> => {
+      // Before the generation bump: a skipped push must not drop a read in
+      // flight.
+      if (fromPush && quietRef.current) return;
+      quietRef.current = false;
       const gen = ++genRef.current;
       // Its own Confirm is in flight: hold everything until it settles.
       if (confirmingRef.current) return;
       // The tour: its reads are demo answers. It re-runs when the tour ends.
       if (isDemoMode()) return;
+      // No cloud folder: nothing to ask about. A new one changes `revKey`.
+      if (shownRef.current === null && providerRef.current === null) return;
       let status: EncryptionStatus;
       let pending: boolean;
       try {
@@ -227,6 +244,16 @@ export function EncryptionUpgradePrompt({
 
       if (current === null) {
         if (providerRef.current === null) return;
+        // Pushes keep reading while one could still open a prompt: until a
+        // merge, a join or an approval ends, and while this Mac has no key
+        // (a re-key elsewhere may bring a new epoch with no session event).
+        // Busy, a Secret file and the tour re-read when they change.
+        const steady =
+          status.settings_merged &&
+          !status.joining &&
+          !status.pendingChange &&
+          !pending &&
+          !(status.enabled && !status.key_cached);
         const next = upgradePromptState(
           status,
           pending,
@@ -235,9 +262,18 @@ export function EncryptionUpgradePrompt({
           busyRef.current,
           false,
         );
-        if (next === "none") return;
+        if (next === "none") {
+          quietRef.current = steady;
+          return;
+        }
         // The costly input, only once everything else says `choice`.
-        if (next === "choice" && !(await hasSecret())) return;
+        if (next === "choice" && !(await hasSecret())) {
+          // A load that failed or met the tour was not kept: retry it.
+          if (gen === genRef.current) {
+            quietRef.current = steady && secretRef.current !== null;
+          }
+          return;
+        }
         if (gen !== genRef.current || busyRef.current || isDemoMode()) return;
         show({ kind: next, status });
         return;
@@ -328,12 +364,16 @@ export function EncryptionUpgradePrompt({
     [evaluate],
   );
 
-  // `settings_merged` / `joining` change only on status pushes.
+  // `settings_merged` / `joining` change only in a daemon cycle, and an
+  // unchanged status is not pushed again: a cycle's end reads only while
+  // they may still change the answer.
   useEffect(() => {
-    const unStatus = listenStatus(() => void evaluate());
+    const unCycle = listenCycle((running) => {
+      if (!running) void evaluate(true);
+    });
     const unSession = listenSession(() => void evaluate());
     return () => {
-      void unStatus.then((stop) => stop());
+      void unCycle.then((stop) => stop());
       void unSession.then((stop) => stop());
     };
   }, [evaluate]);

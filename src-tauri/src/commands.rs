@@ -244,6 +244,9 @@ fn resolve_in_root(root: &config::Root, rel: &str) -> Result<PathBuf> {
 /// freezes the window.
 #[tauri::command]
 pub async fn list_roots(state: State<'_, AppState>) -> Result<Vec<RootRow>, String> {
+    // These rows are all `Checking`: the next status goes out even when
+    // unchanged, so a new page (or the tour's end) gets the real ones.
+    state.status_gate.forget();
     let home = state.home.clone();
     let home_dir = state.home_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1865,6 +1868,9 @@ fn pick_other<'a>(
 /// Emit the current config as status and ask the daemon to reload.
 fn notify(app: &AppHandle, state: &AppState) -> Result<(), String> {
     let _ = app.emit("dotlore://status", status_payload(state));
+    // Sent around the gate: the reload's payload must replace these rows
+    // even when it equals the last cycle's.
+    state.status_gate.forget();
     state.send(Cmd::Reload).map_err(front_msg)
 }
 

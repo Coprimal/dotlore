@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, LockKeyhole, RefreshCw } from "lucide-react";
 
 import { useEncryptionSession } from "@/components/settings/EncryptionSettings";
@@ -204,17 +204,29 @@ export function Footer() {
     };
   }, [inResolver, selectedSlug, statusKey]);
 
+  // A root's rev moves when this Mac published (or merged) a new `main`.
+  const revKey = roots.map((row) => `${row.slug}\0${row.rev ?? ""}`).join("\n");
+  /** The rev key of the last answer, and whether it said uploading. */
+  const probedRef = useRef<{ key: string; uploading: boolean } | null>(null);
+
   useEffect(() => {
     if (!shouldPollUpload) {
+      probedRef.current = null;
       setUpload(UNKNOWN_UPLOAD);
       return;
     }
     // The probe takes the home lock a cycle holds, so it waits the cycle out.
     if (cycling) return;
-    // `allRoots` gets a new identity on every daemon status push, so a cycle
-    // that published a new bundle asks the provider again.
-    return pollUpload(cloudUpload, setUpload);
-  }, [shouldPollUpload, cycling, allRoots]);
+    // Ask the provider again only after a publish, or to resume an upload
+    // poll (or a probe) the cycle cancelled; an unchanged push or cycle end
+    // asks nothing.
+    const last = probedRef.current;
+    if (last?.key === revKey && !last.uploading) return;
+    return pollUpload(cloudUpload, (state) => {
+      probedRef.current = { key: revKey, uploading: state.kind === "Uploading" };
+      setUpload(state);
+    });
+  }, [shouldPollUpload, cycling, revKey]);
 
   const navRels =
     !resolvingRel

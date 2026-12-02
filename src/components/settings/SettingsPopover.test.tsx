@@ -201,7 +201,7 @@ vi.mock("@/lib/ipc", () => ({
   changePassword: () => Promise.resolve(),
   setEncryptionChoice: () => Promise.resolve(),
   dismissEncryptionNotice: () => Promise.resolve(),
-  listenStatus: () => Promise.resolve(() => {}),
+  listenCycle: () => Promise.resolve(() => {}),
   listenSession: () => Promise.resolve(() => {}),
   reportError,
   WIPE_LABEL: "Wiping cloud data…",

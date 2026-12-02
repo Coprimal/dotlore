@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { encryptionStatus } from "@/lib/ipc";
 import {
   emptyRootsState,
   RootsContext,
@@ -97,9 +98,45 @@ vi.mock("@/components/ui/alert-dialog", () => {
   };
 });
 
-function render(node: ReactNode): string {
+// SSR runs no effects: while `effects.run` is on, the component's
+// `useEffect` runs its body at once, so its listeners subscribe.
+const effects = vi.hoisted(() => ({
+  run: false,
+  onCycleEnd: null as null | (() => void),
+}));
+
+vi.mock("react", async () => {
+  const actual = await vi.importActual<typeof import("react")>("react");
+  return {
+    ...actual,
+    useEffect: (effect: () => void, deps?: unknown[]) => {
+      if (effects.run) effect();
+      else actual.useEffect(effect, deps);
+    },
+  };
+});
+
+vi.mock("@/lib/ipc", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/ipc")>("@/lib/ipc");
+  return {
+    ...actual,
+    encryptionStatus: vi.fn(),
+    onboardingState: vi.fn(async () => ({ pending: false })),
+    listenCycle: vi.fn(async (handler: (running: boolean) => void) => {
+      effects.onCycleEnd = () => handler(false);
+      return () => {};
+    }),
+    listenSession: vi.fn(async () => () => {}),
+  };
+});
+
+function render(
+  node: ReactNode,
+  overrides: Partial<RootsContextValue> = {},
+): string {
   const value = {
     ...emptyRootsState,
+    ...overrides,
     refreshRoots: async () => {},
     locked: false,
   } as unknown as RootsContextValue;
@@ -219,5 +256,57 @@ describe("EncryptionUpgradePrompt", () => {
     expect(html).toContain("Encrypt sensitive files (recommended)");
     expect(html).not.toContain('data-slot="dialog-close"');
     expect(html).not.toContain('data-slot="alert-dialog-cancel"');
+  });
+});
+
+describe("EncryptionUpgradePrompt cycle ends", () => {
+  const read = vi.mocked(encryptionStatus);
+  const flush = () => new Promise((done) => setTimeout(done, 0));
+
+  /** Mount with `status` to read, then count the reads `cycles` cycle ends make. */
+  async function readsAtCycleEnds(
+    status: EncryptionStatus,
+    cycles: number,
+  ): Promise<number> {
+    read.mockReset();
+    read.mockResolvedValue(status);
+    // Drop an earlier test's handler (assign, so tsc does not narrow it to null).
+    Object.assign(effects, { onCycleEnd: null });
+    effects.run = true;
+    try {
+      render(<EncryptionUpgradePrompt />, { providerDir: "/cloud" });
+    } finally {
+      effects.run = false;
+    }
+    await flush();
+    // The mount read the status, and the listener subscribed.
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(effects.onCycleEnd).not.toBeNull();
+
+    read.mockClear();
+    for (let i = 0; i < cycles; i++) {
+      effects.onCycleEnd?.();
+      await flush();
+    }
+    return read.mock.calls.length;
+  }
+
+  it("reads nothing at cycle ends once a choice is recorded", async () => {
+    const status: EncryptionStatus = { ...UNDECIDED, choice: "plain" };
+    expect(await readsAtCycleEnds(status, 5)).toBe(0);
+  });
+
+  // Each row shows no prompt and settles every other term of `steady`, so
+  // only its own term keeps cycle ends reading.
+  it.each<[string, EncryptionStatus]>([
+    // A re-key from another Mac waits for this Mac's approval.
+    [
+      "a change waits for approval",
+      { ...ON_ELSEWHERE, key_cached: true, pendingChange: "rekey" },
+    ],
+    // Encrypted elsewhere, no key here; no epoch id, so no info to show.
+    ["this Mac has no key", { ...ON_ELSEWHERE, epoch_id: null }],
+  ])("reads again at a cycle end while %s", async (_, status) => {
+    expect(await readsAtCycleEnds(status, 1)).toBe(1);
   });
 });

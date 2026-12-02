@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 
 import { Check, ChevronDown, KeyRound, Loader2, Plus, RefreshCw } from "lucide-react";
 
@@ -426,16 +426,20 @@ export function FileTree() {
     [files],
   );
   const showSensitiveOnly = sensitiveOnly && hasSecret;
-  const querying = query.trim().length > 0;
+  // The field shows each key at once; the tree filters behind it. Everything
+  // that shapes the tree reads the deferred query, so the urgent render does
+  // not open every folder of the unfiltered tree.
+  const deferredQuery = useDeferredValue(query);
+  const querying = deferredQuery.trim().length > 0;
   const filtering = querying || showSensitiveOnly || sizeBand !== null;
   const visibleTree = useMemo(() => {
     const matched = filterTree(
       tree,
-      query,
+      deferredQuery,
       showSensitiveOnly ? (rel) => sensitivityByRel.get(rel) === "secret" : undefined,
     );
     return sizeBand ? filterTreeBySize(matched, sizeBand) : matched;
-  }, [tree, query, showSensitiveOnly, sensitivityByRel, sizeBand]);
+  }, [tree, deferredQuery, showSensitiveOnly, sensitivityByRel, sizeBand]);
 
   useEffect(() => {
     if (!hasSecret) setSensitiveOnly(false);
@@ -484,6 +488,25 @@ export function FileTree() {
       if (target) setQuickTarget(target);
     },
     [conflictViewsByRel],
+  );
+
+  // Stable, so a memoized `TreeNode` skips a render that changed nothing.
+  const onSelectNode = useCallback(
+    (path: string) => {
+      if (conflictSet.has(path) && selectedSlug) {
+        openResolver(selectedSlug, path);
+      } else {
+        selectFile(path);
+      }
+    },
+    [conflictSet, selectedSlug, openResolver, selectFile],
+  );
+
+  const onHistory = useCallback(
+    (rel: string) => {
+      if (selectedSlug) showHistory(selectedSlug, rel);
+    },
+    [selectedSlug, showHistory],
   );
 
   if (seedingItem) {
@@ -599,18 +622,12 @@ export function FileTree() {
             conflictSet={conflictSet}
             isOpen={isOpen}
             onToggle={onToggle}
-            onSelect={(path) => {
-              if (conflictSet.has(path) && selectedSlug) {
-                openResolver(selectedSlug, path);
-              } else {
-                selectFile(path);
-              }
-            }}
+            onSelect={onSelectNode}
             entries={entries}
             onUntrack={setUntrackTarget}
             onMarkSensitive={markSensitive}
             markSensitiveDisabled={locked}
-            onHistory={(rel) => showHistory(root.slug, rel)}
+            onHistory={onHistory}
             rootPath={root.path}
             maxFileBytes={maxFileBytes}
             sensitivityByRel={sensitivityByRel}
