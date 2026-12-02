@@ -1,3 +1,14 @@
+## v0.10.1 (2026-12-02)
+
+### Sensitive files
+
+- **Turning encryption on, or wiping cloud data, no longer resets what each project tracks.** A wipe used to rebuild every project from the default patterns, dropping the files and folders you had added by hand, the ones you had stopped tracking, and each project's own ignore list. Dotlore now keeps all three, and a Mac that rejoins the new cloud folder does the same for a project only it tracks. If 0.10.0 already reset your projects, add the lost entries again in each project. Files on disk were never touched. [#aad6a3b0](https://github.com/Coprimal/dotlore/commit/aad6a3b0)
+- **Show or hide the password.** Every password field has a toggle to reveal what you typed. [#87cae15d](https://github.com/Coprimal/dotlore/commit/87cae15d)
+
+### Desktop app
+
+- **A footer icon when encryption is on.** The status bar shows a lock icon while sensitive files are encrypted. [#5f1c79af](https://github.com/Coprimal/dotlore/commit/5f1c79af)
+
 ## v0.10.0 (2026-12-02)
 
 ### Sensitive files
