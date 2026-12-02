@@ -172,7 +172,10 @@ pub fn resolve(tx: &Transaction, live: &Path, siblings: &[PathBuf], content: &[u
             }
         }
     }
-    tx.git.ok(&["add", "--", &live_spec])?;
+    // A mode-120000 entry written over keeps its mode on `add`. Unstaged,
+    // the path is untracked: `-f`, so a copied `.gitignore` cannot drop it.
+    repo::unstage_overwritten_links(&tx.git, &tx.worktree, std::slice::from_ref(&live_spec))?;
+    tx.git.ok(&["add", "-f", "--", &live_spec])?;
     tx.git
         .ok(&["commit", "-m", &format!("resolve {}", live.display())])?;
     Ok(())
@@ -1568,6 +1571,8 @@ mod tests {
         let home = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let repo = Repo::init(home.path(), "proj-claude", root.path(), "Mac A Pro", ID_A).unwrap();
+        // A staging repo checked out by an older build, before `core.symlinks=false`.
+        repo.git.ok(&["config", "core.symlinks", "true"]).unwrap();
         write(&repo.staging, "elsewhere.json", b"untouched");
         std::os::unix::fs::symlink("elsewhere.json", repo.staging.join("settings.json")).unwrap();
         repo.git.ok(&["add", "-A"]).unwrap();
@@ -1586,6 +1591,40 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// Under `core.symlinks=false` a mode-120000 entry is checked out as a
+    /// plain file, and `git add` would keep the link mode over the chosen
+    /// text, which receivers then drop: the resolve commits a regular file.
+    #[test]
+    fn resolve_over_a_symlink_entry_commits_a_regular_file() {
+        let home = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let repo = Repo::init(home.path(), "proj-claude", root.path(), "Mac A Pro", ID_A).unwrap();
+        write(home.path(), "link-text", b"elsewhere.json");
+        let src = home.path().join("link-text");
+        let oid = repo
+            .git
+            .ok(&["hash-object", "-w", "--", src.to_str().unwrap()])
+            .unwrap();
+        let info = format!("120000,{oid},settings.json");
+        repo.git
+            .ok(&["update-index", "--add", "--cacheinfo", &info])
+            .unwrap();
+        // A `.gitignore` copied in from the tracked root governs that
+        // project's repo, never ours: the regular file is staged anyway.
+        write(&repo.staging, ".gitignore", b"*.json\n");
+        repo.git.ok(&["add", "-f", "--", ".gitignore"]).unwrap();
+        repo.git.ok(&["commit", "-m", "seed"]).unwrap();
+
+        let tx = repo.begin_tx(PK, "HEAD", resolve_index).unwrap();
+        resolve(&tx, Path::new("settings.json"), &[], b"merged").unwrap();
+
+        let tree = tx
+            .git
+            .ok(&["ls-tree", "HEAD", "--", "settings.json"])
+            .unwrap();
+        assert!(tree.starts_with("100644 blob "), "{tree}");
     }
 
     /// With a sealing codec, the chosen text of a Secret path is committed

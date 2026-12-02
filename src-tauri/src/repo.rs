@@ -295,6 +295,9 @@ impl Repo {
             ("merge.conflictstyle", "merge"),
             ("gc.auto", "0"),
             ("commit.gpgsign", "false"),
+            // A peer's mode-120000 blob checks out as a plain file, never a
+            // symlink a capture could write or delete through.
+            ("core.symlinks", "false"),
         ] {
             r.git.ok(&["config", k, v])?;
         }
@@ -425,16 +428,10 @@ impl Repo {
         fs::read_to_string(self.staging.join(project::PROJECT_IGNORE_FILE)).unwrap_or_default()
     }
 
-    /// The capture guard for this root's project list, or `None` when no
-    /// project line starts with `!` (nothing can be re-included).
+    /// The capture guard for this root: `NEVER_FLOOR` whatever the committed
+    /// never-list says, plus the project list's `!` re-includes. Always
+    /// `Some`, since the floor applies to every root.
     pub fn reinclude_guard(&self) -> Result<Option<mirror::ReincludeGuard>> {
-        let negates = self
-            .project_ignore_text()
-            .lines()
-            .any(|l| l.trim_start().starts_with('!'));
-        if !negates {
-            return Ok(None);
-        }
         Ok(Some(mirror::ReincludeGuard::new(
             &self.root,
             &self.never_ignore_text(),
@@ -524,6 +521,7 @@ impl Repo {
         allow_empty_first: bool,
         _report: &mirror::MirrorReport,
     ) -> Result<bool> {
+        unstage_overwritten_links(&self.git, &self.staging, &[])?;
         stage_worktree(&self.git, &self.staging)?;
         // A held file the user edited is committed with the incoming
         // envelope beside it, in this same commit (see `supersede_held`).
@@ -1546,7 +1544,10 @@ impl Repo {
                 continue;
             }
             if let Some(oid) = &e.incoming {
-                let sibling = self.write_sibling(rel, e.from.as_deref(), oid)?;
+                // Not written: the entry stays held, not superseded.
+                let Some(sibling) = self.write_sibling(rel, e.from.as_deref(), oid)? else {
+                    continue;
+                };
                 self.git
                     .ok(&["add", "-f", "--", &literal_path(&sibling)?])?;
             }
@@ -1559,14 +1560,24 @@ impl Repo {
     /// Write blob `oid` into the staging worktree as the conflict sibling of
     /// `rel` (named for device `from`, or [`UNKNOWN_ID8`]) and return the
     /// sibling's rel. The bytes are copied as is: an envelope stays sealed.
-    fn write_sibling(&self, rel: &Path, from: Option<&str>, oid: &str) -> Result<PathBuf> {
-        let bytes = blob_bytes(&self.git, oid)?;
+    /// `None`, with nothing written, when a symlink is on the sibling's
+    /// staging path: it would redirect the write outside staging.
+    fn write_sibling(&self, rel: &Path, from: Option<&str>, oid: &str) -> Result<Option<PathBuf>> {
         let id8 = from
             .filter(|f| f.len() == 8 && f.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or(UNKNOWN_ID8);
         let name = crate::conflict::sibling_name(rel, id8, &oid[..7]);
-        write_staged(&self.staging.join(&name), &bytes, false)?;
-        Ok(name)
+        let path = self.staging.join(&name);
+        if mirror::symlink_on_path(&self.staging, &path) {
+            eprintln!(
+                "dotlore: not writing the sibling of held {}: a symlink is on its staging path",
+                rel.display()
+            );
+            return Ok(None);
+        }
+        let bytes = blob_bytes(&self.git, oid)?;
+        write_staged(&path, &bytes, false)?;
+        Ok(Some(name))
     }
 
     /// The unlock pass: settle every held path now that an identity may be
@@ -1747,8 +1758,24 @@ impl Repo {
             });
         }
 
+        // A symlinked staging parent would redirect the sibling and the
+        // capture below (a write or a remove) outside staging.
+        if mirror::symlink_on_path(&self.staging, &self.staging.join(rel)) {
+            eprintln!(
+                "dotlore: not capturing held {}: a symlink is on its staging path",
+                rel.display()
+            );
+            return Ok(Settled::Wait(
+                "a symlink is on its staging path".to_string(),
+            ));
+        }
         if let Some(oid) = &e.incoming {
-            stage.push(self.write_sibling(rel, e.from.as_deref(), oid)?);
+            let Some(sibling) = self.write_sibling(rel, e.from.as_deref(), oid)? else {
+                return Ok(Settled::Wait(
+                    "a symlink is on its staging path".to_string(),
+                ));
+            };
+            stage.push(sibling);
         }
         self.capture_held(codec, rel, current.as_ref())?;
         stage.push(rel.to_path_buf());
@@ -2402,6 +2429,7 @@ impl Transaction {
                 let _ = fs::remove_file(self.worktree.join(rel));
             }
         }
+        unstage_overwritten_links(g, &self.worktree, &[])?;
         stage_worktree(g, &self.worktree)?;
         // A file the user deleted during the apply is captured here, not by
         // `commit_local`: keep it in the trash before `L` is committed.
@@ -2918,6 +2946,59 @@ fn stage_worktree(git: &Git, worktree: &Path) -> Result<()> {
         git.ok(&args)?;
     }
     git.ok(&["add", "-u"])?;
+    Ok(())
+}
+
+/// Under `core.symlinks=false` git checks a mode-120000 entry out as a plain
+/// file holding the link text, and `git add` keeps the recorded mode
+/// whatever is written over it; receivers drop non-regular modes, so the
+/// path would stop syncing for good. Every stage-0 such entry under `specs`
+/// (literal pathspecs; the whole index when empty) whose worktree file no
+/// longer holds the link text leaves the index, so the next add records a
+/// regular file. One untouched since checkout stays as it is.
+pub(crate) fn unstage_overwritten_links(
+    git: &Git,
+    worktree: &Path,
+    specs: &[String],
+) -> Result<()> {
+    let mut args = vec!["ls-files", "-s", "-z", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    let out = git.run(&args)?;
+    if !out.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let mut drop = Vec::new();
+    // "<mode> SP <oid> SP <stage> TAB <path>"
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&entry[..tab]);
+        let f: Vec<&str> = meta.split(' ').collect();
+        let ["120000", oid, "0"] = f.as_slice() else {
+            continue;
+        };
+        let Ok(rel) = std::str::from_utf8(&entry[tab + 1..]) else {
+            continue;
+        };
+        let path = worktree.join(rel);
+        if mirror::symlink_on_path(worktree, &path)
+            || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        if fs::read(&path)? != blob_bytes(git, oid)? {
+            drop.push(literal(rel));
+        }
+    }
+    for chunk in drop.chunks(ADD_CHUNK) {
+        let mut args = vec!["rm", "--cached", "-f", "-q", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        git.ok(&args)?;
+    }
     Ok(())
 }
 
@@ -3661,6 +3742,44 @@ mod tests {
                 "missing {want}:\n{tracked}"
             );
         }
+    }
+
+    /// Under `core.symlinks=false` a peer's mode-120000 entry checks out as a
+    /// plain file, and `git add` keeps the recorded mode whatever is written
+    /// over it. Receivers drop non-regular modes, so the path would stop
+    /// syncing for good: a capture over it is committed as a regular file.
+    #[test]
+    fn a_capture_over_a_peer_symlink_entry_commits_a_regular_file() {
+        let fx = fixture();
+        fx.write("CLAUDE.md", b"one\n");
+        assert!(fx.commit());
+        let g = &fx.repo.git;
+        let text = fx.home.path().join("link-text");
+        fs::write(&text, b"/Users/x/.ssh/id_rsa").unwrap();
+        let oid = g
+            .ok(&["hash-object", "-w", "--", text.to_str().unwrap()])
+            .unwrap();
+        let info = format!("120000,{oid},CLAUDE.md");
+        g.ok(&["update-index", "--cacheinfo", &info]).unwrap();
+        g.ok(&["commit", "-m", "peer"]).unwrap();
+        g.ok(&["checkout", "--", "CLAUDE.md"]).unwrap();
+        assert!(fs::symlink_metadata(fx.repo.staging.join("CLAUDE.md"))
+            .unwrap()
+            .is_file());
+
+        fs::write(fx.root.path().join("CLAUDE.md"), b"two\n").unwrap();
+        assert!(fx.commit());
+
+        let tree = g.ok(&["ls-tree", "HEAD", "--", "CLAUDE.md"]).unwrap();
+        assert!(tree.starts_with("100644 blob "), "{tree}");
+        assert_eq!(g.ok(&["show", "HEAD:CLAUDE.md"]).unwrap(), "two");
+        // What a receiver takes from this history.
+        let entries = project::read(&fx.repo.staging).unwrap().tracked();
+        let changes = fx.repo.changes_since(None, "HEAD", &entries).unwrap();
+        assert!(
+            changes.iter().any(|(_, p)| p == Path::new("CLAUDE.md")),
+            "{changes:?}"
+        );
     }
 
     #[test]
@@ -5013,6 +5132,33 @@ mod tests {
         }
     }
 
+    /// The publish backstop keeps the builtin Secret floor: under a custom
+    /// sensitive list without it, a tracked plaintext `.npmrc` is refused.
+    #[test]
+    fn refuse_plaintext_keeps_the_builtin_secret_floor() {
+        let mut fx = fixture();
+        let cloud = fx.cloud();
+        fx.write("CLAUDE.md", b"one\n");
+        fx.write(".npmrc", b"TOKEN=plain\n");
+        fx.commit();
+
+        let id = crypt::generate().unwrap();
+        let cfg = crate::config::Config {
+            sensitive_patterns: Some(vec!["*.secret".into()]),
+            ..Default::default()
+        };
+        let staging = fx.repo.staging.clone();
+        fx.repo.set_codec(mirror::Codec::new(
+            Some(id.recipient()),
+            Arc::new(RwLock::new(Some(id))),
+            crate::engine::sensitive_matcher_of(&cfg),
+            &staging,
+        ));
+        let err = fx.repo.publish(&cloud).unwrap_err();
+        let refused = err.downcast_ref::<PlaintextRefused>().expect("not refused");
+        assert_eq!(refused.paths, vec![PathBuf::from(".npmrc")]);
+    }
+
     /// An untracked file's plaintext blob stays in `main`'s tree. A Secret
     /// pattern added later that matches it never blocks publishing: only a
     /// tracked plaintext Secret path is refused, and once it is resealed
@@ -5422,6 +5568,55 @@ mod tests {
         );
         // Nothing left to capture.
         assert!(!h.b.commit_local(false, h.b_home.path()).unwrap().0);
+    }
+
+    /// H2: a held path whose staging parent is a symlink (a peer's tree
+    /// checked it out) stays held: neither its capture nor its sibling is
+    /// written through the symlink, outside staging.
+    #[test]
+    fn apply_held_never_writes_through_a_symlinked_staging_parent() {
+        let h = held_npmrc();
+        let mut ledger = h.b.held().unwrap();
+        let e = ledger.remove(Path::new(NPMRC)).unwrap();
+        let rel = PathBuf::from("sub").join(NPMRC);
+        ledger.insert(rel.clone(), e);
+        h.b.save_held(&ledger).unwrap();
+        fs::create_dir_all(h.b_root.path().join("sub")).unwrap();
+        fs::write(h.b_root.path().join(&rel), b"TOKEN=edit\n").unwrap();
+        let outside = h.b_home.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, h.b.staging.join("sub")).unwrap();
+        h.set_locked(false);
+
+        let out = h.b.apply_held().unwrap();
+
+        assert!(out.kept.is_empty(), "{out:?}");
+        assert_eq!(out.waiting.len(), 1, "{out:?}");
+        assert_eq!(out.waiting[0].0, rel);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(h.b.held().unwrap().contains_key(&rel));
+    }
+
+    /// H2, the capture pass: a held path under a symlinked staging parent is
+    /// not superseded, and its sibling is never written through the
+    /// symlink, outside staging.
+    #[test]
+    fn supersede_held_never_writes_through_a_symlinked_staging_parent() {
+        let h = held_npmrc();
+        let mut ledger = h.b.held().unwrap();
+        let e = ledger.remove(Path::new(NPMRC)).unwrap();
+        let rel = PathBuf::from("sub").join(NPMRC);
+        ledger.insert(rel.clone(), e);
+        h.b.save_held(&ledger).unwrap();
+        let outside = h.b_home.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, h.b.staging.join("sub")).unwrap();
+
+        let got = h.b.supersede_held();
+
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(got.unwrap(), None);
+        assert!(!h.b.held().unwrap()[&rel].superseded);
     }
 
     /// A reconcile with a held path keeps it at the baseline even once the

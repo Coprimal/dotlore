@@ -1,15 +1,19 @@
-import { X } from "lucide-react";
+import { Lock, X } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { compareAlpha } from "@/lib/order";
+
+const FIXED_LABEL = "Built in: always sensitive";
 
 export function SettingsSeedList({
   id,
   label,
   hint,
   lines,
+  fixedLines = [],
   disabled,
   catalog,
   action,
@@ -20,6 +24,8 @@ export function SettingsSeedList({
   label?: string;
   hint: string;
   lines: string[];
+  /** Lines always in effect: shown locked, never removable. */
+  fixedLines?: string[];
   disabled: boolean;
   catalog?: ReactNode;
   action?: ReactNode;
@@ -28,7 +34,9 @@ export function SettingsSeedList({
 }) {
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
-  const visible = lines
+  const fixed = new Set(fixedLines);
+  const shown = [...fixedLines, ...lines.filter((line) => !fixed.has(line))];
+  const visible = shown
     .filter((line) => line.toLowerCase().includes(query.toLowerCase()))
     .sort(compareAlpha);
 
@@ -43,13 +51,13 @@ export function SettingsSeedList({
     if (disabled) return;
     const trimmed = draft.trim();
     if (trimmed.length === 0) return;
-    if (lines.includes(trimmed)) return;
+    if (shown.includes(trimmed)) return;
     onCommit([...lines, trimmed]);
     setDraft("");
   }
 
   const list =
-    lines.length === 0 ? (
+    shown.length === 0 ? (
       <p className="text-xs text-muted-foreground">No entries</p>
     ) : visible.length === 0 ? (
       <p className="text-xs text-muted-foreground">No matches</p>
@@ -61,17 +69,33 @@ export function SettingsSeedList({
             className="flex items-center gap-2 rounded-2xl bg-muted/40 px-3 py-1.5 font-mono text-xs"
           >
             <span className="min-w-0 flex-1 truncate">{line}</span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              className="text-muted-foreground"
-              aria-label={`Remove ${line}`}
-              disabled={disabled}
-              onClick={() => removeLine(line)}
-            >
-              <X aria-hidden />
-            </Button>
+            {fixed.has(line) ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span
+                      className="inline-flex size-6 shrink-0 items-center justify-center text-muted-foreground"
+                      aria-label={FIXED_LABEL}
+                    />
+                  }
+                >
+                  <Lock aria-hidden className="size-3" />
+                </TooltipTrigger>
+                <TooltipContent>{FIXED_LABEL}</TooltipContent>
+              </Tooltip>
+            ) : (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="text-muted-foreground"
+                aria-label={`Remove ${line}`}
+                disabled={disabled}
+                onClick={() => removeLine(line)}
+              >
+                <X aria-hidden />
+              </Button>
+            )}
           </div>
         ))}
       </div>

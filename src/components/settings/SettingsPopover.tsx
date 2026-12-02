@@ -47,6 +47,7 @@ import {
   appHome,
   applyDefaultIgnore,
   applyDefaultPatterns,
+  builtinSensitivePatterns,
   defaultIgnore,
   deviceName,
   listDevices,
@@ -539,6 +540,7 @@ export function SettingsNeverList() {
 export function SettingsSensitive() {
   const { locked } = useRoots();
   const [lines, setLines] = useState<string[]>([]);
+  const [builtins, setBuiltins] = useState<string[]>([]);
   const [status] = useEncryptionStatus();
   const [addedWhileOn, setAddedWhileOn] = useState(false);
   const [wipeOpen, setWipeOpen] = useState(false);
@@ -548,6 +550,11 @@ export function SettingsSensitive() {
       .then(setLines)
       .catch(() => {
         // getter failed; leave the list empty
+      });
+    void builtinSensitivePatterns()
+      .then(setBuiltins)
+      .catch(() => {
+        // getter failed; no line shows locked
       });
   }, []);
 
@@ -599,6 +606,7 @@ export function SettingsSensitive() {
         id="sensitive-patterns"
         hint="Files matching these names are marked sensitive and need confirmation before tracking. Lines starting with ! are exceptions."
         lines={lines}
+        fixedLines={builtins}
         disabled={locked}
         addPlaceholder="e.g. *.pem"
         onCommit={(next) => {

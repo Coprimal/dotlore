@@ -783,6 +783,11 @@ export function sensitivePatterns(): Promise<string[]> {
   return call("sensitive_patterns");
 }
 
+/** The builtin sensitive patterns: always in effect, whatever the list says. */
+export function builtinSensitivePatterns(): Promise<string[]> {
+  return call("builtin_sensitive_patterns");
+}
+
 export function setSensitivePatterns(patterns: string[]): Promise<void> {
   return run(() => call("set_sensitive_patterns", { patterns }));
 }

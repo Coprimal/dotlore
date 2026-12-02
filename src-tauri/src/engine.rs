@@ -2282,12 +2282,27 @@ impl Engine {
     /// Waits while the root is missing or its first history has not arrived:
     /// writing then would fork the history its peers publish.
     fn migrate_root(&mut self, g: &HomeLock, root: &Root) -> Result<()> {
+        let staging = self.home.join("repos").join(&root.slug);
+        // A staging repo from before `Repo::init` set `core.symlinks=false`:
+        // a plain read every cycle, `git` only while the line is missing.
+        if fs::read_to_string(staging.join(".git/config")).is_ok_and(|t| !symlinks_off(&t)) {
+            let set = Repo::open(
+                &self.home,
+                &root.slug,
+                &root.path,
+                &self.cfg.device_name,
+                &self.cfg.device_id,
+            )
+            .and_then(|r| r.git.ok(&["config", "core.symlinks", "false"]));
+            if let Err(e) = set {
+                eprintln!("dotlore: {}: setting core.symlinks: {e:#}", root.slug);
+            }
+        }
         if root.initializing || !root_present(&root.path) {
             return Ok(());
         }
         let current =
             self.cfg.root_revs.get(&root.slug).copied().unwrap_or(0) >= project::BUILTIN_REV;
-        let staging = self.home.join("repos").join(&root.slug);
         let ignore_path = staging.join(project::IGNORE_FILE);
         let catalog = project::catalog_for(root, &self.home_dir);
         // Only Claude has `projects/`; other roots would only mint a commit.
@@ -2408,7 +2423,7 @@ impl Engine {
         ))
     }
 
-    /// `slug`'s capture guard, `None` when its project list has no `!` line.
+    /// `slug`'s capture guard (see [`Repo::reinclude_guard`]).
     pub(crate) fn reinclude_guard(&self, slug: &str) -> Result<Option<mirror::ReincludeGuard>> {
         self.repo_for(&self.root_cfg(slug)?)?.reinclude_guard()
     }
@@ -5394,6 +5409,21 @@ fn ignored_prefix(ignore: &ignore::gitignore::Gitignore, rel: &Path) -> Option<(
     None
 }
 
+/// Whether git config text sets `symlinks = false` in its `[core]` section.
+fn symlinks_off(config: &str) -> bool {
+    let mut core = false;
+    config.lines().map(str::trim).any(|line| {
+        if line.starts_with('[') {
+            core = line.eq_ignore_ascii_case("[core]");
+            return false;
+        }
+        core && line
+            .split_whitespace()
+            .collect::<String>()
+            .eq_ignore_ascii_case("symlinks=false")
+    })
+}
+
 fn root_present(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(md) => md.is_dir(),
@@ -6696,6 +6726,31 @@ mod tests {
         );
     }
 
+    /// A staging repo from an older build lacks `core.symlinks=false`:
+    /// `migrate_root` sets it, and a later run leaves the config as it is.
+    #[test]
+    fn migrate_root_turns_symlinks_off_in_an_old_staging_repo_once() {
+        let provider = TempDir::new().unwrap();
+        let (mut a, _user) = pre_rev1_claude(provider.path(), "home-claude");
+        let staging = a.home.path().join("repos/home-claude");
+        let git = crate::git::Git::new(staging.clone(), "n", &"a".repeat(32));
+        git.ok(&["config", "--unset", "core.symlinks"]).unwrap();
+        let cfg_path = staging.join(".git/config");
+        assert!(!symlinks_off(&fs::read_to_string(&cfg_path).unwrap()));
+        let root = a.engine.root_cfg("home-claude").unwrap();
+
+        let g = config::lock(a.home.path()).unwrap();
+        a.engine.migrate_root(&g, &root).unwrap();
+        assert_eq!(
+            git.ok(&["config", "--get", "core.symlinks"]).unwrap(),
+            "false"
+        );
+        let once = fs::read(&cfg_path).unwrap();
+        a.engine.migrate_root(&g, &root).unwrap();
+
+        assert_eq!(fs::read(&cfg_path).unwrap(), once);
+    }
+
     /// Writing before a root's first history arrives would fork it: an
     /// initializing root, or one whose staging has no `main`, is left as is.
     #[test]
@@ -6887,7 +6942,7 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_sensitive_list_replaces_the_builtin_secret_patterns() {
+    fn a_custom_sensitive_list_adds_to_the_builtin_secret_patterns() {
         let provider = TempDir::new().unwrap();
         let mut a = device(provider.path(), 'a');
         write(&a, "CLAUDE.md", b"one\n");
@@ -6906,7 +6961,15 @@ mod tests {
         let files = a.engine.tracked_files("proj-claude").unwrap();
         let tier = |rel: &str| files.iter().find(|f| f.rel == rel).unwrap().sensitivity;
         assert_eq!(tier("docs/x.secret"), Some(project::Sensitivity::Secret));
-        assert_ne!(tier("docs/.env"), Some(project::Sensitivity::Secret));
+        assert_eq!(tier("docs/.env"), Some(project::Sensitivity::Secret));
+
+        // A custom `!` line cannot unmark a builtin match.
+        a.engine
+            .set_sensitive_patterns(vec!["*.secret".into(), "!.env".into()])
+            .unwrap();
+        let files = a.engine.tracked_files("proj-claude").unwrap();
+        let tier = |rel: &str| files.iter().find(|f| f.rel == rel).unwrap().sensitivity;
+        assert_eq!(tier("docs/.env"), Some(project::Sensitivity::Secret));
     }
 
     #[test]
@@ -7517,6 +7580,68 @@ mod tests {
         assert!(staged.contains(&"docs/keep.log".into()), "{staged:?}");
         assert!(
             !staged.contains(&"docs/credentials.log".into()),
+            "{staged:?}"
+        );
+    }
+
+    /// A peer-committed never-list without the credential lines cannot let
+    /// a tracked `.credentials.json`, or a `.claude.json` copy under
+    /// `backups/`, into staging: `NEVER_FLOOR` holds.
+    #[test]
+    fn a_peer_never_list_cannot_drop_the_credential_floor() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        write(&a, ".credentials.json", b"{\"token\":\"x\"}\n");
+        write(
+            &a,
+            "backups/.claude.json.backup.1",
+            b"{\"oauthAccount\":{}}\n",
+        );
+        write(&a, "notes.md", b"keep\n");
+        add(&mut a);
+        // As a merge lands them: committed straight into staging.
+        let staging = staging(&a);
+        let never = crate::project::DEFAULT_NEVER_IGNORE
+            .replace("/.credentials.json\n", "")
+            .replace("/auth.json\n", "")
+            .replace("/.claude.json\n", "")
+            .replace("/backups/\n", "");
+        fs::write(staging.join(crate::project::IGNORE_FILE), never).unwrap();
+        let mut file = crate::project::read(&staging).unwrap();
+        for key in [".credentials.json", "backups/", "notes.md"] {
+            file.entries.insert(
+                key.to_string(),
+                crate::project::EntryRecord {
+                    gen: 1,
+                    state: crate::project::State::Tracked,
+                },
+            );
+        }
+        crate::project::write(&staging, &file).unwrap();
+        let repo = a
+            .engine
+            .repo_for(&a.engine.root_cfg("proj-claude").unwrap())
+            .unwrap();
+        repo.git
+            .ok(&[
+                "add",
+                "--",
+                crate::project::IGNORE_FILE,
+                crate::project::PROJECT_FILE,
+            ])
+            .unwrap();
+        repo.git.ok(&["commit", "-m", "peer lists"]).unwrap();
+
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+        let staged = staged_files(&a);
+        assert!(staged.contains(&"notes.md".into()), "{staged:?}");
+        assert!(!staged.contains(&".credentials.json".into()), "{staged:?}");
+        assert!(
+            !staged.contains(&"backups/.claude.json.backup.1".into()),
             "{staged:?}"
         );
     }

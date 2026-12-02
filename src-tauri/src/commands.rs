@@ -1273,6 +1273,15 @@ pub async fn sensitive_patterns(state: State<'_, AppState>) -> Result<Vec<String
     .map_err(front_msg)
 }
 
+/// The builtin `SECRET_PATTERNS`, Secret whatever the custom list says.
+#[tauri::command]
+pub fn builtin_sensitive_patterns() -> Vec<String> {
+    project::SECRET_PATTERNS
+        .iter()
+        .map(|p| p.to_string())
+        .collect()
+}
+
 #[tauri::command]
 pub async fn set_sensitive_patterns(
     app: AppHandle,
@@ -2430,7 +2439,7 @@ fn list_children_in(
 }
 
 fn child_kind(dir: &File, name: &OsStr) -> Option<String> {
-    let file = openat_child(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW).ok()?;
+    let file = openat_child(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK).ok()?;
     let md = file.metadata().ok()?;
     if md.is_dir() {
         Some("directory".into())
@@ -2454,6 +2463,10 @@ const O_NOFOLLOW: i32 = 0x20000;
 const O_DIRECTORY: i32 = 0x10000;
 #[cfg(target_os = "linux")]
 const O_CLOEXEC: i32 = 0o2000000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
 const O_RDONLY: i32 = 0;
 
 #[cfg(target_os = "macos")]
@@ -2461,6 +2474,12 @@ const ELOOP: i32 = 62;
 #[cfg(target_os = "linux")]
 const ELOOP: i32 = 40;
 const ENOTDIR: i32 = 20;
+// A unix socket's open fails with these (macOS `EOPNOTSUPP`, Linux `ENXIO`).
+const ENXIO: i32 = 6;
+#[cfg(target_os = "macos")]
+const EOPNOTSUPP: i32 = 102;
+#[cfg(target_os = "linux")]
+const EOPNOTSUPP: i32 = 95;
 
 extern "C" {
     fn openat(dirfd: i32, pathname: *const libc_c_char, flags: i32) -> i32;
@@ -2492,13 +2511,16 @@ extern "C" {
 }
 
 fn is_unsafe_open(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(ELOOP) | Some(ENOTDIR)) || e.kind() == ErrorKind::InvalidInput
+    matches!(
+        e.raw_os_error(),
+        Some(ELOOP) | Some(ENOTDIR) | Some(ENXIO) | Some(EOPNOTSUPP)
+    ) || e.kind() == ErrorKind::InvalidInput
 }
 
 fn open_root_dir(root: &Path) -> io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     opts.open(root)
 }
 
@@ -2524,7 +2546,11 @@ fn open_chain(root: &Path, rel: &Path) -> io::Result<File> {
                 ))
             }
         };
-        fd = openat_child(&fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)?;
+        fd = openat_child(
+            &fd,
+            name,
+            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK,
+        )?;
     }
     Ok(fd)
 }
@@ -2739,13 +2765,24 @@ fn note_use(session: &Session, home: &Path, slug: &str, rel: &str) {
 }
 
 /// The webview's view of a file: at most [`MAX_PREVIEW_BYTES`], text only
-/// when it is valid UTF-8.
+/// when it is valid UTF-8. Only a regular file is read: the open cannot
+/// block on a FIFO, and its handle is checked before any read.
 fn preview(path: &Path) -> Result<FileContent, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(front_msg("not a regular file"));
+    }
     if meta.len() > MAX_PREVIEW_BYTES {
         return Ok(preview_bytes(meta.len(), None));
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    mirror::set_blocking(&file).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     Ok(preview_bytes(bytes.len() as u64, Some(bytes)))
 }
 
@@ -3101,7 +3138,7 @@ mod tests {
                 .sensitivity
         };
         assert_eq!(sensitivity("x.secret"), Some(project::Sensitivity::Secret));
-        assert_eq!(sensitivity(".env"), None);
+        assert_eq!(sensitivity(".env"), Some(project::Sensitivity::Secret));
     }
 
     #[test]
@@ -3693,9 +3730,10 @@ mod tests {
     const LOCKED: &str = "locked: unlock Dotlore to continue";
     const PASSWORD: &str = "fake test password one";
     const NEW_PASSWORD: &str = "fake test password two";
-    /// Secret by the builtin sensitive patterns, under the tracked `sub/` so
+    /// Secret only by the custom pattern [`secret_fixture`] sets (not by a
+    /// builtin, so the sticky test can drop it), under the tracked `sub/` so
     /// a wipe's re-seed from the patterns keeps it.
-    const SECRET: &str = "sub/auth.json";
+    const SECRET: &str = "sub/vault.txt";
     const TRASH_DAY: &str = "2026-10-13";
     const TRASH_PASS: &str = "120000";
 
@@ -3708,6 +3746,9 @@ mod tests {
     /// identity handle of its own (`None` in it means locked).
     fn secret_fixture() -> (Fx, IdentityHandle) {
         let mut fx = fixture();
+        fx.engine
+            .set_sensitive_patterns(vec!["vault.txt".into()])
+            .unwrap();
         fx.engine
             .set_default_patterns(vec!["CLAUDE.md".into(), "sub/".into()])
             .unwrap();
@@ -3894,6 +3935,11 @@ mod tests {
         fx.engine
             .set_sensitive_patterns(vec!["*.pem".into()])
             .unwrap();
+        assert_eq!(
+            fx.engine.sensitive_matcher().classify(Path::new(SECRET)),
+            None,
+            "still Secret by pattern"
+        );
         unlock_sync(&fx.engine.home.clone(), &key, PASSWORD).unwrap();
         let (_, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
         assert!(dto.secret, "a sticky resolution is not marked Secret");

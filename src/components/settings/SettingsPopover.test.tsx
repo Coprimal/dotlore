@@ -36,6 +36,7 @@ const {
   seedLists,
   syncEffects,
   sensitivePatterns,
+  builtinSensitivePatterns,
   setSensitivePatterns,
   inputs,
   deviceName,
@@ -71,6 +72,9 @@ const {
   seedLists: new Map<string, { lines: string[]; onCommit: (lines: string[]) => void }>(),
   syncEffects: { on: false },
   sensitivePatterns: vi.fn((): Promise<string[]> => Promise.resolve([])),
+  builtinSensitivePatterns: vi.fn(
+    (): Promise<string[]> => Promise.resolve([]),
+  ),
   setSensitivePatterns: vi.fn(
     async (_patterns: string[]): Promise<void> => {},
   ),
@@ -228,6 +232,7 @@ vi.mock("@/lib/ipc", () => ({
   patternCatalogs: () => Promise.resolve([]),
   setPatternCatalog: () => Promise.resolve(),
   sensitivePatterns,
+  builtinSensitivePatterns,
   setSensitivePatterns,
   deviceName,
   setDeviceName,
@@ -495,6 +500,8 @@ describe("SettingsSensitive", () => {
     setSensitivePatterns.mockResolvedValue(undefined);
     let served = false;
     // A synchronous thenable, served once, so the load lands during render.
+    builtinSensitivePatterns.mockReset();
+    builtinSensitivePatterns.mockResolvedValue([]);
     sensitivePatterns.mockReset();
     sensitivePatterns.mockImplementation(
       () =>
@@ -526,6 +533,27 @@ describe("SettingsSensitive", () => {
       "Files matching these names are marked sensitive and need confirmation before tracking. Lines starting with ! are exceptions.",
     );
     for (const line of loaded) expect(html).toContain(`Remove ${line}`);
+  });
+
+  it("locks the builtin lines and keeps Remove on custom ones", () => {
+    let served = false;
+    builtinSensitivePatterns.mockImplementation(
+      () =>
+        ({
+          then(done: (lines: string[]) => void) {
+            if (!served) {
+              served = true;
+              done(["*.pem", "!credentials*.md"]);
+            }
+            return { catch() {} };
+          },
+        }) as unknown as Promise<string[]>,
+    );
+    const html = wrap(<SettingsSensitive />);
+    expect(html).not.toContain("Remove *.pem");
+    expect(html).not.toContain("Remove !credentials*.md");
+    expect(html).toContain('aria-label="Built in: always sensitive"');
+    expect(html).toContain("Remove id_rsa");
   });
 
   it("saves the new list when a line is added", async () => {

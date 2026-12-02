@@ -308,7 +308,7 @@ impl CloudTop {
 /// read in full.
 fn read_epoch_file(path: &Path) -> Option<Epoch> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_cloud_file(path)
         .ok()?
         .take(MAX_EPOCH_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -448,9 +448,9 @@ impl Cloud {
 
     /// Every visible bundle, sorted by `(device, seq)`.
     ///
-    /// Only names of exactly six ASCII digits plus `.bundle` count. iCloud
-    /// dataless stubs (`.<name>.icloud`) trigger a best-effort download and
-    /// are skipped for this pass.
+    /// Only regular files named exactly six ASCII digits plus `.bundle`
+    /// count. iCloud dataless stubs (`.<name>.icloud`) trigger a best-effort
+    /// download and are skipped for this pass.
     pub fn list_bundles(&self, slug: &str) -> Vec<Bundle> {
         let mut out = Vec::new();
         let devices = match self.slug_dir(slug) {
@@ -486,6 +486,12 @@ impl Cloud {
                     if plain_name(inner) {
                         download_stub(&dev_dir.join(inner));
                     }
+                    continue;
+                }
+                // Regular files only, by the entry's own type (no follow): a
+                // FIFO would hang `git`, a symlink would point it at any
+                // local path.
+                if !f.file_type().is_ok_and(|t| t.is_file()) {
                     continue;
                 }
                 if let Some(seq) = bundle_seq(&name) {
@@ -1110,7 +1116,7 @@ fn key_wrap_names(dir: &Path) -> Vec<(u64, String, bool)> {
 /// [`MAX_KEY_WRAP_BYTES`], so a huge planted file is never read in full.
 fn read_key_wrap(path: &Path) -> Option<KeyWrap> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_cloud_file(path)
         .ok()?
         .take(MAX_KEY_WRAP_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -1125,7 +1131,7 @@ fn read_key_wrap(path: &Path) -> Option<KeyWrap> {
 /// byte past the cap, so a huge planted file is never read in full.
 fn read_snapshot(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_cloud_file(path)
         .ok()?
         .take(crate::settings::MAX_SNAPSHOT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -1216,10 +1222,51 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<()> {
     res
 }
 
+/// Cap on a cloud `manifest.json`, `device.json` or `name-*.json`.
+const MAX_JSON_BYTES: u64 = 64 * 1024;
+
+// open(2) `O_NOFOLLOW` and `O_NONBLOCK`, as in `mirror.rs`.
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+
+/// A cloud file opened for reading: never through a symlink, and never
+/// blocking on a FIFO or device (open with `O_NONBLOCK`, which is cleared
+/// once it is known to be a regular file). Anything else is an error.
+fn open_cloud_file(path: &Path) -> io::Result<File> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    crate::mirror::set_blocking(&f)?;
+    Ok(f)
+}
+
+/// A JSON file that parses, opened by [`open_cloud_file`] and read up to
+/// one byte past [`MAX_JSON_BYTES`], so a huge planted file is never read
+/// in full.
 fn read_json_once<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    let mut bytes = Vec::new();
+    open_cloud_file(path)
+        .ok()?
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_JSON_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Three attempts 200 ms apart: Google Drive streams files in, so a read can
@@ -1390,6 +1437,36 @@ mod tests {
         assert_eq!(c.max_seq("s", "dev1"), 1);
     }
 
+    /// A cloud writer can plant a FIFO or a symlink under a bundle name:
+    /// `git bundle verify` would hang on the one and read whatever local
+    /// path the other points at. Only regular files are listed, and the
+    /// listing opens nothing.
+    #[test]
+    fn only_regular_files_are_listed_as_bundles() {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+
+        extern "C" {
+            // macOS `mode_t` is `u16`.
+            fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+        }
+
+        let td = TempDir::new().unwrap();
+        let c = cloud(&td);
+        let a = src_file(&td, "a.bundle", "one");
+        c.publish_bundle("s", "dev1", 1, &a).unwrap();
+        let dev_dir = c.slug_dir("s").unwrap().join("devices").join("dev1");
+        std::os::unix::fs::symlink(dev_dir.join("000001.bundle"), dev_dir.join("000002.bundle"))
+            .unwrap();
+        let fifo = dev_dir.join("000003.bundle");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let seqs: Vec<u64> = c.list_bundles("s").iter().map(|b| b.seq).collect();
+        assert_eq!(seqs, vec![1]);
+    }
+
     #[test]
     fn bundle_listing_reports_stubs_and_bundles_without_downloading() {
         let td = TempDir::new().unwrap();
@@ -1439,6 +1516,39 @@ mod tests {
         .unwrap();
 
         assert_eq!(c.read_manifest("s"), Some(first));
+    }
+
+    #[test]
+    fn an_oversized_or_symlinked_manifest_reads_as_none() {
+        let td = TempDir::new().unwrap();
+        let c = cloud(&td);
+        let manifest = |slug: &str, display_name: String| Manifest {
+            slug: slug.into(),
+            display_name,
+            is_agent: false,
+        };
+        let plant = |slug: &str| {
+            let dir = c.slug_dir(slug).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            dir.join("manifest.json")
+        };
+
+        let normal = manifest("n", "Normal".into());
+        c.write_manifest_once(&normal).unwrap();
+        assert_eq!(c.read_manifest("n"), Some(normal));
+
+        let huge = serde_json::to_vec(&manifest("h", "x".repeat(70 * 1024))).unwrap();
+        fs::write(plant("h"), huge).unwrap();
+        assert!(c.read_manifest("h").is_none());
+
+        let outside = td.path().join("outside.json");
+        fs::write(
+            &outside,
+            serde_json::to_vec(&manifest("l", "L".into())).unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, plant("l")).unwrap();
+        assert!(c.read_manifest("l").is_none());
     }
 
     #[test]
@@ -2100,6 +2210,47 @@ mod tests {
 
         fs::write(dir.join(".epoch.json.icloud"), "").unwrap();
         assert_eq!(t.read_epoch(ID), EpochRead::Stub);
+    }
+
+    /// A FIFO planted at a cloud JSON path reads as absent: its open must
+    /// not block (under the engine lock). Read on a thread so a blocking
+    /// open fails the test instead of hanging it.
+    #[test]
+    fn a_fifo_at_a_cloud_json_path_reads_as_absent_without_blocking() {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+
+        extern "C" {
+            // macOS `mode_t` is `u16`.
+            fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+        }
+
+        let td = TempDir::new().unwrap();
+        let t = top(&td);
+        let dir = t.base.join(format!("e-{ID}"));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("epoch.json");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = mpsc::channel();
+        let base = t.base.clone();
+        thread::spawn(move || {
+            let _ = tx.send(CloudTop { base }.read_epoch(ID));
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(got) => assert_eq!(got, EpochRead::Absent),
+            Err(_) => {
+                // Unblock a read stuck opening the FIFO so the process exits.
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(O_NONBLOCK)
+                    .open(&fifo);
+                panic!("reading the epoch blocked on the FIFO");
+            }
+        }
     }
 
     #[test]
