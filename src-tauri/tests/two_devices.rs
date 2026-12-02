@@ -3684,6 +3684,41 @@ fn epoch_rejoin_waits_for_listed_slugs_and_seeds_the_rest() {
     assert_dir_eq(a.root.path(), b.root.path());
 }
 
+/// A project only B tracks keeps B's hand-added entries, holes and own
+/// ignore list when B rejoins another Mac's wipe and seeds it again.
+#[test]
+fn epoch_rejoin_seeds_a_peer_only_root_from_its_own_lists() {
+    const Q: &str = "proj-q";
+    let (mut a, mut b) = standard_start();
+    let q = TempDir::new().unwrap();
+    for (rel, body) in [
+        ("CLAUDE.md", "q\n"),
+        ("notes.txt", "notes\n"),
+        ("docs/a.md", "a\n"),
+        ("docs/drafts/b.md", "b\n"),
+    ] {
+        let p = q.path().join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+    b.engine.add_root(q.path(), Some(Q)).unwrap();
+    b.engine
+        .track_entry(Q, Path::new("notes.txt"), None)
+        .unwrap();
+    b.engine.untrack_entry(Q, Path::new("docs/drafts")).unwrap();
+    b.engine.set_project_ignore(Q, "*.tmp\n".into()).unwrap();
+    dance(&mut [&mut a, &mut b]);
+    let before = project::read(&b.staging(Q)).unwrap();
+    assert!(before.entries.contains_key("notes.txt"));
+
+    a.engine.wipe_cloud_data().unwrap();
+    mirror_cloud(&a, &b);
+    b.engine.sync_all().unwrap();
+    assert!(rejoin_cleared(&b), "the rejoin never completed");
+    assert_eq!(project::read(&b.staging(Q)).unwrap(), before);
+    assert_eq!(b.engine.project_ignore(Q).unwrap(), "*.tmp\n");
+}
+
 /// A rejoin left waiting for a listed project (the Mac quit or slept long
 /// ago), then a second wipe: the epoch being rejoined is gone and the new
 /// one's `epoch.json` is still a placeholder. B must not recreate the dead

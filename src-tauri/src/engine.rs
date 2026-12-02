@@ -195,9 +195,46 @@ pub struct AddSeed {
     recipient: Option<Recipient>,
     sensitive: SensitiveMatcher,
     identity: IdentityHandle,
+    /// A wipe's re-add or a rejoin's seed: the root's own lists, seeded in
+    /// place of `patterns`.
+    carried: Option<Carried>,
     /// Exclusive lock held until drop so another process cannot archive this
     /// staging repo while [`AddSeed::materialize`] copies pattern matches.
     _reservation: File,
+}
+
+/// A root's committed include-list, never-list and own ignore list, read
+/// by a wipe before it deletes the staging repo and re-seeded in place of
+/// the defaults: they are the user's choices, not cloud data.
+#[derive(Clone, Debug)]
+struct Carried {
+    project: project::ProjectFile,
+    /// `.dotloreignore`; `None` when absent (the default never-list).
+    ignore: Option<String>,
+    project_ignore: String,
+}
+
+impl Carried {
+    /// `staging`'s lists, or `None` when it has no `.dotloreproject` (no
+    /// staging repo, or a linked root whose history has not arrived).
+    fn read(staging: &Path) -> Result<Option<Carried>> {
+        if !staging.join(project::PROJECT_FILE).is_file() {
+            return Ok(None);
+        }
+        let text = |name: &str| -> Result<Option<String>> {
+            let path = staging.join(name);
+            match fs::read_to_string(&path) {
+                Ok(text) => Ok(Some(text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            }
+        };
+        Ok(Some(Carried {
+            project: project::read(staging)?,
+            ignore: text(project::IGNORE_FILE)?,
+            project_ignore: text(project::PROJECT_IGNORE_FILE)?.unwrap_or_default(),
+        }))
+    }
 }
 
 /// First step of [`Engine::add_root`]. `Done` already linked an existing slug.
@@ -210,8 +247,10 @@ impl AddSeed {
     /// Walk include-list patterns, copy matches into staging, and publish.
     /// Does not register the root and does not take the home lock.
     pub fn materialize(&self) -> Result<AddRootReport> {
-        let (file, skipped_folders) =
-            project::seed(&self.path, &self.patterns, &self.ignore, self.limits)?;
+        let (file, skipped_folders) = match &self.carried {
+            Some(c) => (c.project.clone(), Vec::new()),
+            None => project::seed(&self.path, &self.patterns, &self.ignore, self.limits)?,
+        };
         let mut repo = Repo::open(
             &self.home,
             &self.slug,
@@ -228,6 +267,16 @@ impl AddSeed {
         ));
         project::write(&repo.staging, &file)?;
         fs::write(repo.staging.join(project::IGNORE_FILE), &self.ignore)?;
+        if let Some(c) = self
+            .carried
+            .as_ref()
+            .filter(|c| !c.project_ignore.is_empty())
+        {
+            fs::write(
+                repo.staging.join(project::PROJECT_IGNORE_FILE),
+                &c.project_ignore,
+            )?;
+        }
         // `cloud_base` is already the cloud root (`<provider>/dotlore` or its
         // joined epoch directory). `cloud_at` would append another segment.
         let cloud = Cloud::new(self.cloud_base.clone(), self.cloud_gate.clone());
@@ -750,18 +799,20 @@ impl Engine {
     /// rest of the app can keep reading other roots. The lock is taken again
     /// only to register. Those takes are sequential, not nested.
     pub fn add_root(&mut self, path: &Path, slug: Option<&str>) -> Result<AddRootReport> {
-        self.add_root_with(path, slug, None)
+        self.add_root_with(path, slug, None, None)
     }
 
     /// [`Engine::add_root`], writing through `permit` (a wipe's re-add
-    /// permit on the joined epoch directory) instead of the engine's cloud.
+    /// permit on the joined epoch directory) instead of the engine's cloud,
+    /// and seeding `carried` (a wipe's) in place of the default patterns.
     fn add_root_with(
         &mut self,
         path: &Path,
         slug: Option<&str>,
         permit: Option<&Cloud>,
+        carried: Option<Carried>,
     ) -> Result<AddRootReport> {
-        match self.begin_add_root_with(path, slug, permit)? {
+        match self.begin_add_root_with(path, slug, permit, carried)? {
             AddRootStart::Done(report) => Ok(report),
             AddRootStart::Seed(seed) => {
                 let report = match seed.materialize() {
@@ -783,7 +834,7 @@ impl Engine {
     /// Validate, init the staging repo, and either link an existing slug or
     /// hand back an [`AddSeed`] the caller materializes without this lock.
     pub fn begin_add_root(&mut self, path: &Path, slug: Option<&str>) -> Result<AddRootStart> {
-        self.begin_add_root_with(path, slug, None)
+        self.begin_add_root_with(path, slug, None, None)
     }
 
     fn begin_add_root_with(
@@ -791,6 +842,7 @@ impl Engine {
         path: &Path,
         slug: Option<&str>,
         permit: Option<&Cloud>,
+        carried: Option<Carried>,
     ) -> Result<AddRootStart> {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
@@ -840,7 +892,7 @@ impl Engine {
         }
 
         self.pending_adds.push((slug.clone(), path.clone()));
-        let prepared = self.prepare_seed(&cloud, &slug, &path);
+        let prepared = self.prepare_seed(&cloud, &slug, &path, carried);
         match prepared {
             Ok(seed) => Ok(AddRootStart::Seed(seed)),
             Err(err) => {
@@ -853,7 +905,13 @@ impl Engine {
     /// Init `slug`'s staging repo and hand back the seed that copies `path`'s
     /// pattern matches and publishes them through `cloud`. Takes the add
     /// reservation; does not register the root.
-    fn prepare_seed(&self, cloud: &Cloud, slug: &str, path: &Path) -> Result<AddSeed> {
+    fn prepare_seed(
+        &self,
+        cloud: &Cloud,
+        slug: &str,
+        path: &Path,
+        carried: Option<Carried>,
+    ) -> Result<AddSeed> {
         // First: an unusable recipient stops the seed before anything moves.
         let recipient = self.joined_recipient()?;
         let reservation = Self::reserve_add(&self.home, slug)?;
@@ -876,12 +934,15 @@ impl Engine {
         };
         // Written before the first commit so both arrive with the history
         // every other device links to. `link_root_locked` writes neither.
-        let ignore = self
-            .cfg
-            .default_ignore
-            .as_deref()
-            .unwrap_or(project::DEFAULT_NEVER_IGNORE)
-            .to_string();
+        let ignore = match carried.as_ref().and_then(|c| c.ignore.clone()) {
+            Some(text) => text,
+            None => self
+                .cfg
+                .default_ignore
+                .as_deref()
+                .unwrap_or(project::DEFAULT_NEVER_IGNORE)
+                .to_string(),
+        };
         let patterns = project::patterns_for(&root, &self.home_dir, &self.cfg);
         Ok(AddSeed {
             slug: slug.to_string(),
@@ -900,6 +961,7 @@ impl Engine {
             recipient,
             sensitive: self.sensitive_matcher(),
             identity: self.identity.clone(),
+            carried,
             _reservation: reservation,
         })
     }
@@ -1185,7 +1247,9 @@ impl Engine {
     /// Start a new epoch `<provider>/dotlore/e-<id>/` for every device,
     /// delete everything else in `<provider>/dotlore`, then this device's
     /// `repos/`, `recovery/` and `tmp/`, and add every registered root again
-    /// so each one re-seeds from the current patterns into the new epoch.
+    /// into the new epoch. Each root keeps its include-list and its own
+    /// ignore list; only a root with no staging list re-seeds from the
+    /// current patterns.
     /// `config.json` and the lock files are kept. See
     /// [`Engine::wipe_cloud_data_with`].
     pub fn wipe_cloud_data(&mut self) -> Result<WipeReport> {
@@ -1380,6 +1444,14 @@ impl Engine {
             .filter(|&k| !too_new(k, now))
             .max();
         let roots = self.cfg.roots.clone();
+        // Read before anything is written: a list that cannot be read stops
+        // the wipe rather than re-seed that root from the default patterns.
+        let mut carried = BTreeMap::new();
+        for r in &roots {
+            if let Some(c) = Carried::read(&self.home.join("repos").join(&r.slug))? {
+                carried.insert(r.slug.clone(), c);
+            }
+        }
         let epoch = Epoch {
             id: new_epoch_id()?,
             format,
@@ -1461,7 +1533,8 @@ impl Engine {
             self.cfg.roots.retain(|r| r.slug != root.slug);
             self.save(&g)?;
             drop(g);
-            match self.add_root_with(&root.path, Some(&root.slug), Some(&permit)) {
+            let lists = carried.remove(&root.slug);
+            match self.add_root_with(&root.path, Some(&root.slug), Some(&permit), lists) {
                 Ok(_) => readded.push(root.slug),
                 Err(e) if is_refused(&e) => {
                     // The permit's gate is open, so this is not expected;
@@ -4109,11 +4182,22 @@ impl Engine {
 
         // Step 1: no pre-epoch staging repo survives into the new epoch.
         // Each is moved into `recovery/`, never deleted: it may hold the
-        // only copy of unpublished work (and the cloud may be lying).
+        // only copy of unpublished work (and the cloud may be lying). Its
+        // lists are read first, for a root step 4 seeds again.
+        let mut carried = BTreeMap::new();
         for slug in &p.roots_left {
             self.marks.remove(slug);
             self.stat_caches.remove(slug);
-            if removable_dir(&self.home.join("repos").join(slug))? {
+            let staging = self.home.join("repos").join(slug);
+            if removable_dir(&staging)? {
+                match Carried::read(&staging) {
+                    Ok(Some(c)) => {
+                        carried.insert(slug.clone(), c);
+                    }
+                    Ok(None) => {}
+                    // The archived copy keeps them; this seed uses defaults.
+                    Err(e) => eprintln!("dotlore: rejoin {slug} lists: {e:#}"),
+                }
                 self.archive_stale_staging(slug)?;
             }
         }
@@ -4179,7 +4263,8 @@ impl Engine {
             } else {
                 readable
             };
-            if let Err(e) = self.readd_root_locked(g, &permit, &root, link) {
+            let lists = carried.remove(&slug);
+            if let Err(e) = self.readd_root_locked(g, &permit, &root, link, lists) {
                 eprintln!("dotlore: rejoin {slug}: {e:#}");
             }
             p.roots_left.retain(|s| *s != slug);
@@ -4197,14 +4282,16 @@ impl Engine {
     }
 
     /// Re-add a still-registered root into the joined epoch through
-    /// `permit`: link onto the epoch's history, or seed it from live. A
-    /// failure leaves the root registered without a staging repo.
+    /// `permit`: link onto the epoch's history, or seed it from live with
+    /// its `carried` lists (the defaults when `None`). A failure leaves the
+    /// root registered without a staging repo.
     fn readd_root_locked(
         &mut self,
         g: &HomeLock,
         permit: &Cloud,
         root: &Root,
         link: bool,
+        carried: Option<Carried>,
     ) -> Result<()> {
         let slug = &root.slug;
         if !root_present(&root.path) {
@@ -4224,7 +4311,7 @@ impl Engine {
                 let status = self.run_cycle(permit, &root, FetchMode::Normal);
                 self.settle(g, slug, &status)
             } else {
-                let seed = self.prepare_seed(permit, slug, &root.path)?;
+                let seed = self.prepare_seed(permit, slug, &root.path, carried)?;
                 seed.materialize()?;
                 self.set_initializing(g, slug, false)?;
                 self.set_change_key(slug, &RootStatus::Checking, &CycleFacts::default());
@@ -8943,27 +9030,98 @@ mod tests {
         assert_eq!(after.roots[0].path, before.roots[0].path);
     }
 
-    #[test]
-    fn wipe_cloud_data_reseeds_from_the_current_patterns() {
-        let provider = TempDir::new().unwrap();
-        let mut a = device(provider.path(), 'a');
+    /// A root customized by hand: an added file, an added secret, a hole
+    /// punched in a tracked folder, and its own ignore list.
+    fn customize_root(a: &mut Dev) {
         a.engine.cfg.default_patterns = Some(vec!["CLAUDE.md".into(), "docs/".into()]);
         a.engine.cfg.save(a.home.path()).unwrap();
-        write(&a, "CLAUDE.md", b"one\n");
-        write(&a, "docs/a.md", b"a\n");
-        add(&mut a);
+        write(a, "CLAUDE.md", b"one\n");
+        write(a, "docs/a.md", b"a\n");
+        write(a, "docs/drafts/b.md", b"b\n");
+        write(a, "docs/c.tmp", b"c\n");
+        write(a, "notes.txt", b"notes\n");
+        write(a, "keys/app.key", b"secret\n");
+        add(a);
+        let slug = "proj-claude";
+        for rel in ["notes.txt", "keys/app.key"] {
+            assert!(matches!(
+                a.engine.track_entry(slug, Path::new(rel), None).unwrap(),
+                TrackOutcome::Done(_)
+            ));
+        }
+        a.engine
+            .untrack_entry(slug, Path::new("docs/drafts"))
+            .unwrap();
+        a.engine.set_project_ignore(slug, "*.tmp\n".into()).unwrap();
         assert_eq!(
-            rels(&a.engine.tracked_files("proj-claude").unwrap()),
-            ["CLAUDE.md", "docs/a.md"]
+            rels(&a.engine.tracked_files(slug).unwrap()),
+            ["CLAUDE.md", "docs/a.md", "keys/app.key", "notes.txt"]
         );
+    }
+
+    /// A wipe keeps each root's include-list (added entries and holes) and
+    /// its own ignore list, even after the default patterns changed: they
+    /// are the user's choices, not cloud data.
+    #[test]
+    fn wipe_cloud_data_keeps_each_roots_include_list() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        customize_root(&mut a);
+        let before = project::read(&staging(&a)).unwrap();
+        let never = fs::read_to_string(staging(&a).join(project::IGNORE_FILE)).unwrap();
 
         a.engine.set_default_patterns(vec!["docs/".into()]).unwrap();
-        a.engine.wipe_cloud_data().unwrap();
+        a.engine.set_default_ignore("*.md\n".into()).unwrap();
+        let report = a.engine.wipe_cloud_data().unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(project::read(&staging(&a)).unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(staging(&a).join(project::IGNORE_FILE)).unwrap(),
+            never
+        );
+        assert_eq!(a.engine.project_ignore("proj-claude").unwrap(), "*.tmp\n");
         assert_eq!(
             rels(&a.engine.tracked_files("proj-claude").unwrap()),
-            ["docs/a.md"]
+            ["CLAUDE.md", "docs/a.md", "keys/app.key", "notes.txt"]
         );
-        assert_eq!(fs::read(a.root.path().join("CLAUDE.md")).unwrap(), b"one\n");
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+    }
+
+    /// Turning encryption on keeps every hand-added entry, secrets
+    /// included, and seals the secret in staging.
+    #[test]
+    fn enable_encryption_keeps_each_roots_include_list() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        customize_root(&mut a);
+        let before = project::read(&staging(&a)).unwrap();
+        a.engine.set_supported_format(cloud::EPOCH_FORMAT_ENCRYPTED);
+        a.engine.set_kdf_params(KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        });
+
+        let report = a
+            .engine
+            .enable_encryption("fake test password", None)
+            .unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(project::read(&staging(&a)).unwrap(), before);
+        assert_eq!(a.engine.project_ignore("proj-claude").unwrap(), "*.tmp\n");
+        assert_eq!(
+            rels(&a.engine.tracked_files("proj-claude").unwrap()),
+            ["CLAUDE.md", "docs/a.md", "keys/app.key", "notes.txt"]
+        );
+        let sealed = fs::read(staging(&a).join("keys/app.key")).unwrap();
+        assert!(sealed.starts_with(b"DOTLORE\0"), "secret not sealed");
+        assert_eq!(
+            fs::read(a.root.path().join("keys/app.key")).unwrap(),
+            b"secret\n"
+        );
     }
 
     #[test]

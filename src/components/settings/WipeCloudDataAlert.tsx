@@ -271,8 +271,8 @@ export function WipeCloudDataAlert({
           <AlertDialogTitle>Wipe all synced data?</AlertDialogTitle>
           <AlertDialogDescription>
             This deletes everything Dotlore has synced to your cloud folder,
-            for every machine, and rebuilds each project from your current
-            patterns. Files in your projects are not touched. Your other Macs
+            for every machine, and rebuilds each project from what it tracks
+            now. Files in your projects are not touched. Your other Macs
             sync again by themselves once they run an up-to-date Dotlore.
           </AlertDialogDescription>
         </AlertDialogHeader>
