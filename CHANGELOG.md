@@ -1,3 +1,15 @@
+## v0.10.0 (2026-12-02)
+
+### Sensitive files
+
+- **Encrypt sensitive files in the cloud with one password.** Files that match your sensitive patterns are encrypted before they enter the cloud folder; your files on disk stay readable. Dotlore asks once per cloud folder, and "Encrypt sensitive files" is the recommended answer. Any of your Macs can encrypt, and only the password can decrypt. A Mac on 0.9.10 or older cannot read an encrypted cloud folder, so update Dotlore on every Mac first. [#0961f113](https://github.com/Coprimal/dotlore/commit/0961f113) [#23ba7d35](https://github.com/Coprimal/dotlore/commit/23ba7d35) [#b25842f5](https://github.com/Coprimal/dotlore/commit/b25842f5) [#7f91aee0](https://github.com/Coprimal/dotlore/commit/7f91aee0) [#48070105](https://github.com/Coprimal/dotlore/commit/48070105)
+- **Locked Dotlore keeps syncing everything else.** While Dotlore is locked, incoming sensitive changes wait ("Waiting for unlock") and are applied once you unlock; all other files keep syncing. Choose when it locks again in Settings → Encryption: when the app quits, on screen lock or sleep, or after a set idle time. [#650938db](https://github.com/Coprimal/dotlore/commit/650938db) [#23ba7d35](https://github.com/Coprimal/dotlore/commit/23ba7d35) [#b25842f5](https://github.com/Coprimal/dotlore/commit/b25842f5)
+- **A Sensitive page in the sidebar.** All sensitive files of every project in one tree, with an unlock dialog and locked previews. [#10794464](https://github.com/Coprimal/dotlore/commit/10794464) [#b25842f5](https://github.com/Coprimal/dotlore/commit/b25842f5) [#7f91aee0](https://github.com/Coprimal/dotlore/commit/7f91aee0)
+
+### Desktop app
+
+- **A guided first run.** New installs get an onboarding flow and a short tour of the window on demo data; replay it from Settings → General → "Show the tour again". [#946742b9](https://github.com/Coprimal/dotlore/commit/946742b9) [#e3d1ba9d](https://github.com/Coprimal/dotlore/commit/e3d1ba9d)
+
 ## v0.9.10 (2026-12-01)
 
 ### Sync
