@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Loader2, LockKeyhole, RefreshCw } from "lucide-react";
 
+import { useEncryptionSession } from "@/components/settings/EncryptionSettings";
 import { formatBytes } from "@/components/tree/entries";
 import { Button } from "@/components/ui/button";
 import {
@@ -162,6 +163,7 @@ export function Footer() {
   const roots = allRoots.filter((row) => row.linked);
   const syncing = useSyncing();
   const taskLabel = useTaskLabel();
+  const encryption = useEncryptionSession();
   const footerError = visibleFooterError(providerDir, error);
   const [upload, setUpload] = useState<UploadState>(UNKNOWN_UPLOAD);
   const localStatus = aggregateStatus(providerDir, roots, commandErrors.length, footerError);
@@ -365,6 +367,32 @@ export function Footer() {
           · {filesTracked} files tracked ·{" "}
           {formatBytes(bytesTracked)} · {conflicts} conflicts
         </div>
+      )}
+      {encryption?.encryption_on && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <span
+                role="img"
+                className="inline-flex shrink-0"
+                aria-label={
+                  encryption.unlocked
+                    ? "Encryption is on — unlocked on this Mac"
+                    : "Encryption is on — locked"
+                }
+              />
+            }
+          >
+            <LockKeyhole aria-hidden className="size-3.5 text-status-sensitive" />
+          </TooltipTrigger>
+          <TooltipContent>
+            Encryption is on: sensitive files are encrypted before they go into
+            the cloud folder.{" "}
+            {encryption.unlocked
+              ? "Unlocked on this Mac."
+              : "Locked: unlock Dotlore to receive or view sensitive changes."}
+          </TooltipContent>
+        </Tooltip>
       )}
     </footer>
   );

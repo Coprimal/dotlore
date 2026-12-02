@@ -3,13 +3,18 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { emptyRootsState, RootsContext, type RootsContextValue } from "@/lib/roots";
-import type { RootRow, UploadState } from "@/lib/types";
+import type { RootRow, SessionPayload, UploadState } from "@/lib/types";
 
 import { aggregateStatus, Footer, pollUpload } from "./Footer";
 import { TitleBarActions } from "./TitleBarActions";
 
-const { clicks } = vi.hoisted(() => ({
+const { clicks, encryption } = vi.hoisted(() => ({
   clicks: new Map<string, () => void>(),
+  encryption: { status: null as SessionPayload | null },
+}));
+
+vi.mock("@/components/settings/EncryptionSettings", () => ({
+  useEncryptionSession: () => encryption.status,
 }));
 
 vi.mock("@/components/ui/button", async () => {
@@ -339,5 +344,32 @@ describe("upload poll", () => {
     await vi.advanceTimersByTimeAsync(15000);
     expect(fetch).toHaveBeenCalledOnce();
     expect(onState).toHaveBeenCalledOnce();
+  });
+});
+
+describe("encryption indicator", () => {
+  const base: SessionPayload = { encryption_on: true, unlocked: true, notice: null };
+
+  afterEach(() => {
+    encryption.status = null;
+  });
+
+  it("shows an icon while encryption is on and unlocked", () => {
+    encryption.status = base;
+    const html = wrap(<Footer />, { roots: [row("a", { kind: "Synced" })] });
+    expect(html).toContain('aria-label="Encryption is on — unlocked on this Mac"');
+  });
+
+  it("shows a locked icon while encryption is on and locked", () => {
+    encryption.status = { ...base, unlocked: false };
+    const html = wrap(<Footer />, { roots: [row("a", { kind: "Synced" })] });
+    expect(html).toContain('aria-label="Encryption is on — locked"');
+  });
+
+  it("shows no icon when encryption is off or not read yet", () => {
+    encryption.status = { ...base, encryption_on: false };
+    expect(wrap(<Footer />)).not.toContain("Encryption is on");
+    encryption.status = null;
+    expect(wrap(<Footer />)).not.toContain("Encryption is on");
   });
 });

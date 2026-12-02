@@ -54,6 +54,7 @@ import {
   undecided,
   type EncryptionStatus,
   type LockPolicy,
+  type SessionPayload,
 } from "@/lib/types";
 
 /**
@@ -82,6 +83,44 @@ export function useEncryptionStatus(): [EncryptionStatus | null, () => void] {
   }, [refresh]);
 
   return [status, refresh];
+}
+
+/**
+ * Encryption on/off and the lock state, for always-mounted UI: one
+ * `encryption_status` read once the listener is up, then only
+ * `dotlore://session` pushes (no home lock per status push). `null` until
+ * either answers.
+ */
+export function useEncryptionSession(): SessionPayload | null {
+  const [session, setSession] = useState<SessionPayload | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    const unlisten = listenSession((payload) => {
+      if (live) setSession(payload);
+    });
+    void unlisten
+      .then(() => encryptionStatus())
+      .then((status) => {
+        if (!live) return;
+        // A session push that already landed is newer than this read.
+        setSession(
+          (prev) =>
+            prev ?? {
+              encryption_on: status.enabled,
+              unlocked: status.unlocked,
+              notice: status.notice,
+            },
+        );
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+      void unlisten.then((stop) => stop());
+    };
+  }, []);
+
+  return session;
 }
 
 /**
