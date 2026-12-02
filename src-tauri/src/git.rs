@@ -73,6 +73,8 @@ impl Git {
         if let Some(p) = std::env::var_os("PATH") {
             c.env("PATH", p);
         }
+        #[cfg(windows)]
+        no_window(&mut c);
         c
     }
 
@@ -136,17 +138,20 @@ fn resolved() -> Option<&'static Path> {
 }
 
 /// `<git --exec-path>/git`, the real binary for Xcode, the Command Line Tools
-/// and Homebrew alike. Asked under the same cleared environment as every other
-/// call, so a `GIT_EXEC_PATH` in ours cannot redirect it.
+/// and Homebrew alike (`git.exe` there for Git for Windows, behind its `cmd`
+/// wrapper). Asked under the same cleared environment as every other call, so
+/// a `GIT_EXEC_PATH` in ours cannot redirect it.
 fn resolve_binary() -> Option<PathBuf> {
     let mut c = Command::new("git");
     c.arg("--exec-path").env_clear();
     if let Some(p) = std::env::var_os("PATH") {
         c.env("PATH", p);
     }
+    #[cfg(windows)]
+    no_window(&mut c);
     let out = c.output().ok().filter(|o| o.status.success())?;
     let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let bin = dir.join("git");
+    let bin = dir.join(format!("git{}", std::env::consts::EXE_SUFFIX));
     (dir.is_absolute() && bin.is_file()).then_some(bin)
 }
 
@@ -160,12 +165,23 @@ pub fn which_git() -> Option<PathBuf> {
     if resolved().is_some_and(Path::is_file) {
         return Some(PathBuf::from("git"));
     }
-    Command::new("git")
-        .arg("--version")
-        .output()
+    let mut c = Command::new("git");
+    c.arg("--version");
+    #[cfg(windows)]
+    no_window(&mut c);
+    c.output()
         .ok()
         .filter(|o| o.status.success())
         .map(|_| PathBuf::from("git"))
+}
+
+/// A GUI app has no console: without `CREATE_NO_WINDOW` every git child
+/// would flash a console window of its own.
+#[cfg(windows)]
+pub(crate) fn no_window(c: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    c.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(test)]

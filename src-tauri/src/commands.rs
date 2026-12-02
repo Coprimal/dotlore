@@ -43,15 +43,25 @@ use crate::trash::{self, TrashProject};
 
 #[cfg(target_os = "macos")]
 use crate::login_item;
+#[cfg(windows)]
+use crate::login_win as login_item;
 use crate::state::{load_cfg, AppState, RootRow, Session, StatusPayload};
 use crate::tray::one_line;
 use crate::updater;
 
 /// Inside `~`, where iCloud Drive's Documents folder lives.
+#[cfg(not(windows))]
 const ICLOUD: &str = "Library/Mobile Documents/com~apple~CloudDocs";
+/// Inside `~`, where iCloud for Windows keeps iCloud Drive.
+#[cfg(windows)]
+const ICLOUD: &str = "iCloudDrive";
 /// Inside `~`, where File Provider clients such as Google Drive, Dropbox and
 /// OneDrive mount each account.
+#[cfg(not(windows))]
 const CLOUD_STORAGE: &str = "Library/CloudStorage";
+/// Where Google Drive for desktop mounts its drive by default on Windows.
+#[cfg(windows)]
+const GOOGLE_DRIVE: &str = r"G:\My Drive";
 
 /// Files larger than this are not loaded into the webview.
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -1649,31 +1659,48 @@ pub fn list_cloud_mounts(state: State<'_, AppState>) -> Vec<String> {
         .collect()
 }
 
+#[cfg(not(windows))]
 #[tauri::command]
 pub fn icloud_dir(state: State<'_, AppState>) -> String {
     state.home_dir.join(ICLOUD).to_string_lossy().into_owned()
 }
 
-#[cfg(target_os = "macos")]
+/// `~\iCloudDrive` when iCloud for Windows made it, else `""`: there is no
+/// iCloud Drive to suggest.
+#[cfg(windows)]
+#[tauri::command]
+pub fn icloud_dir(state: State<'_, AppState>) -> String {
+    let dir = state.home_dir.join(ICLOUD);
+    if dir.is_dir() {
+        dir.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// `login_item` is the LaunchAgent on macOS and the `Run` registry value on
+/// Windows (`login_win`).
+#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
 pub fn login_item_enabled(state: State<'_, AppState>) -> bool {
     login_item::is_enabled(&state.home_dir)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
 pub fn set_login_item(state: State<'_, AppState>, on: bool) -> Result<(), String> {
     login_item::set(&state.home_dir, on).map_err(front_err)
 }
 
-/// No login item outside macOS yet: always off, and turning it on fails.
-#[cfg(not(target_os = "macos"))]
+/// No login item outside macOS and Windows: always off, and turning it on
+/// fails.
+#[cfg(not(any(target_os = "macos", windows)))]
 #[tauri::command]
 pub fn login_item_enabled() -> bool {
     false
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[tauri::command]
 pub fn set_login_item(on: bool) -> Result<(), String> {
     let _ = on;
@@ -1815,6 +1842,7 @@ fn status_payload(state: &AppState) -> StatusPayload {
 }
 
 /// Every cloud account mount under `~/Library/CloudStorage`, hidden entries skipped.
+#[cfg(not(windows))]
 fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(home_dir.join(CLOUD_STORAGE))
         .into_iter()
@@ -1824,6 +1852,33 @@ fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
         .filter(|p| p.is_dir() && !name_of(p).starts_with('.'))
         .collect();
     out.sort();
+    out
+}
+
+/// The cloud folders a Windows PC has: see [`windows_cloud_folders`].
+#[cfg(windows)]
+fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
+    windows_cloud_folders(home_dir, Path::new(GOOGLE_DRIVE))
+}
+
+/// The existing folders among `~\OneDrive*` (`OneDrive`, `OneDrive - Contoso`,
+/// sorted), `~\Dropbox` and `google_drive`. iCloud Drive is not here: it has
+/// its own option ([`icloud_dir`]).
+#[cfg(any(windows, test))]
+fn windows_cloud_folders(home_dir: &Path, google_drive: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(home_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| name_of(p).starts_with("OneDrive") && p.is_dir())
+        .collect();
+    out.sort();
+    out.extend(
+        [home_dir.join("Dropbox"), google_drive.to_path_buf()]
+            .into_iter()
+            .filter(|p| p.is_dir()),
+    );
     out
 }
 
@@ -2720,6 +2775,7 @@ mod tests {
     use crate::trash::TrashStatus;
     use tempfile::TempDir;
 
+    #[cfg(not(windows))]
     #[test]
     fn cloud_storage_mounts_lists_every_visible_dir_sorted() {
         let home = TempDir::new().unwrap();
@@ -2743,10 +2799,32 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn cloud_storage_mounts_is_empty_without_cloud_storage() {
         let home = TempDir::new().unwrap();
         assert!(cloud_storage_mounts(home.path()).is_empty());
+    }
+
+    #[test]
+    fn windows_cloud_folders_lists_existing_onedrive_dropbox_and_google_drive() {
+        let home = TempDir::new().unwrap();
+        let h = home.path();
+        for name in ["OneDrive - Contoso", "OneDrive", "Dropbox", "Documents"] {
+            fs::create_dir_all(h.join(name)).unwrap();
+        }
+        fs::write(h.join("OneDrive.txt"), b"x").unwrap();
+        let google = TempDir::new().unwrap();
+        assert_eq!(
+            windows_cloud_folders(h, google.path()),
+            vec![
+                h.join("OneDrive"),
+                h.join("OneDrive - Contoso"),
+                h.join("Dropbox"),
+                google.path().to_path_buf(),
+            ]
+        );
+        assert!(windows_cloud_folders(google.path(), &h.join("missing")).is_empty());
     }
 
     #[test]

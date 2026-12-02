@@ -628,8 +628,25 @@ impl Cloud {
             io::copy(&mut r, &mut w)?;
             w.sync_all()?;
             drop(w);
-            // hard_link never replaces an existing destination.
-            match fs::hard_link(&tmp, &fin) {
+            // hard_link never replaces an existing destination. Where the
+            // file system has no hard links (a Windows VM share), the
+            // no-replace rename installs it instead; it refuses an existing
+            // destination too, and never falls back to an overwriting rename.
+            let installed = match fs::hard_link(&tmp, &fin) {
+                Err(e) if !fin.exists() && link_unsupported(&e) => {
+                    match rename_no_replace(&tmp, &fin) {
+                        Err(r) if r.kind() != io::ErrorKind::AlreadyExists => {
+                            return Err(anyhow::Error::new(e).context(format!(
+                                "installing {}: hard_link unsupported, no-replace rename failed: {r}",
+                                fin.display()
+                            )));
+                        }
+                        r => r,
+                    }
+                }
+                r => r,
+            };
+            match installed {
                 Ok(()) => Ok(()),
                 Err(_) if fin.exists() => {
                     if fs::read(&tmp)? == fs::read(&fin)? {
@@ -1197,6 +1214,58 @@ fn tmp_name(final_name: &str) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{final_name}.{}.{}.part", std::process::id(), nanos)
+}
+
+/// `hard_link` failed because the file system has no hard links, not because
+/// of the destination: Windows `ERROR_INVALID_FUNCTION` (1) and
+/// `ERROR_NOT_SUPPORTED` (50, a WinFsp VM share); macOS `EPERM`, `ENOTSUP`
+/// and `EOPNOTSUPP`.
+fn link_unsupported(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    const UNSUPPORTED: [i32; 2] = [1, 50];
+    #[cfg(target_os = "macos")]
+    const UNSUPPORTED: [i32; 3] = [1, 45, 102];
+    e.raw_os_error().is_some_and(|c| UNSUPPORTED.contains(&c))
+}
+
+/// Rename `from` to `to` only if `to` does not exist: an existing `to` is an
+/// `AlreadyExists` error and is left untouched.
+#[cfg(target_os = "macos")]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated C strings that outlive the call.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Rename `from` to `to` only if `to` does not exist: `MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING` fails with `ERROR_ALREADY_EXISTS`, which std
+/// reports as `AlreadyExists`, and leaves `to` untouched.
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 fn write_once(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2332,5 +2401,24 @@ mod tests {
         gate.set_open(true);
         c.publish_bundle("s", &id, 1, &src).unwrap();
         assert_eq!(c.max_seq("s", &id), 1);
+    }
+
+    /// The fallback `publish_bundle` takes where `hard_link` is unsupported
+    /// (a Windows VM share): it must never replace a published bundle.
+    #[test]
+    fn no_replace_rename_refuses_an_existing_target_and_installs_a_fresh_one() {
+        let td = TempDir::new().unwrap();
+        let src = src_file(&td, "src.part", "new");
+        let taken = src_file(&td, "000001.bundle", "published");
+
+        let err = rename_no_replace(&src, &taken).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(fs::read(&taken).unwrap(), b"published");
+        assert!(src.exists(), "a refused rename consumed the source");
+
+        let fresh = td.path().join("000002.bundle");
+        rename_no_replace(&src, &fresh).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"new");
+        assert!(!src.exists(), "the source survived the rename");
     }
 }

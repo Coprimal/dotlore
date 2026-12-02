@@ -20,6 +20,8 @@ mod alert;
 mod commands;
 #[cfg(target_os = "macos")]
 mod login_item;
+#[cfg(windows)]
+mod login_win;
 mod nofollow;
 #[cfg(target_os = "macos")]
 mod session_mac;
@@ -67,6 +69,10 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
 
             #[cfg(target_os = "macos")]
             if let Err(e) = login_item::upgrade(&home_dir) {
+                eprintln!("dotlore: {e:#}");
+            }
+            #[cfg(windows)]
+            if let Err(e) = login_win::upgrade(&home_dir) {
                 eprintln!("dotlore: {e:#}");
             }
             app.manage(AppState::new(home, home_dir));

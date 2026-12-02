@@ -825,6 +825,8 @@ mod tests {
         if let Some(p) = std::env::var_os("PATH") {
             c.env("PATH", p);
         }
+        #[cfg(windows)]
+        crate::git::no_window(&mut c);
         let out = c.output().unwrap();
         assert!(
             out.status.success(),

@@ -14,6 +14,7 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -414,16 +415,34 @@ impl Config {
     }
 }
 
-/// `$DOTLORE_HOME`, else `~/Library/Application Support/dotlore`.
+/// `$DOTLORE_HOME`, else `~/Library/Application Support/dotlore`; on Windows
+/// `%LOCALAPPDATA%\dev.dinhanhthi.dotlore` (Tauri's identifier, where
+/// WebView2 keeps its data too), else `%USERPROFILE%\AppData\Local\…`.
 ///
 /// The only environment read that affects state location; call it from
 /// binaries only. (`git::Git::command` also reads `PATH`, to forward it into
 /// an otherwise cleared child environment.)
+///
+/// # Panics
+///
+/// On Windows, when neither `LOCALAPPDATA` nor `USERPROFILE` is set: there is
+/// no per-user folder to keep state in, and a relative path would scatter it
+/// into whatever the working directory is.
 pub fn default_home() -> PathBuf {
     match std::env::var_os("DOTLORE_HOME") {
         Some(h) if !h.is_empty() => PathBuf::from(h),
+        #[cfg(not(windows))]
         _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join("Library/Application Support/dotlore"),
+        #[cfg(windows)]
+        _ => {
+            let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+            set("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .or_else(|| set("USERPROFILE").map(|p| PathBuf::from(p).join(r"AppData\Local")))
+                .expect("neither LOCALAPPDATA nor USERPROFILE is set")
+                .join("dev.dinhanhthi.dotlore")
+        }
     }
 }
 
@@ -514,6 +533,7 @@ fn random_id() -> Result<String> {
 }
 
 /// Trimmed output of `hostname`, `"mac"` on any failure or empty result.
+#[cfg(not(windows))]
 fn hostname() -> String {
     let name = Command::new("hostname")
         .output()
@@ -523,6 +543,34 @@ fn hostname() -> String {
         .unwrap_or_default();
     if name.is_empty() {
         "mac".to_string()
+    } else {
+        name
+    }
+}
+
+/// The DNS host name from `GetComputerNameExW` (no child process, no
+/// environment read), `"device"` on any failure or empty result.
+#[cfg(windows)]
+fn hostname() -> String {
+    use windows_sys::Win32::System::SystemInformation::{
+        ComputerNamePhysicalDnsHostname, GetComputerNameExW,
+    };
+    // A DNS host label is at most 63 characters; 256 leaves room to spare.
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is `len` UTF-16 units long and outlives the call; on
+    // success `len` is the name's length without the trailing NUL.
+    let ok =
+        unsafe { GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.as_mut_ptr(), &mut len) };
+    let name = if ok != 0 {
+        String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    if name.is_empty() {
+        "device".to_string()
     } else {
         name
     }

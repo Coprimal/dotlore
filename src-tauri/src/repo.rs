@@ -297,6 +297,16 @@ impl Repo {
         ] {
             r.git.ok(&["config", k, v])?;
         }
+        // NTFS has no exec bit and symlinks need a privilege; deep project
+        // paths pass `MAX_PATH`.
+        #[cfg(windows)]
+        for (k, v) in [
+            ("core.filemode", "false"),
+            ("core.symlinks", "false"),
+            ("core.longpaths", "true"),
+        ] {
+            r.git.ok(&["config", k, v])?;
+        }
         r.ensure_attributes()?;
         Ok(r)
     }
@@ -6356,6 +6366,8 @@ mod tests {
         if let Some(p) = std::env::var_os("PATH") {
             c.env("PATH", p);
         }
+        #[cfg(windows)]
+        crate::git::no_window(&mut c);
         let out = c.output().unwrap();
         assert!(
             out.status.success(),
