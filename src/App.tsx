@@ -23,6 +23,7 @@ import { EmptyState } from "@/components/main/EmptyState";
 import { ErrorsPanel } from "@/components/main/ErrorsPanel";
 import { FileViewer } from "@/components/main/FileViewer";
 import { NoticeToasts } from "@/components/notices/NoticeToasts";
+import { EncryptionUpgradePrompt } from "@/components/security/EncryptionUpgradePrompt";
 import { UnlockDialog } from "@/components/security/UnlockDialog";
 import { Sidebar } from "@/components/sidebar/Sidebar";
 import { SensitivePanel } from "@/components/sensitive/SensitivePanel";
@@ -656,6 +657,7 @@ export function App() {
           <RootsContext.Provider value={value}>
             <TrackConfirmDialog />
             <UnlockDialog />
+            <EncryptionUpgradePrompt />
             <DiscardChangesAlert
               open={pendingLeave !== null}
               fileName={leaveNameRef.current}

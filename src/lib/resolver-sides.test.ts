@@ -20,6 +20,7 @@ function dto(siblings: SiblingDto[]): ResolutionDto {
     live_text: "live text",
     binary: false,
     live_bytes_len: 9,
+    secret: false,
     siblings,
   };
 }

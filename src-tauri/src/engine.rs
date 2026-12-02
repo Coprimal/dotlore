@@ -1537,13 +1537,19 @@ impl Engine {
 
     /// Record the synced encryption choice, `plain` or `encrypted`, without
     /// a wipe. Refused while the joined epoch is format 2: turning
-    /// encryption off is a wipe.
-    pub fn set_encryption_choice(&mut self, choice: &str) -> Result<()> {
+    /// encryption off is a wipe. A `seen` choice (a dialog's) is refused
+    /// with "already decided on another Mac" unless the cloud still is what
+    /// the dialog showed (see [`Engine::check_seen_locked`]), under the same
+    /// home lock as the write.
+    pub fn set_encryption_choice(&mut self, choice: &str, seen: Option<Seen>) -> Result<()> {
         if !matches!(choice, "plain" | "encrypted") {
             bail!("the encryption choice must be plain or encrypted, not {choice:?}");
         }
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
+        if let Some(seen) = &seen {
+            self.check_seen_locked(&g, seen)?;
+        }
         let (_, top) = self.provider_top()?;
         let format2 = self
             .cfg

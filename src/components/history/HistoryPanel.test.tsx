@@ -4,7 +4,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { emptyRootsState, RootsContext, type RootsContextValue } from "@/lib/roots";
-import type { DeletedFile, FileContent, HistoryVersion, RestoreResult } from "@/lib/types";
+import {
+  LOCKED_ERROR,
+  type DeletedFile,
+  type FileContent,
+  type HistoryVersion,
+  type RestoreResult,
+} from "@/lib/types";
 
 import {
   currentRel,
@@ -223,6 +229,12 @@ describe("HistoryView, one file", () => {
         content: { text: null, binary: false, too_large: true, bytes_len: 9 },
       }),
     ).toContain("File too large to preview");
+  });
+
+  it("a locked preview offers Unlock instead of the raw error", () => {
+    const html = render({ selected: "c2", error: LOCKED_ERROR });
+    expect(html).toContain('aria-label="Unlock"');
+    expect(html).not.toContain(LOCKED_ERROR);
   });
 
   it("a deleted version has nothing to preview and Restore disabled", () => {

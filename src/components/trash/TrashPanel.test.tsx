@@ -4,7 +4,12 @@ import { describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { emptyRootsState, RootsContext, type RootsContextValue } from "@/lib/roots";
-import type { FileContent, RootRow, TrashProject } from "@/lib/types";
+import {
+  LOCKED_ERROR,
+  type FileContent,
+  type RootRow,
+  type TrashProject,
+} from "@/lib/types";
 
 import {
   confirmCopy,
@@ -234,6 +239,12 @@ describe("TrashView", () => {
     expect(html).not.toContain('aria-label="Star"');
     expect(html).not.toContain('aria-label="Unstar"');
     expect(html).not.toContain('aria-label="Remove from Dotlore"');
+  });
+
+  it("a locked file preview offers Unlock instead of the raw error", () => {
+    const html = render({ selection: fileSelection, error: LOCKED_ERROR });
+    expect(html).toContain('aria-label="Unlock"');
+    expect(html).not.toContain(LOCKED_ERROR);
   });
 
   it("shows a summary for a folder selection", () => {

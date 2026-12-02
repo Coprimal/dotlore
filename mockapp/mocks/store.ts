@@ -60,7 +60,10 @@ export const MOCK_PASSWORD = "correct horse";
 /** `encryption_status` plus the password the mock checks. */
 export type MockEncryption = EncryptionStatus & { password: string };
 
-/** Unencrypted and undecided, like a Mac that just updated (today's behaviour). */
+/**
+ * Unencrypted, with `plain` already chosen (today's behaviour), so the
+ * encryption choice prompt stays closed in the default scenarios.
+ */
 export function plainEncryption(): MockEncryption {
   return {
     enabled: false,
@@ -68,7 +71,7 @@ export function plainEncryption(): MockEncryption {
     policy: { kind: "until_quit" },
     outdated_devices: [],
     notice: null,
-    choice: null,
+    choice: "plain",
     joining: false,
     settings_merged: true,
     cloud_has_peer_data: true,
@@ -231,7 +234,7 @@ function demoTrash(): Pick<MockState, "trash" | "trashContents"> {
 }
 
 const MACBOOK = "MacBook Pro";
-const MAC_MINI = "Mac mini";
+export const MAC_MINI = "Mac mini";
 /** Fixed clock for history times (2026-10-16 14:30 UTC), so the demo stays deterministic. */
 const HISTORY_NOW = Date.UTC(2026, 9, 16, 14, 30) / 1000;
 const HOUR = 3600;

@@ -48,7 +48,12 @@ import {
   setLockPolicy,
 } from "@/lib/ipc";
 import { useRoots, useTaskLabel } from "@/lib/roots";
-import { undecided, type EncryptionStatus, type LockPolicy } from "@/lib/types";
+import {
+  cloudChangedNotice,
+  undecided,
+  type EncryptionStatus,
+  type LockPolicy,
+} from "@/lib/types";
 
 /**
  * `encryption_status`, read on mount and again on every `dotlore://status`
@@ -132,7 +137,7 @@ function TipButton({
 
 /** Settings › Encryption: the choice, the lock and the password. */
 export function EncryptionSettings() {
-  const { providerDir, locked } = useRoots();
+  const { providerDir, locked, setBanner } = useRoots();
   const running = useTaskLabel() !== null;
   const [status, refresh] = useEncryptionStatus();
   const [wipeOpen, setWipeOpen] = useState(false);
@@ -165,9 +170,15 @@ export function EncryptionSettings() {
       setWipeEncrypt(action === "wipe-encrypt");
       setWipeOpen(true);
     } else if (action === "set-plain") {
-      void setEncryptionChoice("plain")
-        .catch(() => {
-          // `run()` already reported it.
+      void setEncryptionChoice("plain", {
+        epoch_id: status.epoch_id,
+        choice: status.choice,
+      })
+        .catch((err: unknown) => {
+          // `run()` already reported it, except for a cloud that moved:
+          // say so, and `refresh` shows the new state.
+          const notice = cloudChangedNotice(err);
+          if (notice !== null) setBanner(notice);
         })
         .finally(refresh);
     }

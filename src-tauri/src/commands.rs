@@ -89,6 +89,9 @@ pub struct ResolutionDto {
     pub binary: bool,
     pub live_bytes_len: usize,
     pub siblings: Vec<SiblingDto>,
+    /// Secret by the sensitive patterns, or a side's staged blob is an
+    /// envelope: a lock drops this resolution from the webview.
+    pub secret: bool,
 }
 
 /// Outcome of a save. The snapshot never rides along — Stale carries a
@@ -1046,19 +1049,22 @@ pub async fn set_lock_policy(state: State<'_, AppState>, policy: LockPolicy) -> 
 }
 
 /// Record the synced encryption choice without a wipe (`plain` on a plain
-/// cloud). Refused while encryption is on: turning it off is a wipe.
+/// cloud). Refused while encryption is on: turning it off is a wipe. `seen`
+/// is what the dialog showed (compare-and-set, see
+/// [`Engine::set_encryption_choice`]).
 #[tauri::command]
 pub async fn set_encryption_choice(
     app: AppHandle,
     state: State<'_, AppState>,
     choice: String,
+    seen: Option<Seen>,
 ) -> Result<(), String> {
     let engine = state.shared_engine().map_err(front_msg)?;
     tauri::async_runtime::spawn_blocking(move || {
         engine
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .set_encryption_choice(&choice)
+            .set_encryption_choice(&choice, seen)
             .map_err(front_err)
     })
     .await
@@ -1679,7 +1685,8 @@ async fn apply_resolution(
             ResolveOutcome::Applied(_) => (ResolveResultDto::Applied, None),
             ResolveOutcome::Stale(fresh) => {
                 let gate = Gate::load(&e.home, identity, &slug)?;
-                let refreshed = resolution_dto(&fresh, e.cfg.id8(), &gate)?;
+                let secret = resolution_secret(&mut e, &gate, &fresh)?;
+                let refreshed = resolution_dto(&fresh, e.cfg.id8(), &gate, secret)?;
                 (ResolveResultDto::Stale { refreshed }, Some(*fresh))
             }
             ResolveOutcome::Pending => (ResolveResultDto::Pending, None),
@@ -1874,6 +1881,7 @@ pub(crate) fn resolution_dto(
     snap: &ResolutionSnapshot,
     me: &str,
     gate: &Gate,
+    secret: bool,
 ) -> Result<ResolutionDto, String> {
     let sealed = crypt::is_envelope(&snap.live_bytes)
         || snap.siblings.iter().any(|s| crypt::is_envelope(&s.bytes));
@@ -1892,7 +1900,26 @@ pub(crate) fn resolution_dto(
             .iter()
             .map(|s| sibling_dto(s, me, binary))
             .collect(),
+        secret,
     })
+}
+
+/// Whether `snap` is Secret: by the sensitive patterns, or a side's staged
+/// blob is an envelope. Reads the staged blobs, never the snapshot's bytes,
+/// which were opened if the resolution was opened while unlocked. Takes the
+/// home lock, so call it after the snapshot was read.
+fn resolution_secret(
+    engine: &mut Engine,
+    gate: &Gate,
+    snap: &ResolutionSnapshot,
+) -> Result<bool, String> {
+    if gate.codec.is_secret(&snap.live) {
+        return Ok(true);
+    }
+    let blobs: Vec<&str> = std::iter::once(snap.live_blob.as_str())
+        .chain(snap.siblings.iter().map(|s| s.blob.as_str()))
+        .collect();
+    engine.staged_sealed(&snap.slug, &blobs).map_err(front_err)
 }
 
 fn require_plain_rel(rel: &str) -> Result<(), String> {
@@ -2125,7 +2152,8 @@ fn open_resolution_sync(
     let snap = engine
         .open_resolution(slug, Path::new(rel))
         .map_err(front_err)?;
-    let dto = resolution_dto(&snap, engine.cfg.id8(), &gate)?;
+    let secret = resolution_secret(engine, &gate, &snap)?;
+    let dto = resolution_dto(&snap, engine.cfg.id8(), &gate, secret)?;
     Ok((snap, dto))
 }
 
@@ -3838,7 +3866,8 @@ mod tests {
         let slug = fx.slug.clone();
         plant_sibling(&fx);
         // Opened while unlocked; resolving it after the lock is still gated.
-        let (secret_snap, _) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
+        let (secret_snap, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
+        assert!(dto.secret, "a Secret resolution is not marked Secret");
         fx.engine.lock();
         assert!(key.read().unwrap().is_none());
 
@@ -3851,12 +3880,23 @@ mod tests {
             "a locked command wrote the Secret file"
         );
 
-        let (snap, _) = open_resolution_sync(&mut fx.engine, &key, &slug, "CLAUDE.md").unwrap();
+        let (snap, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, "CLAUDE.md").unwrap();
+        assert!(!dto.secret, "an ordinary resolution is marked Secret");
         assert_eq!(snap.siblings.len(), 1);
         for (cmd, res) in gated(&mut fx, &key, "CLAUDE.md", &snap) {
             assert_eq!(res, Ok(()), "{cmd} on an ordinary file while locked");
         }
         assert!(fx.engine.conflicts(&slug).unwrap().is_empty());
+
+        // Sticky: no longer Secret by pattern, but its staged blob is still
+        // an envelope, so the resolution stays Secret. Opened unlocked: a
+        // sealed side is refused while locked.
+        fx.engine
+            .set_sensitive_patterns(vec!["*.pem".into()])
+            .unwrap();
+        unlock_sync(&fx.engine.home.clone(), &key, PASSWORD).unwrap();
+        let (_, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
+        assert!(dto.secret, "a sticky resolution is not marked Secret");
     }
 
     #[test]
@@ -3927,7 +3967,7 @@ mod tests {
         }
     }
 
-    fn assert_decided(res: Result<WipeReport>, what: &str) {
+    fn assert_decided<T>(res: Result<T>, what: &str) {
         match res {
             Ok(_) => panic!("{what}: the wipe was not refused"),
             Err(e) => {
@@ -3937,15 +3977,29 @@ mod tests {
         }
     }
 
-    /// The choice is recorded only after a wipe joined its epoch, the
-    /// Encrypt path compares the epoch and choice the user saw with the
-    /// cloud (`seen`), and "Don't encrypt" on a plain cloud wipes nothing.
+    /// The choice is recorded only after a wipe joined its epoch, both
+    /// paths compare the epoch and choice the user saw with the cloud
+    /// (`seen`), and "Don't encrypt" on a plain cloud wipes nothing.
     #[test]
     fn the_encryption_choice_follows_the_wipe() {
-        // A never-wiped cloud: "Don't encrypt" only records the choice.
+        // A never-wiped cloud: "Don't encrypt" only records the choice, and
+        // only while the cloud still is what the dialog showed.
         let (mut fx, _key) = secret_fixture();
         let top = top_of(&fx);
-        fx.engine.set_encryption_choice("plain").unwrap();
+        assert_decided(
+            fx.engine
+                .set_encryption_choice("plain", seen(None, Some("encrypted"))),
+            "plain over another choice than the one seen",
+        );
+        assert_decided(
+            fx.engine
+                .set_encryption_choice("plain", seen(Some("0000000000000000"), None)),
+            "plain over another epoch than the one seen",
+        );
+        assert_eq!(choice_of(&fx), None);
+        fx.engine
+            .set_encryption_choice("plain", seen(None, None))
+            .unwrap();
         assert_eq!(choice_of(&fx).as_deref(), Some("plain"));
         assert!(top.epoch_dirs().is_empty(), "recording plain wiped");
         assert!(top.base.join(&fx.slug).join("manifest.json").is_file());
@@ -3961,6 +4015,11 @@ mod tests {
             fx.engine
                 .enable_encryption(PASSWORD, seen(None, Some("plain"))),
             "an epoch candidate on a never-wiped cloud",
+        );
+        assert_decided(
+            fx.engine
+                .set_encryption_choice("plain", seen(None, Some("plain"))),
+            "plain with an epoch candidate on a never-wiped cloud",
         );
         assert!(inflight.is_dir());
         assert_eq!(joined_of(&fx), None);
@@ -3992,7 +4051,7 @@ mod tests {
         let e1 = joined_of(&fx).expect("the enable joined no epoch");
         assert_eq!(e1.format, 2);
         assert_eq!(choice_of(&fx).as_deref(), Some("encrypted"));
-        assert!(fx.engine.set_encryption_choice("plain").is_err());
+        assert!(fx.engine.set_encryption_choice("plain", None).is_err());
         assert_eq!(choice_of(&fx).as_deref(), Some("encrypted"));
 
         let other = "0000000000000000";

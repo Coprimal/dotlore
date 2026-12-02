@@ -30,6 +30,7 @@ import {
   runTask,
   sensitivePatterns,
   setBanner,
+  setEncryptionChoice,
   setProjectIgnore,
   setSensitivePatterns,
   subscribeWork,
@@ -38,6 +39,8 @@ import {
   type TrackConfirm,
 } from "./ipc";
 import {
+  CLOUD_CHANGED_NOTICE,
+  cloudChangedNotice,
   LOCKED_ERROR,
   onUnlockRequest,
   type InspectedEntryDto,
@@ -215,6 +218,29 @@ describe("error log", () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it("sends the seen state with a choice and never logs its stale refusal", async () => {
+    setBanner(null);
+    const seen = { epoch_id: "e1", choice: null };
+    invokeMock.mockRejectedValue(
+      "already decided on another Mac: the cloud folder changed since this dialog opened",
+    );
+    await expect(setEncryptionChoice("plain", seen)).rejects.toBeDefined();
+    expect(invokeMock).toHaveBeenCalledWith("set_encryption_choice", {
+      choice: "plain",
+      seen,
+    });
+    expect(getWorkSnapshot().errors).toEqual([]);
+    expect(getWorkSnapshot().banner).toBeNull();
+  });
+
+  it("turns only a stale-choice refusal into the neutral notice", () => {
+    const refusal =
+      "already decided on another Mac: the cloud folder changed since this dialog opened";
+    expect(cloudChangedNotice(refusal)).toBe(CLOUD_CHANGED_NOTICE);
+    expect(cloudChangedNotice(new Error(refusal))).toBe(CLOUD_CHANGED_NOTICE);
+    expect(cloudChangedNotice(new Error("disk full"))).toBeNull();
   });
 
   it("keeps the newest 50 and drops the oldest", () => {

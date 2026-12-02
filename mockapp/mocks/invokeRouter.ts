@@ -115,12 +115,22 @@ function lockPolicy(value: unknown): LockPolicy {
 
 let nextEpoch = 2;
 
-function wipeCloudData(args: Record<string, unknown>) {
+/** Mirrors `engine::ALREADY_DECIDED`. */
+const ALREADY_DECIDED =
+  "already decided on another Mac: the cloud folder changed since this dialog opened";
+
+/** Refuse a dialog's write when the cloud moved since `args.seen`. */
+function checkSeen(args: Record<string, unknown>): void {
   const enc = store.encryption;
   const seen = args.seen as { epoch_id?: unknown; choice?: unknown } | null | undefined;
   if (seen && (seen.epoch_id !== enc.epoch_id || seen.choice !== enc.choice)) {
-    throw new Error("the cloud folder changed since this dialog opened; review it and try again");
+    throw new Error(ALREADY_DECIDED);
   }
+}
+
+function wipeCloudData(args: Record<string, unknown>) {
+  const enc = store.encryption;
+  checkSeen(args);
   if (args.encrypt === true) {
     if (args.password == null) throw new Error("encrypting needs a password");
     enc.password = requirePassword(args.password);
@@ -631,7 +641,10 @@ const handlers: Record<
   open_resolution: (args) => {
     const rel = argString(args, "rel");
     refuseWhileLocked(rel);
-    return resolutionFor(argString(args, "slug"), rel);
+    return {
+      ...resolutionFor(argString(args, "slug"), rel),
+      secret: mockSensitivity(rel, store.sensitivePatterns) === "secret",
+    };
   },
   close_resolution: () => undefined,
   resolve_conflict: (args) => {
@@ -748,6 +761,8 @@ const handlers: Record<
     if (!enc.enabled) throw new Error("encryption is off");
     if (password !== enc.password) throw new Error("wrong password");
     enc.unlocked = true;
+    // An unlock writes this Mac's key wrap for the joined epoch.
+    enc.key_cached = true;
     clearHeld();
     emitSession();
     emitStatus();
@@ -771,6 +786,7 @@ const handlers: Record<
     if (choice !== "plain" && choice !== "encrypted") {
       throw new Error(`mockapp: unknown encryption choice ${String(choice)}`);
     }
+    checkSeen(args);
     if (store.encryption.enabled) {
       throw new Error("encryption is on; wipe the cloud copy to turn it off");
     }

@@ -58,6 +58,7 @@ const dto: ResolutionDto = {
   live_text: "",
   binary: false,
   live_bytes_len: 0,
+  secret: false,
   siblings: [
     sibling("notes/CLAUDE.dotlore-conflict-1a2b3c4d.md", "studio"),
     sibling("notes\\CLAUDE.dotlore-conflict-5e6f7a8b.md", "laptop"),
@@ -401,6 +402,7 @@ function resolution(live: string, siblings: SiblingDto[] = []): ResolutionDto {
     live_text: "",
     binary: false,
     live_bytes_len: 0,
+    secret: false,
     siblings,
   };
 }

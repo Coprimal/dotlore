@@ -2,7 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { errorMessage } from "./errors";
-import { isLockedError, requestUnlockDialog } from "./types";
+import {
+  isAlreadyDecided,
+  isLockedError,
+  requestUnlockDialog,
+} from "./types";
 import type {
   ConflictView,
   DeletedFile,
@@ -148,10 +152,13 @@ export function reportError(message: string): void {
   emit();
 }
 
-/** A write's failure: a locked refusal opens the unlock dialog instead. */
+/**
+ * A write's failure: a locked refusal opens the unlock dialog instead, and
+ * a stale choice (the dialog shows the new state) is not reported.
+ */
 function reportWriteError(message: string): void {
   if (isLockedError(message)) requestUnlockDialog();
-  else reportError(message);
+  else if (!isAlreadyDecided(message)) reportError(message);
 }
 
 export function dismissError(id: number): void {
@@ -489,9 +496,17 @@ export function setLockPolicy(policy: LockPolicy): Promise<void> {
   return run(() => invoke("set_lock_policy", { policy }));
 }
 
-/** Record the choice without a wipe; refused while encryption is on. */
-export function setEncryptionChoice(choice: EncryptionChoice): Promise<void> {
-  return run(() => invoke("set_encryption_choice", { choice }));
+/**
+ * Record the choice without a wipe; refused while encryption is on, and
+ * when the cloud moved since `seen` (what the dialog showed).
+ */
+export function setEncryptionChoice(
+  choice: EncryptionChoice,
+  seen?: WipeSeen | null,
+): Promise<void> {
+  return run(() =>
+    invoke("set_encryption_choice", { choice, seen: seen ?? null }),
+  );
 }
 
 export function dismissEncryptionNotice(): Promise<void> {

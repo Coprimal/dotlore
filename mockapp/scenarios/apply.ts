@@ -1,5 +1,13 @@
 import { LINKABLE_ROWS } from "../fixtures/roots";
-import { emptyPopulated, resetStore, type MockState } from "../mocks/store";
+import {
+  applyLockedEncryption,
+  emptyPopulated,
+  MAC_MINI,
+  plainEncryption,
+  resetStore,
+  store,
+  type MockState,
+} from "../mocks/store";
 import { defaultScenarioId, getScenario, scenarios } from "./index";
 
 export const STORAGE_KEY = "dotlore.web-scenario";
@@ -50,6 +58,28 @@ const seeds: Record<string, ScenarioSeed> = {
   },
   "oversized-entry": {},
   "sensitive-files": sensitiveSeed,
+  // The demo's tracked Secret file (`dotlore/.env`) opens the choice prompt.
+  "encryption-undecided": {
+    encryption: {
+      ...plainEncryption(),
+      choice: null,
+      outdated_devices: ["Old MacBook"],
+    },
+  },
+};
+
+/** State a seed cannot express, applied right after the reset. */
+const overlays: Record<string, () => void> = {
+  "encryption-locked": applyLockedEncryption,
+  "encryption-on-elsewhere": () => {
+    applyLockedEncryption();
+    Object.assign(store.encryption, {
+      enabled_by: MAC_MINI,
+      key_cached: false,
+      // Fresh per apply: the info shows once per epoch id (localStorage).
+      epoch_id: `epoch-elsewhere-${Date.now()}`,
+    });
+  },
 };
 
 function clickWhen(find: () => HTMLElement | null, timeoutMs = 2500): void {
@@ -145,6 +175,7 @@ export function applyScenario(id: string, remount: () => void): string {
   const scenario = getScenario(id) ?? getScenario(defaultScenarioId) ?? scenarios[0];
   if (!scenario) return id;
   resetStore(seeds[scenario.id] ?? {});
+  overlays[scenario.id]?.();
   try {
     localStorage.setItem(STORAGE_KEY, scenario.id);
   } catch {

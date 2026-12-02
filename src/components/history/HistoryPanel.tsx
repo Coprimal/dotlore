@@ -1,6 +1,8 @@
 import { ArchiveRestore, ArrowLeft, Info } from "lucide-react";
-import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 
+import { sessionAction } from "@/components/main/FileViewer";
+import { LockedPlaceholder } from "@/components/security/UnlockDialog";
 import { restoreIncomplete, restoreNotice } from "@/components/trash/TrashPanel";
 import { TrashRestoreDialog } from "@/components/trash/TrashRestoreDialog";
 import { formatBytes } from "@/components/tree/entries";
@@ -17,17 +19,21 @@ import { errorMessage } from "@/lib/errors";
 import {
   BLOCKED,
   deletedFiles,
+  encryptionStatus,
   fileHistory,
+  listenSession,
   readHistoryFile,
   reportError,
   restoreHistory,
 } from "@/lib/ipc";
 import { useRoots } from "@/lib/roots";
-import type {
-  DeletedFile,
-  FileContent,
-  HistoryVersion,
-  RestoreChoice,
+import {
+  isLockedError,
+  type DeletedFile,
+  type FileContent,
+  type HistoryVersion,
+  type RestoreChoice,
+  type SessionPayload,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -180,6 +186,7 @@ function Preview({
   if (version.deleted) {
     return <Message>This version deleted the file. There is nothing to restore.</Message>;
   }
+  if (error && isLockedError(error)) return <LockedPlaceholder />;
   if (error) return <Message>{error}</Message>;
   if (!content) {
     return (
@@ -437,6 +444,11 @@ export function HistoryPanel({ slug, rel, onBack }: HistoryPanelProps) {
   const [content, setContent] = useState<FileContent | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [ask, setAsk] = useState<{ target: HistoryTarget; rels: string[] } | null>(null);
+  /** Bumped to read the preview again once the session locks or unlocks. */
+  const [readGen, setReadGen] = useState(0);
+  const previewLocked = error !== null && isLockedError(error);
+  const previewLockedRef = useRef(previewLocked);
+  previewLockedRef.current = previewLocked;
 
   // A new target forgets the drilled-in file, so it cannot come back later.
   useEffect(() => setOpened(null), [slug, rel]);
@@ -499,7 +511,51 @@ export function HistoryPanel({ slug, rel, onBack }: HistoryPanelProps) {
     return () => {
       cancelled = true;
     };
-  }, [slug, current, previewCommit]);
+  }, [slug, current, previewCommit, readGen]);
+
+  // Same as `FileViewer`: a lock drops the shown preview at once and reads
+  // again; an unlock reads a locked preview again. One status check covers
+  // a lock that landed before the listener registered.
+  useEffect(() => {
+    let live = true;
+    const apply = (payload: SessionPayload) => {
+      if (!live || sessionAction(payload, previewLockedRef.current) === "none") return;
+      setContent(null);
+      setError(null);
+      setReadGen((n) => n + 1);
+    };
+    const unlisten = listenSession(apply);
+    void unlisten
+      .then(() => encryptionStatus())
+      .then((status) =>
+        apply({
+          encryption_on: status.enabled,
+          unlocked: status.unlocked,
+          notice: null,
+        }),
+      )
+      .catch(() => {});
+    return () => {
+      live = false;
+      void unlisten.then((stop) => stop());
+    };
+  }, []);
+
+  // An unlock may land while the read that returned locked was in flight.
+  useEffect(() => {
+    if (!previewLocked) return;
+    let live = true;
+    void encryptionStatus()
+      .then((status) => {
+        if (live && (status.unlocked || !status.enabled)) {
+          setReadGen((n) => n + 1);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [previewLocked]);
 
   async function restore(target: HistoryTarget, choice: RestoreChoice) {
     if (locked) return;

@@ -1,8 +1,15 @@
 import { ArchiveRestore, ChevronDown, Info, Trash2 } from "lucide-react";
-import { useCallback, useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 
 import { RevealInFinderButton } from "@/components/layout/RevealInFinderButton";
-import { FilePane } from "@/components/main/FileViewer";
+import { FilePane, sessionAction } from "@/components/main/FileViewer";
 import { SearchBar } from "@/components/sidebar/SearchBar";
 import { formatBytes } from "@/components/tree/entries";
 import { Button } from "@/components/ui/button";
@@ -26,6 +33,8 @@ import {
   deleteTrash,
   deleteTrashOlderThan,
   emptyTrash,
+  encryptionStatus,
+  listenSession,
   listTrash,
   readTrashFile,
   reportError,
@@ -44,12 +53,14 @@ import {
   trashTotals,
   type TrashCounts,
 } from "@/lib/trash";
-import type {
-  FileContent,
-  RestoreChoice,
-  RestoreResult,
-  TrashPass,
-  TrashProject,
+import {
+  isLockedError,
+  type FileContent,
+  type RestoreChoice,
+  type RestoreResult,
+  type SessionPayload,
+  type TrashPass,
+  type TrashProject,
 } from "@/lib/types";
 
 import { TrashConfirmAlert } from "./TrashConfirmAlert";
@@ -529,6 +540,11 @@ export function TrashPanel() {
   const [confirm, setConfirm] = useState<Confirm | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [capMb, setCapMb] = useState<number | null>(null);
+  /** Bumped to read the preview again once the session locks or unlocks. */
+  const [readGen, setReadGen] = useState(0);
+  const previewLocked = error !== null && isLockedError(error);
+  const previewLockedRef = useRef(previewLocked);
+  previewLockedRef.current = previewLocked;
 
   const reload = useCallback(async () => {
     try {
@@ -579,7 +595,51 @@ export function TrashPanel() {
     return () => {
       cancelled = true;
     };
-  }, [slug, day, pass, rel]);
+  }, [slug, day, pass, rel, readGen]);
+
+  // Same as `FileViewer`: a lock drops the shown preview at once and reads
+  // again; an unlock reads a locked preview again. One status check covers
+  // a lock that landed before the listener registered.
+  useEffect(() => {
+    let live = true;
+    const apply = (payload: SessionPayload) => {
+      if (!live || sessionAction(payload, previewLockedRef.current) === "none") return;
+      setContent(null);
+      setError(null);
+      setReadGen((n) => n + 1);
+    };
+    const unlisten = listenSession(apply);
+    void unlisten
+      .then(() => encryptionStatus())
+      .then((status) =>
+        apply({
+          encryption_on: status.enabled,
+          unlocked: status.unlocked,
+          notice: null,
+        }),
+      )
+      .catch(() => {});
+    return () => {
+      live = false;
+      void unlisten.then((stop) => stop());
+    };
+  }, []);
+
+  // An unlock may land while the read that returned locked was in flight.
+  useEffect(() => {
+    if (!previewLocked) return;
+    let live = true;
+    void encryptionStatus()
+      .then((status) => {
+        if (live && (status.unlocked || !status.enabled)) {
+          setReadGen((n) => n + 1);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [previewLocked]);
 
   async function restore(target: Target, choice: RestoreChoice) {
     if (locked) return;

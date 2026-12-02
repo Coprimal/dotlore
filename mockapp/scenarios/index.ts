@@ -11,6 +11,17 @@ export const scenarios: Scenario[] = [
   { id: "include-list-editor", label: "Include-list editor", detail: "Settings Patterns tab" },
   { id: "oversized-entry", label: "Oversized entry", detail: "TooLarge file weight" },
   { id: "sensitive-files", label: "Sensitive files", detail: "Secret and token hints in the tree" },
+  {
+    id: "encryption-undecided",
+    label: "Encryption undecided",
+    detail: "Existing user with sensitive files, undecided",
+  },
+  {
+    id: "encryption-on-elsewhere",
+    label: "Encryption on elsewhere",
+    detail: "Encryption turned on by another Mac",
+  },
+  { id: "encryption-locked", label: "Encryption locked", detail: "One Secret change held" },
 ];
 
 export const defaultScenarioId = "populated";

@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+import { errorMessage } from "./errors";
+
 /** Mirrors `engine::RootStatus` (`#[serde(tag = "kind", content = "detail")]`). */
 export type RootStatus =
   | { kind: "Synced" }
@@ -164,6 +166,8 @@ export type ResolutionDto = {
   binary: boolean;
   live_bytes_len: number;
   siblings: SiblingDto[];
+  /** Secret by pattern, or a side's staged blob is an envelope. */
+  secret: boolean;
 };
 
 /** Mirrors `commands::ResolveResultDto` (`tag = "outcome"`, lowercase). */
@@ -284,6 +288,23 @@ export const LOCKED_ERROR = "locked: unlock Dotlore to continue";
 /** The backend's locked refusal, bare or after a caller's label prefix. */
 export function isLockedError(message: string): boolean {
   return message.endsWith(LOCKED_ERROR);
+}
+
+/** Mirrors the start of `engine::ALREADY_DECIDED`: a choice dialog's stale confirm. */
+export const ALREADY_DECIDED = "already decided on another Mac";
+
+/** The engine refused a choice because the cloud moved since the dialog opened. */
+export function isAlreadyDecided(message: string): boolean {
+  return message.startsWith(ALREADY_DECIDED);
+}
+
+/** What a closed dialog shows for a stale choice or wipe: a notice, not an error. */
+export const CLOUD_CHANGED_NOTICE =
+  "The cloud folder changed on another Mac — review and try again";
+
+/** [`CLOUD_CHANGED_NOTICE`] for an [`isAlreadyDecided`] refusal, else `null`. */
+export function cloudChangedNotice(err: unknown): string | null {
+  return isAlreadyDecided(errorMessage(err, "")) ? CLOUD_CHANGED_NOTICE : null;
 }
 
 /** Not decided yet (README design rule 11): `encrypted` on a plain cloud counts. */

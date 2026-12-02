@@ -20,7 +20,11 @@ import {
   type WipeOptions,
 } from "@/lib/ipc";
 import { useRoots, useTaskLabel } from "@/lib/roots";
-import { undecided, type EncryptionStatus } from "@/lib/types";
+import {
+  cloudChangedNotice,
+  undecided,
+  type EncryptionStatus,
+} from "@/lib/types";
 
 /** The engine's `MIN_PASSWORD_CHARS`. */
 export const MIN_PASSWORD_CHARS = 10;
@@ -154,7 +158,7 @@ export function WipeCloudDataAlert({
   initialStatus = null,
   initialForm = EMPTY_FORM,
 }: WipeCloudDataAlertProps) {
-  const { refreshRoots } = useRoots();
+  const { refreshRoots, setBanner } = useRoots();
   const running = useTaskLabel() !== null;
   const [encrypt, setEncrypt] = useState(initialEncrypt);
   const [form, setForm] = useState<PasswordForm>(initialForm);
@@ -246,8 +250,10 @@ export function WipeCloudDataAlert({
           "Encryption is on, but the key is not in the cloud folder yet, so your other Macs cannot unlock. Dotlore will retry.",
         );
       }
-    } catch {
-      // Banner is set by `runTask()`.
+    } catch (err) {
+      // Banner is set by `runTask()`, except for a cloud that moved.
+      const notice = cloudChangedNotice(err);
+      if (notice !== null) setBanner(notice);
     }
   }
 

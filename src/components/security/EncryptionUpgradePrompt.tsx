@@ -1,0 +1,361 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { loadSensitiveFiles } from "@/components/sensitive/sensitive-files";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+import {
+  encryptionStatus,
+  listenSession,
+  listenStatus,
+  onboardingState,
+} from "@/lib/ipc";
+import { useRoots, useTaskLabel, useTrackConfirm } from "@/lib/roots";
+import { undecided, type EncryptionStatus } from "@/lib/types";
+
+import { EncryptionChoice } from "./EncryptionChoice";
+import { requestUnlock } from "./UnlockDialog";
+
+export type UpgradePromptState = "choice" | "info" | "none";
+
+/**
+ * What the prompt shows (plan phase 6, README design rule 11). `choice`: the
+ * must-answer choice for an undecided cloud with a Secret file. `info`:
+ * another Mac turned encryption on and this Mac holds no key for that epoch;
+ * shown once per epoch id. `busy` (a task or track confirmation) only keeps
+ * it from opening; `confirming` (its own wipe holds the slot) latches it.
+ */
+export function upgradePromptState(
+  status: EncryptionStatus,
+  onboardingPending: boolean,
+  hasSecret: boolean,
+  seenEpochIds: readonly string[],
+  busy: boolean,
+  confirming: boolean,
+): UpgradePromptState {
+  // New installs decide in onboarding, which has its own "encrypted" step.
+  if (onboardingPending) return "none";
+  // A null choice means "nobody decided" only once settings are merged.
+  if (!status.settings_merged || status.joining) return "none";
+  if (busy && !confirming) return "none";
+  if (status.enabled) {
+    // An epoch without an id cannot be remembered as shown.
+    if (status.key_cached || status.epoch_id === null) return "none";
+    return seenEpochIds.includes(status.epoch_id) ? "none" : "info";
+  }
+  return undecided(status) && hasSecret ? "choice" : "none";
+}
+
+const SEEN_PREFIX = "dotlore.encryptionInfoSeen.";
+
+/** Epoch ids whose "turned on elsewhere" info was already shown. */
+export function seenEpochIds(): string[] {
+  try {
+    const ids: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(SEEN_PREFIX)) ids.push(key.slice(SEEN_PREFIX.length));
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+/** Remember that the info for `epochId` was shown (also Phase 7's "Later"). */
+export function markEpochSeen(epochId: string): void {
+  try {
+    localStorage.setItem(SEEN_PREFIX + epochId, "1");
+  } catch {
+    // A lost flag only shows the info again.
+  }
+}
+
+type Shown = { kind: "choice" | "info"; status: EncryptionStatus } | null;
+
+function TipButton({
+  label,
+  variant,
+  onClick,
+}: {
+  label: string;
+  variant?: "outline";
+  onClick: () => void;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            variant={variant}
+            aria-label={label}
+            onClick={onClick}
+          />
+        }
+      >
+        {label}
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/**
+ * Hosted once in `App`, next to `UnlockDialog`. Re-evaluates on launch, after
+ * a refresh or a root's `rev` change, on every `dotlore://status` and
+ * `dotlore://session` push, and when a task (such as a track) finishes.
+ */
+export function EncryptionUpgradePrompt({
+  initialState = "none",
+  initialStatus,
+}: {
+  /** Test-only: mount open in this state (SSR runs no effects). */
+  initialState?: UpgradePromptState;
+  /** Test-only: the status `initialState` was decided on. */
+  initialStatus?: EncryptionStatus;
+}) {
+  const { providerDir, roots } = useRoots();
+  const taskLabel = useTaskLabel();
+  const trackConfirm = useTrackConfirm();
+  const busy = taskLabel !== null || trackConfirm !== null;
+  const [shown, setShown] = useState<Shown>(() =>
+    initialState !== "none" && initialStatus
+      ? { kind: initialState, status: initialStatus }
+      : null,
+  );
+
+  const shownRef = useRef(shown);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const providerRef = useRef(providerDir);
+  providerRef.current = providerDir;
+  const confirmingRef = useRef(false);
+  /** Latest-wins: a read that a newer one or a close superseded is dropped. */
+  const genRef = useRef(0);
+  /**
+   * Set when a Confirm settles without closing; the next read of the open
+   * choice re-pins it, whichever `evaluate` that is.
+   */
+  const repinRef = useRef(false);
+  /** Bumped when a task ends, since a track may have added a Secret file. */
+  const taskSeqRef = useRef(0);
+  const revKey = `${providerDir ?? ""}\n${roots
+    .map((row) => `${row.slug}:${row.rev ?? ""}`)
+    .join("\n")}`;
+  const revKeyRef = useRef(revKey);
+  revKeyRef.current = revKey;
+  const secretRef = useRef<{ key: string; value: Promise<boolean> } | null>(
+    null,
+  );
+
+  // Keep the last content on screen while the dialog animates closed.
+  const lastChoice = useRef<EncryptionStatus | null>(null);
+  const lastInfo = useRef<EncryptionStatus | null>(null);
+  if (shown?.kind === "choice") lastChoice.current = shown.status;
+  if (shown?.kind === "info") lastInfo.current = shown.status;
+
+  const show = useCallback((next: Shown) => {
+    shownRef.current = next;
+    setShown(next);
+  }, []);
+
+  /** Secret files exist; cached until a root's `rev` changes or a task ends. */
+  const hasSecret = useCallback((): Promise<boolean> => {
+    const key = `${revKeyRef.current}#${taskSeqRef.current}`;
+    const cached = secretRef.current;
+    if (cached?.key === key) return cached.value;
+    const value = loadSensitiveFiles().then(
+      (projects) => projects.length > 0,
+      () => {
+        if (secretRef.current?.key === key) secretRef.current = null;
+        return false;
+      },
+    );
+    secretRef.current = { key, value };
+    return value;
+  }, []);
+
+  const evaluate = useCallback(
+    async (): Promise<void> => {
+      const gen = ++genRef.current;
+      // Its own Confirm is in flight: hold everything until it settles.
+      if (confirmingRef.current) return;
+      let status: EncryptionStatus;
+      let pending: boolean;
+      try {
+        const [read, onboarding] = await Promise.all([
+          encryptionStatus(),
+          onboardingState(),
+        ]);
+        status = read;
+        pending = onboarding.pending;
+      } catch {
+        return;
+      }
+      if (gen !== genRef.current || confirmingRef.current) return;
+      const current = shownRef.current;
+      const seen = seenEpochIds();
+
+      if (current === null) {
+        if (providerRef.current === null) return;
+        const next = upgradePromptState(
+          status,
+          pending,
+          true,
+          seen,
+          busyRef.current,
+          false,
+        );
+        if (next === "none") return;
+        // The costly input, only once everything else says `choice`.
+        if (next === "choice" && !(await hasSecret())) return;
+        if (gen !== genRef.current || busyRef.current) return;
+        show({ kind: next, status });
+        return;
+      }
+
+      // Open: busy never closes it, and the Secret file is not re-checked.
+      const settled = status.settings_merged && !status.joining;
+      if (current.kind === "choice" && undecided(status)) {
+        // Still undecided, even mid-merge: stay. A Confirm refused as
+        // "already decided" shows the new state; `EncryptionChoice` resets
+        // its form when the pinned epoch or choice changed.
+        if (repinRef.current && settled) {
+          repinRef.current = false;
+          show({ kind: "choice", status });
+        }
+        return;
+      }
+      repinRef.current = false;
+      // Still encrypted elsewhere: wait for a settled read before changing it.
+      const elsewhere = status.enabled && !status.key_cached;
+      if (current.kind === "info" && elsewhere && !settled) return;
+      const next = upgradePromptState(status, pending, true, seen, false, false);
+      if (next === "info") {
+        show({ kind: "info", status });
+        return;
+      }
+      show(null);
+      // An info that gave way to an undecided cloud may now open the choice.
+      if (next === "choice") void evaluate();
+    },
+    [hasSecret, show],
+  );
+
+  /** Close and drop reads started before, so stale status cannot reopen it. */
+  const close = useCallback(() => {
+    genRef.current++;
+    repinRef.current = false;
+    show(null);
+    void evaluate();
+  }, [evaluate, show]);
+
+  const onConfirmingChange = useCallback(
+    (confirming: boolean) => {
+      confirmingRef.current = confirming;
+      // A refusal shows the new state; a success closes through `onDone`.
+      if (!confirming) {
+        repinRef.current = true;
+        void evaluate();
+      }
+    },
+    [evaluate],
+  );
+
+  const dismissInfo = useCallback(() => {
+    const epochId = shownRef.current?.status.epoch_id;
+    if (epochId) markEpochSeen(epochId);
+    close();
+  }, [close]);
+
+  const unlockNow = useCallback(() => {
+    dismissInfo();
+    requestUnlock();
+  }, [dismissInfo]);
+
+  // Launch, refresh, and a root's `rev` change.
+  useEffect(() => {
+    void evaluate();
+  }, [revKey, evaluate]);
+
+  // A finished task may have tracked a Secret file, or freed the slot.
+  const wasBusy = useRef(busy);
+  useEffect(() => {
+    if (wasBusy.current && !busy) {
+      taskSeqRef.current++;
+      void evaluate();
+    }
+    wasBusy.current = busy;
+  }, [busy, evaluate]);
+
+  // `settings_merged` / `joining` change only on status pushes.
+  useEffect(() => {
+    const unStatus = listenStatus(() => void evaluate());
+    const unSession = listenSession(() => void evaluate());
+    return () => {
+      void unStatus.then((stop) => stop());
+      void unSession.then((stop) => stop());
+    };
+  }, [evaluate]);
+
+  const choiceStatus = lastChoice.current;
+  const infoStatus = lastInfo.current;
+  const device = infoStatus?.enabled_by ?? "another Mac";
+
+  return (
+    <>
+      {/* Must answer now: no close button, Esc and outside clicks do nothing. */}
+      <Dialog open={shown?.kind === "choice"}>
+        <DialogContent showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>Encrypt sensitive files?</DialogTitle>
+            <DialogDescription>
+              Choose once for this cloud folder; your other Macs follow this
+              choice. You can change it later in Settings.
+            </DialogDescription>
+          </DialogHeader>
+          {choiceStatus !== null && (
+            <EncryptionChoice
+              status={choiceStatus}
+              cloudHasData
+              onDone={close}
+              onConfirmingChange={onConfirmingChange}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={shown?.kind === "info"}
+        onOpenChange={(open) => {
+          if (!open) dismissInfo();
+        }}
+      >
+        <DialogContent showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>Sensitive files are encrypted</DialogTitle>
+            <DialogDescription>
+              Sensitive files in this cloud folder are now encrypted (turned on
+              by {device}). Enter the password to receive them on this Mac.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <TipButton label="Later" variant="outline" onClick={dismissInfo} />
+            <TipButton label="Unlock…" onClick={unlockNow} />
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

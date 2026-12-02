@@ -17,6 +17,8 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
+import { sessionAction } from "@/components/main/FileViewer";
+import { LockedPlaceholder } from "@/components/security/UnlockDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -26,6 +28,8 @@ import {
   BLOCKED,
   closeResolution,
   conflicts as fetchConflicts,
+  encryptionStatus,
+  listenSession,
   openResolution,
   resolveBinary,
   resolveConflict,
@@ -49,7 +53,12 @@ import {
 } from "@/lib/merge-result";
 import { keepArgs, otherTitle, pairSibling, resolverSides } from "@/lib/resolver-sides";
 import { useRoots } from "@/lib/roots";
-import type { ResolutionDto, ResolveResultDto } from "@/lib/types";
+import {
+  isLockedError,
+  type ResolutionDto,
+  type ResolveResultDto,
+  type SessionPayload,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const RESULT_DEFAULT = 180;
@@ -132,6 +141,13 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
   const [summary, setSummary] = useState<Summary>(EMPTY_SUMMARY);
   const [expanded, setExpanded] = useState(false);
   const [current, setCurrent] = useState(0);
+  /** Bumped to open the resolution again once the session locks or unlocks. */
+  const [openGen, setOpenGen] = useState(0);
+  const sidesLocked = error !== null && isLockedError(error);
+  const sidesLockedRef = useRef(sidesLocked);
+  sidesLockedRef.current = sidesLocked;
+  const dtoRef = useRef(dto);
+  dtoRef.current = dto;
 
   const mergeParentRef = useRef<HTMLDivElement>(null);
   const resultParentRef = useRef<HTMLDivElement>(null);
@@ -173,7 +189,64 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
       cancelled = true;
       void closeResolution(slug, rel);
     };
-  }, [slug, rel]);
+  }, [slug, rel, openGen]);
+
+  // Same as `FileViewer`: a lock drops both sides and the Result of a
+  // Secret resolution (or one still opening) at once and opens again, which
+  // then shows the locked placeholder; a non-Secret one keeps its Result
+  // edits. An unlock opens a locked resolution again. One status check
+  // covers a lock that landed before the listener registered. Only the
+  // switch to locked drops: a later locked event (a notice change) would
+  // otherwise drop again.
+  useEffect(() => {
+    let live = true;
+    let wasLocked = false;
+    const apply = (payload: SessionPayload) => {
+      const nowLocked = payload.encryption_on && !payload.unlocked;
+      const repeat = nowLocked && wasLocked;
+      wasLocked = nowLocked;
+      if (!live || repeat || sessionAction(payload, sidesLockedRef.current) === "none") {
+        return;
+      }
+      const open = dtoRef.current;
+      if (nowLocked && open !== null && !open.secret) return;
+      setDto(null);
+      setError(null);
+      setSummary(EMPTY_SUMMARY);
+      setOpenGen((n) => n + 1);
+    };
+    const unlisten = listenSession(apply);
+    void unlisten
+      .then(() => encryptionStatus())
+      .then((status) =>
+        apply({
+          encryption_on: status.enabled,
+          unlocked: status.unlocked,
+          notice: null,
+        }),
+      )
+      .catch(() => {});
+    return () => {
+      live = false;
+      void unlisten.then((stop) => stop());
+    };
+  }, []);
+
+  // An unlock may land while the open that returned locked was in flight.
+  useEffect(() => {
+    if (!sidesLocked) return;
+    let live = true;
+    void encryptionStatus()
+      .then((status) => {
+        if (live && (status.unlocked || !status.enabled)) {
+          setOpenGen((n) => n + 1);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [sidesLocked]);
 
   // Another device resolved this file: close, or keep unsaved Result edits
   // on screen with Resolve disabled.
@@ -529,7 +602,9 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
         </div>
       ) : null}
 
-      {error ? (
+      {sidesLocked ? (
+        <LockedPlaceholder />
+      ) : error ? (
         <div className="flex min-h-0 flex-1 items-center justify-center px-6">
           <p className="text-center text-muted-foreground">{error}</p>
         </div>

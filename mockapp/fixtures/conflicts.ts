@@ -120,6 +120,7 @@ export function demoResolution(
     live_text: liveText,
     binary,
     live_bytes_len: liveBytes,
+    secret: false,
     siblings: siblings.map((sibling) => {
       const otherText = binary ? null : (SIBLING_TEXT[sibling.sibling] ?? NOTES_OTHER);
       const otherBytes =
