@@ -118,7 +118,7 @@ pub struct ResolutionSnapshot {
     pub live: PathBuf,
     pub head: String,
     pub live_blob: String,
-    pub live_executable: bool,
+    pub live_executable: Option<bool>,
     pub live_bytes: Vec<u8>,
     /// What the real root holds, or `None` when the file is absent there.
     pub root: Option<FileState>,
@@ -5499,8 +5499,9 @@ fn root_state(path: &Path) -> Result<Option<FileState>> {
     }
 }
 
-/// `(blob id, executable)` for one tracked path at a commit.
-pub(crate) fn tree_entry(git: &Git, rev: &str, rel: &Path) -> Result<(String, bool)> {
+/// `(blob id, executable)` for one tracked path at a commit; the exec bit
+/// as [`mirror::exec_bit`] reads it.
+pub(crate) fn tree_entry(git: &Git, rev: &str, rel: &Path) -> Result<(String, Option<bool>)> {
     let spec = rel
         .to_str()
         .filter(|_| plain_rel(rel))
@@ -5525,7 +5526,7 @@ pub(crate) fn tree_entry(git: &Git, rev: &str, rel: &Path) -> Result<(String, bo
     if !mode.starts_with("100") {
         bail!("{} is not a regular file at {rev}", rel.display());
     }
-    Ok((oid.to_string(), mode == "100755"))
+    Ok((oid.to_string(), mirror::exec_bit(mode == "100755")))
 }
 
 /// Raw blob bytes. `Git::ok` trims and lossily decodes, which would corrupt
@@ -5569,7 +5570,7 @@ fn check_history_rel(repo: &Repo, rel: &Path) -> Result<()> {
 
 /// `(blob id, executable)` of `rel` at a user-chosen `commit`, which must be
 /// a full id on `main` that leaves a regular file at `rel`.
-fn history_blob(repo: &Repo, rel: &Path, commit: &str) -> Result<(String, bool)> {
+fn history_blob(repo: &Repo, rel: &Path, commit: &str) -> Result<(String, Option<bool>)> {
     if !repo::is_commit_id(commit) {
         bail!("invalid commit id {commit:?}");
     }
@@ -8066,6 +8067,103 @@ mod tests {
             .path()
             .join("CLAUDE.conflict-bbbbbbbb-abc1234.md")
             .exists());
+    }
+
+    // --- exec bit on Windows ------------------------------------------------
+
+    #[cfg(windows)]
+    const RUN: &str = ".claude/hooks/run.sh";
+
+    #[cfg(windows)]
+    fn staging_repo(dev: &Dev) -> Repo {
+        let root = dev.engine.root_cfg("proj-claude").unwrap();
+        dev.engine.repo_for(&root).unwrap()
+    }
+
+    /// `(mode, bytes)` of `rel` at HEAD of `dev`'s staging repo.
+    #[cfg(windows)]
+    fn head_entry(dev: &Dev, rel: &str) -> (String, Vec<u8>) {
+        let git = staging_repo(dev).git;
+        let entry = git.ok(&["ls-tree", "HEAD", "--", rel]).unwrap();
+        let mut it = entry.split_whitespace();
+        let (Some(mode), Some(_), Some(oid)) = (it.next(), it.next(), it.next()) else {
+            panic!("{rel} is not at HEAD: {entry:?}");
+        };
+        (mode.to_string(), blob_bytes(&git, oid).unwrap())
+    }
+
+    /// A Mac peer's `chmod +x` on `rel`: NTFS cannot hold the bit, so it is
+    /// planted in `dev`'s staging index and committed as a user event.
+    #[cfg(windows)]
+    fn chmod_x_in_staging(dev: &Dev, rel: &str) {
+        let repo = staging_repo(dev);
+        repo.git
+            .ok(&["update-index", "--chmod=+x", "--", rel])
+            .unwrap();
+        repo.git
+            .ok(&["commit", "-q", "-m", &format!("local {}", repo.id8())])
+            .unwrap();
+    }
+
+    /// Contract (Windows exec bit): staging HEAD holds `run.sh` at `100755`.
+    /// A Windows edit commits the new blob still at `100755`, and a new file
+    /// is `100644`.
+    #[cfg(windows)]
+    #[test]
+    fn exec_bit_a_windows_edit_keeps_100755_and_a_new_file_is_100644() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, RUN, b"one\n");
+        add(&mut a);
+        chmod_x_in_staging(&a, RUN);
+        assert_eq!(head_entry(&a, RUN).0, "100755");
+
+        write(&a, RUN, b"windows edit\n");
+        write(&a, ".claude/hooks/new.sh", b"new\n");
+        a.engine.sync_root("proj-claude").unwrap();
+
+        assert_eq!(
+            head_entry(&a, RUN),
+            ("100755".to_string(), b"windows edit\n".to_vec())
+        );
+        assert_eq!(
+            head_entry(&a, ".claude/hooks/new.sh"),
+            ("100644".to_string(), b"new\n".to_vec())
+        );
+    }
+
+    /// Contract (Windows exec bit): resolving a conflict on an executable
+    /// file in the resolver keeps its `100755`.
+    #[cfg(windows)]
+    #[test]
+    fn exec_bit_a_windows_resolve_keeps_100755() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, RUN, b"mine\n");
+        add(&mut a);
+        chmod_x_in_staging(&a, RUN);
+        let repo = staging_repo(&a);
+        let sibling = PathBuf::from(".claude/hooks/run.conflict-bbbbbbbb-abc1234.sh");
+        fs::write(repo.staging.join(&sibling), b"theirs\n").unwrap();
+        repo.git.ok(&["add", "-A"]).unwrap();
+        repo.git.ok(&["commit", "-m", "conflict"]).unwrap();
+
+        let snap = a
+            .engine
+            .open_resolution("proj-claude", Path::new(RUN))
+            .unwrap();
+        assert_eq!(snap.siblings.len(), 1);
+        let out = a
+            .engine
+            .resolve_conflict("proj-claude", &snap, &[sibling], b"merged\n")
+            .unwrap();
+
+        assert_eq!(out, ResolveOutcome::Applied(RootStatus::Synced));
+        assert_eq!(fs::read(a.root.path().join(RUN)).unwrap(), b"merged\n");
+        assert_eq!(
+            head_entry(&a, RUN),
+            ("100755".to_string(), b"merged\n".to_vec())
+        );
     }
 
     #[test]

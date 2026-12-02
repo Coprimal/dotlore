@@ -28,7 +28,7 @@ use crate::nofollow::{
     is_unsafe_open, list_dir, listing_replace_hook, open_chain, open_child, open_dir_nofollow,
     open_root_dir, read_dir_fd, replace_hook,
 };
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use crate::nofollow::{with_listing_hook, with_replace_hook};
 use crate::project::{EntryList, Limits, SensitiveMatcher, Sensitivity, NEVER_REINCLUDE};
 use crate::repo::HeldEntry;
@@ -43,10 +43,14 @@ pub enum Status {
 
 /// The content of one file as far as dotlore cares: bytes plus the only mode
 /// bit git records.
+///
+/// `executable` comes from [`exec_bit`]: `Some` on unix, `None` on Windows,
+/// which has no exec bit. `None` is not "not executable": nothing sets a
+/// mode on the way out, and git keeps the index mode on the way in.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FileState {
     pub bytes: Vec<u8>,
-    pub executable: bool,
+    pub executable: Option<bool>,
 }
 
 /// Expected current root content per logical relative path; `None` means the
@@ -109,11 +113,14 @@ impl ReincludeGuard {
 
 /// The stat of one file that the stat cache compares. `ctime` is the field
 /// that matters: the kernel moves it on every write, chmod and `touch -r`,
-/// and nothing in user space can set it back.
+/// and nothing in user space can set it back (Windows' `ChangeTime` alike).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct StatKey {
     dev: u64,
     ino: u64,
+    /// The high half of Windows' 128-bit file id.
+    #[cfg(windows)]
+    ino_hi: u64,
     size: u64,
     mtime_ns: i128,
     ctime_ns: i128,
@@ -133,31 +140,71 @@ impl StatKey {
         }
     }
 
-    /// Interim off unix (the real key is Phase 5): no key. It is never
-    /// [`settled`](Self::settled), so the cache records nothing and every
-    /// compare reads the bytes.
-    #[cfg(not(unix))]
-    fn of(md: &fs::Metadata) -> StatKey {
+    /// The key of `f`, an open no-follow handle whose `fstat` is `md`.
+    #[cfg(unix)]
+    fn of_open(_f: &File, md: &fs::Metadata) -> Option<StatKey> {
+        Some(StatKey::of(md))
+    }
+
+    /// The key of the regular file at `path` itself, never a link's target;
+    /// `None` for anything else or a failed `lstat`.
+    #[cfg(unix)]
+    fn at(path: &Path) -> Option<StatKey> {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|md| md.is_file())
+            .map(|md| StatKey::of(&md))
+    }
+
+    /// The key of the staging file `dst`, whose `lstat` is `md`.
+    #[cfg(unix)]
+    fn of_staged(_dst: &Path, md: &fs::Metadata) -> Option<StatKey> {
+        Some(StatKey::of(md))
+    }
+
+    /// Windows: read from the handle. `dev` is the volume serial, `ino` and
+    /// `ino_hi` the two halves of the 128-bit file id, `ctime_ns` the
+    /// `ChangeTime` (moved by every write, never by `SetFileTime`), `mode`
+    /// the attributes.
+    #[cfg(windows)]
+    fn of_stat(s: crate::nofollow::HandleStat) -> StatKey {
         StatKey {
-            dev: 0,
-            ino: 0,
-            size: md.len(),
-            mtime_ns: 0,
-            ctime_ns: 0,
-            mode: 0,
+            dev: s.volume,
+            ino: s.id as u64,
+            ino_hi: (s.id >> 64) as u64,
+            size: s.size,
+            mtime_ns: s.mtime_ns,
+            ctime_ns: s.ctime_ns,
+            mode: s.attributes,
         }
+    }
+
+    /// No key for a reparse point or a volume without file ids or change
+    /// times (FAT, exFAT): the cache records nothing and every compare
+    /// reads the bytes.
+    #[cfg(windows)]
+    fn of_open(f: &File, _md: &fs::Metadata) -> Option<StatKey> {
+        crate::nofollow::handle_stat(f).ok().map(StatKey::of_stat)
+    }
+
+    #[cfg(windows)]
+    fn at(path: &Path) -> Option<StatKey> {
+        crate::nofollow::path_stat(path)
+            .ok()
+            .filter(|s| !s.directory)
+            .map(StatKey::of_stat)
+    }
+
+    /// Opened again by path: `md` carries no change time or file id.
+    #[cfg(windows)]
+    fn of_staged(dst: &Path, _md: &fs::Metadata) -> Option<StatKey> {
+        StatKey::at(dst)
     }
 
     /// Both times at or before `cutoff_ns`, so a later write cannot share
     /// this key's timestamp tick.
-    #[cfg(unix)]
     fn settled(&self, cutoff_ns: i128) -> bool {
         self.mtime_ns <= cutoff_ns && self.ctime_ns <= cutoff_ns
-    }
-
-    #[cfg(not(unix))]
-    fn settled(&self, _cutoff_ns: i128) -> bool {
-        false
     }
 }
 
@@ -910,7 +957,11 @@ fn open_staged(codec: &Codec, rel: &Path, src: &Path) -> Result<Vec<u8>> {
 /// `<trash>-2/<rel>`, ..., so every copy keeps its exact rel. Copies are
 /// private (0600, or 0700 when executable), since roots hold secrets.
 pub(crate) fn keep_in_trash(trash: &Path, rel: &Path, old: &FileState) -> Result<()> {
-    let mode = if old.executable { 0o700 } else { 0o600 };
+    let mode = Some(if old.executable == Some(true) {
+        0o700
+    } else {
+        0o600
+    });
     let mut n = 0u32;
     loop {
         let pass = if n == 0 {
@@ -1212,13 +1263,17 @@ fn walk(
     let (dir, names) = match list_at(root, parent, rel)? {
         None => return Ok(()),
         Some(Err(())) => {
-            // Interim off unix (Phase 5): every open fails closed, so the
-            // root is always unsafe. Nothing listed would make the pass
-            // delete all of staging; abort it instead.
+            // Off unix the root is opened as a no-follow chain from its
+            // volume's root, so a link (junction, symlink, mount point) or a
+            // file on the root's own path makes it unsafe here although
+            // `mirror_root`'s `symlink_metadata` followed it to a directory.
+            // Nothing listed would make the pass delete all of staging;
+            // abort it instead.
             #[cfg(not(unix))]
             if rel.as_os_str().is_empty() {
                 bail!(
-                    "tracked root {} cannot be walked safely yet",
+                    "tracked root {} cannot be opened safely (a link, a file or an \
+                     unverified reparse point on its path)",
                     root.display()
                 );
             }
@@ -1483,9 +1538,7 @@ fn copy_if_changed_cached(
 ) -> Result<Option<bool>> {
     if let Some(cache) = cache.as_deref_mut() {
         if let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) {
-            if l == walked
-                && fs::symlink_metadata(dst).is_ok_and(|d| d.is_file() && StatKey::of(&d) == s)
-            {
+            if l == walked && StatKey::at(dst) == Some(s) {
                 return Ok(Some(false));
             }
         }
@@ -1502,7 +1555,7 @@ fn copy_if_changed_cached(
     if !md.is_file() {
         return Ok(None);
     }
-    let live = StatKey::of(&md);
+    let live = StatKey::of_open(&src, &md);
     let executable = exec_of(&md);
     let mut bytes = Vec::new();
     src.read_to_end(&mut bytes)
@@ -1510,8 +1563,10 @@ fn copy_if_changed_cached(
 
     match fs::symlink_metadata(dst) {
         Ok(dmd) if dmd.is_file() => {
+            // Keyed before the read, like `live`.
+            let staged = cache.as_ref().and_then(|_| StatKey::of_staged(dst, &dmd));
             if exec_of(&dmd) == executable && fs::read(dst)? == bytes {
-                record(cache, rel, live, &dmd);
+                record(cache, rel, live, staged);
                 return Ok(Some(false));
             }
         }
@@ -1523,7 +1578,7 @@ fn copy_if_changed_cached(
         fs::create_dir_all(parent)?;
     }
     fs::write(dst, &bytes).with_context(|| format!("writing {}", dst.display()))?;
-    set_mode(dst, mode_for(executable))?;
+    set_staged_exec(dst, executable)?;
     Ok(Some(true))
 }
 
@@ -1547,10 +1602,7 @@ fn copy_if_changed_codec(
     let reseal = codec.seals(rel);
     if let Some(cache) = cache.as_deref_mut() {
         if let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) {
-            if l == walked
-                && fs::symlink_metadata(dst).is_ok_and(|d| d.is_file() && StatKey::of(&d) == s)
-                && (!reseal || staged_is_envelope(dst))
-            {
+            if l == walked && StatKey::at(dst) == Some(s) && (!reseal || staged_is_envelope(dst)) {
                 return Ok(Some(false));
             }
         }
@@ -1565,7 +1617,7 @@ fn copy_if_changed_codec(
     if !md.is_file() {
         return Ok(None);
     }
-    let live = StatKey::of(&md);
+    let live = StatKey::of_open(&src, &md);
     let executable = exec_of(&md);
     let mut bytes = Vec::new();
     src.read_to_end(&mut bytes)
@@ -1575,6 +1627,8 @@ fn copy_if_changed_codec(
     match fs::symlink_metadata(dst) {
         Ok(dmd) if dmd.is_file() => {
             let same_mode = exec_of(&dmd) == executable;
+            // Keyed before the read, like `live`.
+            let staged_key = cache.as_ref().and_then(|_| StatKey::of_staged(dst, &dmd));
             let staged = fs::read(dst)?;
             if crypt::is_envelope(&staged) {
                 sticky = true;
@@ -1584,18 +1638,18 @@ fn copy_if_changed_codec(
                         return Ok(Some(false));
                     }
                     Some(true) if same_mode => {
-                        record(cache, rel, live, &dmd);
+                        record(cache, rel, live, staged_key);
                         return Ok(Some(false));
                     }
                     // Only the exec bit moved: no new envelope for it.
                     Some(true) => {
-                        set_mode(dst, mode_for(executable))?;
+                        set_staged_exec(dst, executable)?;
                         return Ok(Some(true));
                     }
                     Some(false) => {}
                 }
             } else if same_mode && staged == bytes && !reseal {
-                record(cache, rel, live, &dmd);
+                record(cache, rel, live, staged_key);
                 return Ok(Some(false));
             }
         }
@@ -1614,7 +1668,7 @@ fn copy_if_changed_codec(
         fs::create_dir_all(parent)?;
     }
     fs::write(dst, &out).with_context(|| format!("writing {}", dst.display()))?;
-    set_mode(dst, mode_for(executable))?;
+    set_staged_exec(dst, executable)?;
     Ok(Some(true))
 }
 
@@ -1688,7 +1742,7 @@ fn copy_held(
         fs::create_dir_all(parent)?;
     }
     fs::write(dst, &out).with_context(|| format!("writing {}", dst.display()))?;
-    set_mode(dst, mode_for(executable))?;
+    set_staged_exec(dst, executable)?;
     Ok(Some(true))
 }
 
@@ -1702,12 +1756,16 @@ fn staged_is_envelope(path: &Path) -> bool {
 }
 
 /// Remember that `rel`'s live file at `live` matched its staging copy at
-/// `staged`, unless either key is inside the racy window.
-fn record(cache: Option<&mut StatCache>, rel: &Path, live: StatKey, staged: &fs::Metadata) {
-    let Some(cache) = cache else {
+/// `staged`, unless either key is missing or inside the racy window.
+fn record(
+    cache: Option<&mut StatCache>,
+    rel: &Path,
+    live: Option<StatKey>,
+    staged: Option<StatKey>,
+) {
+    let (Some(cache), Some(live), Some(staged)) = (cache, live, staged) else {
         return;
     };
-    let staged = StatKey::of(staged);
     if live.settled(cache.cutoff_ns) && staged.settled(cache.cutoff_ns) {
         cache.entries.insert(rel.to_path_buf(), (live, staged));
     }
@@ -1832,7 +1890,7 @@ fn inspect_at(root: &Path, dir: &File, rel: &Path) -> Result<(Node, Option<StatK
     match open_child(dir, name, false) {
         Ok(f) => {
             let md = f.metadata()?;
-            Ok((node_of(&md), Some(StatKey::of(&md))))
+            Ok((node_of(&md), StatKey::of_open(&f, &md)))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok((inspect(root, rel)?, None)),
         Err(e) if is_unsafe_open(&e) => Ok((Node::Opaque, None)),
@@ -1898,7 +1956,7 @@ fn list_at(
 /// half-finished apply and recur on every retry.
 fn current_state(path: &Path) -> Result<Option<Option<FileState>>> {
     match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Some(None)),
+        Err(e) if e.kind() == ErrorKind::NotFound && !blocked_ancestor(path) => Ok(Some(None)),
         Err(_) => Ok(None),
         Ok(md) if md.is_file() => Ok(Some(Some(FileState {
             bytes: fs::read(path)?,
@@ -1906,6 +1964,29 @@ fn current_state(path: &Path) -> Result<Option<Option<FileState>>> {
         }))),
         Ok(_) => Ok(None),
     }
+}
+
+/// Unix reports a file where a parent directory belongs as `ENOTDIR`, which
+/// [`current_state`] already reads as drift.
+#[cfg(not(windows))]
+fn blocked_ancestor(_: &Path) -> bool {
+    false
+}
+
+/// Windows reports a file where a parent directory belongs as not found
+/// (`ERROR_PATH_NOT_FOUND`), so the nearest existing ancestor decides: not a
+/// real directory (a file, or a symlink/junction, which std never calls a
+/// directory) or not stat-able is drift, as `ENOTDIR` is on unix.
+#[cfg(windows)]
+fn blocked_ancestor(path: &Path) -> bool {
+    for dir in path.ancestors().skip(1) {
+        match fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return true,
+            Ok(md) => return !md.is_dir(),
+        }
+    }
+    false
 }
 
 /// True when an iCloud placeholder `.<name>.icloud` (a regular file) sits
@@ -1963,7 +2044,7 @@ fn write_atomic(src: &Path, dst: &Path) -> Result<()> {
 /// only the exec bit follows `executable` (see [`mode_like`]). Bytes that
 /// start with the envelope magic are refused before anything is created: a
 /// ciphertext never lands in a live file.
-fn write_atomic_bytes(bytes: &[u8], executable: bool, dst: &Path) -> Result<()> {
+fn write_atomic_bytes(bytes: &[u8], executable: Option<bool>, dst: &Path) -> Result<()> {
     refuse_envelope(bytes, dst)?;
     let mode = mode_like(dst, executable);
 
@@ -2021,83 +2102,102 @@ fn refuse_envelope(bytes: &[u8], dst: &Path) -> Result<()> {
 
 // --- shared ---------------------------------------------------------------
 
-fn is_exec(mode: u32) -> bool {
-    mode & 0o111 != 0
+/// The exec bit as this OS records it: `Some(bit)` on unix; `None` on
+/// Windows, which has no exec bit. Every exec bit of a [`FileState`], read
+/// from a file or from a git tree mode (`mode == "100755"`), goes through
+/// here, so on Windows the apply expectation and the live state agree, copy-in
+/// never stages a mode change (`core.filemode=false` keeps the index mode)
+/// and copy-out never sets one.
+pub(crate) fn exec_bit(bit: bool) -> Option<bool> {
+    cfg!(unix).then_some(bit)
 }
 
-/// The mode for bytes written at or beside `template`. Only the executable bit
-/// is ours to set. An existing regular file keeps its own permissions:
-/// settings.json holds API keys and is routinely 0600, and a fixed 0644 would
-/// silently make it (or a copy next to it) world-readable.
-fn mode_like(template: &Path, exec: bool) -> u32 {
-    match fs::symlink_metadata(template) {
+/// The exec bit of the file `md` describes (see [`exec_bit`]).
+#[cfg(unix)]
+pub(crate) fn exec_of(md: &fs::Metadata) -> Option<bool> {
+    exec_bit(md.permissions().mode() & 0o111 != 0)
+}
+
+/// The exec bit of the file `md` describes (see [`exec_bit`]).
+#[cfg(not(unix))]
+pub(crate) fn exec_of(_md: &fs::Metadata) -> Option<bool> {
+    None
+}
+
+/// The mode for bytes written at or beside `template`; `None` sets none.
+/// Only the executable bit is ours to set. An existing regular file keeps
+/// its own permissions: settings.json holds API keys and is routinely 0600,
+/// and a fixed 0644 would silently make it (or a copy next to it)
+/// world-readable. An unknown bit leaves the template's bits as they are.
+#[cfg(unix)]
+fn mode_like(template: &Path, exec: Option<bool>) -> Option<u32> {
+    Some(match fs::symlink_metadata(template) {
         Ok(md) if md.file_type().is_file() => {
-            let cur = mode_of(&md) & 0o777;
-            if exec {
-                cur | 0o111
-            } else {
-                cur & !0o111
+            let cur = md.permissions().mode() & 0o777;
+            match exec {
+                Some(true) => cur | 0o111,
+                Some(false) => cur & !0o111,
+                None => cur,
             }
         }
         _ => mode_for(exec),
-    }
+    })
 }
 
-fn mode_for(executable: bool) -> u32 {
-    if executable {
+/// No mode bits off unix: the default per-user ACLs apply.
+#[cfg(not(unix))]
+fn mode_like(_template: &Path, _exec: Option<bool>) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn mode_for(exec: Option<bool>) -> u32 {
+    if exec == Some(true) {
         0o755
     } else {
         0o644
     }
 }
 
-/// Whether the file `md` describes is executable.
-pub(crate) fn exec_of(md: &fs::Metadata) -> bool {
-    is_exec(mode_of(md))
-}
-
-// The unix arms below are the mode calls this file always made. Interim off
-// unix (replaced by an `Option<bool>` exec bit in Phase 5): no file is
-// executable and no permission is ever set.
-
 #[cfg(unix)]
-fn mode_of(md: &fs::Metadata) -> u32 {
-    md.permissions().mode()
+fn create_mode(opts: &mut fs::OpenOptions, mode: Option<u32>) -> &mut fs::OpenOptions {
+    match mode {
+        Some(mode) => opts.mode(mode),
+        None => opts,
+    }
 }
 
 #[cfg(not(unix))]
-fn mode_of(_md: &fs::Metadata) -> u32 {
-    mode_for(false)
-}
-
-#[cfg(unix)]
-fn create_mode(opts: &mut fs::OpenOptions, mode: u32) -> &mut fs::OpenOptions {
-    opts.mode(mode)
-}
-
-#[cfg(not(unix))]
-fn create_mode(opts: &mut fs::OpenOptions, _mode: u32) -> &mut fs::OpenOptions {
+fn create_mode(opts: &mut fs::OpenOptions, _mode: Option<u32>) -> &mut fs::OpenOptions {
     opts
 }
 
 /// `fchmod` on the open handle.
 #[cfg(unix)]
-fn set_file_mode(f: &File, mode: u32) -> std::io::Result<()> {
-    f.set_permissions(fs::Permissions::from_mode(mode))
+fn set_file_mode(f: &File, mode: Option<u32>) -> std::io::Result<()> {
+    match mode {
+        Some(mode) => f.set_permissions(fs::Permissions::from_mode(mode)),
+        None => Ok(()),
+    }
 }
 
 #[cfg(not(unix))]
-fn set_file_mode(_f: &File, _mode: u32) -> std::io::Result<()> {
+fn set_file_mode(_f: &File, _mode: Option<u32>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A staging copy's mode: 0755 or 0644 by the exec bit; nothing when it is
+/// unknown (Windows), where git keeps the index mode.
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+fn set_staged_exec(path: &Path, exec: Option<bool>) -> std::io::Result<()> {
+    match exec {
+        Some(_) => fs::set_permissions(path, fs::Permissions::from_mode(mode_for(exec))),
+        None => Ok(()),
+    }
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+fn set_staged_exec(_path: &Path, _exec: Option<bool>) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -2124,7 +2224,7 @@ fn plain_rel(rel: &Path) -> bool {
 #[cfg(test)]
 impl StatCache {
     pub(crate) fn plant(&mut self, root: &Path, staging: &Path, rel: &Path) {
-        let key = |p: PathBuf| StatKey::of(&fs::symlink_metadata(p).unwrap());
+        let key = |p: PathBuf| StatKey::at(&p).unwrap();
         self.entries.insert(
             rel.to_path_buf(),
             (key(root.join(rel)), key(staging.join(rel))),
@@ -2162,7 +2262,9 @@ mod tests {
                 if fs::symlink_metadata(&p).unwrap().is_dir() {
                     go(base, &p, out);
                 } else {
-                    out.push(p.strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                    let rel = p.strip_prefix(base).unwrap();
+                    let parts: Vec<_> = rel.iter().map(|c| c.to_string_lossy()).collect();
+                    out.push(parts.join("/"));
                 }
             }
         }
@@ -2452,7 +2554,7 @@ mod tests {
         let old = || {
             Some(FileState {
                 bytes: b"old".to_vec(),
-                executable: false,
+                executable: exec_bit(false),
             })
         };
         let mut snap = Snapshot::new();
@@ -2729,7 +2831,7 @@ mod tests {
             PathBuf::from("settings.json"),
             Some(FileState {
                 bytes: br#"{"key":"old"}"#.to_vec(),
-                executable: false,
+                executable: exec_bit(false),
             }),
         );
         let skipped = apply_to_root(
@@ -2768,7 +2870,7 @@ mod tests {
             PathBuf::from("notes.md"),
             Some(FileState {
                 bytes: b"old".to_vec(),
-                executable: false,
+                executable: exec_bit(false),
             }),
         );
         let skipped = apply_to_root(
@@ -2806,7 +2908,7 @@ mod tests {
         let state = |exec| {
             Some(FileState {
                 bytes: b"old".to_vec(),
-                executable: exec,
+                executable: exec_bit(exec),
             })
         };
         let mut snap = Snapshot::new();
@@ -3015,6 +3117,60 @@ mod tests {
         assert_eq!(fs::read(staging.join("a.md")).unwrap(), b"bbbb");
     }
 
+    /// Bug regression (Windows): a same-size edit whose `LastWriteTime` was
+    /// put back (`SetFileTime`) still moves `ChangeTime`, read from the
+    /// file's handle, so the stat cache misses and the edit is captured. And
+    /// the key's times are Unix-epoch nanoseconds: a file written just now
+    /// is not settled at the pass cutoff, and is a minute later.
+    #[cfg(windows)]
+    #[test]
+    fn a_same_size_edit_with_restored_mtime_is_captured_windows() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let live = root.join("a.md");
+        put(&live, "aaaa");
+        let mut cache = warm_cache();
+        assert!(cached(&root, &staging, &["a.md"], &mut cache).changed);
+        assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
+        assert!(cache.entries.contains_key(Path::new("a.md")));
+
+        let before_md = fs::symlink_metadata(&live).unwrap();
+        let before = StatKey::at(&live).unwrap();
+        // Past the coarse NTFS clock tick of the first write.
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&live, "bbbb").unwrap();
+        File::options()
+            .write(true)
+            .open(&live)
+            .unwrap()
+            .set_modified(before_md.modified().unwrap())
+            .unwrap();
+        let after_md = fs::symlink_metadata(&live).unwrap();
+        let after = StatKey::at(&live).unwrap();
+        assert_eq!(after_md.modified().unwrap(), before_md.modified().unwrap());
+        assert_eq!(
+            (after.dev, after.ino, after.size, after.mtime_ns),
+            (before.dev, before.ino, before.size, before.mtime_ns)
+        );
+        assert_ne!(after.ctime_ns, before.ctime_ns);
+
+        assert!(cached(&root, &staging, &["a.md"], &mut cache).changed);
+        assert_eq!(fs::read(staging.join("a.md")).unwrap(), b"bbbb");
+
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as i128;
+        let fresh = root.join("fresh.md");
+        put(&fresh, "new");
+        let key = StatKey::at(&fresh).unwrap();
+        let minute = 60_000_000_000_i128;
+        assert!(!key.settled(now_ns - RACY_WINDOW.as_nanos() as i128));
+        assert!(key.settled(now_ns + minute));
+        assert!((key.mtime_ns - now_ns).abs() < minute);
+        assert!((key.ctime_ns - now_ns).abs() < minute);
+    }
+
     /// Bug regression: a staging copy changed under an unchanged live file
     /// misses on its staging key and is rewritten, as without the cache.
     #[test]
@@ -3028,6 +3184,11 @@ mod tests {
         assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
         assert!(cache.entries.contains_key(Path::new("a.md")));
 
+        // NTFS times move in coarse clock ticks, so a write in the tick
+        // of the copy keeps the key; `warm_cache` skips the racy window
+        // that guards against that outside tests.
+        #[cfg(windows)]
+        std::thread::sleep(Duration::from_millis(50));
         fs::write(&dst, "evil").unwrap();
         assert!(cached(&root, &staging, &["a.md"], &mut cache).changed);
         assert_eq!(fs::read(&dst).unwrap(), b"live");
@@ -3036,8 +3197,7 @@ mod tests {
         // reads neither file, so a differing staging copy is left alone.
         assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
         fs::write(&dst, "evil").unwrap();
-        cache.entries.get_mut(Path::new("a.md")).unwrap().1 =
-            StatKey::of(&fs::symlink_metadata(&dst).unwrap());
+        cache.entries.get_mut(Path::new("a.md")).unwrap().1 = StatKey::at(&dst).unwrap();
         assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
         assert_eq!(fs::read(&dst).unwrap(), b"evil");
     }
@@ -3126,7 +3286,7 @@ mod tests {
         let old = || {
             Some(FileState {
                 bytes: b"old".to_vec(),
-                executable: false,
+                executable: exec_bit(false),
             })
         };
         let mut snap = Snapshot::new();
@@ -3180,7 +3340,7 @@ mod tests {
         let state = |b: &str, executable| {
             Some(FileState {
                 bytes: b.as_bytes().to_vec(),
-                executable,
+                executable: exec_bit(executable),
             })
         };
         let mut snap = Snapshot::new();
@@ -3251,7 +3411,7 @@ mod tests {
                 PathBuf::from("docs/edit.md"),
                 Some(FileState {
                     bytes: old.as_bytes().to_vec(),
-                    executable: false,
+                    executable: exec_bit(false),
                 }),
             );
             let skipped = apply_to_root(
@@ -3293,7 +3453,7 @@ mod tests {
         let state = |b: &str| {
             Some(FileState {
                 bytes: b.as_bytes().to_vec(),
-                executable: false,
+                executable: exec_bit(false),
             })
         };
         let mut snap = Snapshot::new();
@@ -3321,7 +3481,7 @@ mod tests {
             PathBuf::from("a.md"),
             Some(FileState {
                 bytes: b"old".to_vec(),
-                executable: false,
+                executable: exec_bit(false),
             }),
         );
 
@@ -3417,10 +3577,8 @@ mod tests {
         .is_err());
     }
 
-    #[cfg(unix)]
     const SENTINEL: &[u8] = b"OUTSIDE-ROOT-SENTINEL";
 
-    #[cfg(unix)]
     fn staging_holds(staging: &Path, needle: &[u8]) -> bool {
         fn go(dir: &Path, needle: &[u8]) -> bool {
             for e in fs::read_dir(dir).unwrap().flatten() {
@@ -3639,6 +3797,256 @@ mod tests {
             b"keep-me"
         );
         assert!(!staging_holds(&staging5, SENTINEL));
+    }
+
+    /// `path` (a directory) renamed to `moved` and a junction to `target`
+    /// in its place. A rename, not a delete: the walk may hold `path` open.
+    #[cfg(windows)]
+    fn swap_for_junction(path: &Path, moved: &Path, target: &Path) {
+        fs::rename(path, moved).unwrap();
+        crate::nofollow::test_links::junction(path, target);
+        assert_eq!(fs::read(path.join("a.md")).unwrap(), SENTINEL);
+    }
+
+    #[cfg(windows)]
+    fn sentinel_dir(td: &TempDir) -> PathBuf {
+        let outside = td.path().join("outside");
+        put(
+            &outside.join("a.md"),
+            std::str::from_utf8(SENTINEL).unwrap(),
+        );
+        put(
+            &outside.join("deep/a.md"),
+            std::str::from_utf8(SENTINEL).unwrap(),
+        );
+        outside
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_child_is_not_read_or_pruned_windows() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("docs/a.md"), "keep-me");
+        put(&root.join("top.md"), "top");
+        to_staging(&root, &staging, &["docs/", "top.md"], "");
+        assert_eq!(fs::read(staging.join("docs/a.md")).unwrap(), b"keep-me");
+
+        let outside = sentinel_dir(&td);
+        swap_for_junction(&root.join("docs"), &td.path().join("moved"), &outside);
+        put(&root.join("top.md"), "top-2");
+
+        let rep = to_staging(&root, &staging, &["docs/", "top.md"], "");
+        assert!(
+            rep.skipped_symlinks.iter().any(|p| p == Path::new("docs")),
+            "{rep:?}"
+        );
+        assert_eq!(fs::read(staging.join("top.md")).unwrap(), b"top-2");
+        assert_eq!(fs::read(staging.join("docs/a.md")).unwrap(), b"keep-me");
+        assert!(!staging_holds(&staging, SENTINEL));
+        assert_eq!(fs::read(outside.join("a.md")).unwrap(), SENTINEL);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_swapped_in_mid_walk_is_not_read_or_pruned_windows() {
+        // Before the tracked directory itself is opened.
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("docs/a.md"), "live");
+        put(&root.join("top.md"), "top");
+        put(&staging.join("docs/a.md"), "keep-me");
+        let outside = sentinel_dir(&td);
+        let (docs, moved, target) = (root.join("docs"), td.path().join("moved"), outside.clone());
+        let rep = with_replace_hook(
+            move |p| {
+                if p == docs.as_path() && !moved.exists() {
+                    swap_for_junction(&docs, &moved, &target);
+                }
+            },
+            || to_staging(&root, &staging, &["docs/", "top.md"], ""),
+        );
+        assert!(
+            rep.skipped_symlinks.iter().any(|p| p == Path::new("docs")),
+            "{rep:?}"
+        );
+        assert_eq!(fs::read(staging.join("top.md")).unwrap(), b"top");
+        assert_eq!(fs::read(staging.join("docs/a.md")).unwrap(), b"keep-me");
+        assert!(!staging_holds(&staging, SENTINEL));
+
+        // A middle directory the walk already holds open, just before a
+        // child under it is opened.
+        let td2 = TempDir::new().unwrap();
+        let (root2, staging2) = dirs(&td2);
+        put(&root2.join("docs/sub/deep/a.md"), "live-edit");
+        put(&staging2.join("docs/sub/deep/a.md"), "keep-me");
+        let outside2 = sentinel_dir(&td2);
+        let sub = root2.join("docs/sub");
+        let deep = root2.join("docs/sub/deep");
+        let moved2 = td2.path().join("moved");
+        let rep2 = with_replace_hook(
+            move |p| {
+                if p == deep.as_path() && !moved2.exists() {
+                    swap_for_junction(&sub, &moved2, &outside2);
+                }
+            },
+            || to_staging(&root2, &staging2, &["docs/"], ""),
+        );
+        assert!(
+            rep2.skipped_symlinks
+                .iter()
+                .any(|p| p.starts_with("docs/sub")),
+            "a mid-path swap must be opaque, got {rep2:?}"
+        );
+        assert_eq!(
+            fs::read(staging2.join("docs/sub/deep/a.md")).unwrap(),
+            b"keep-me"
+        );
+        assert!(!staging_holds(&staging2, SENTINEL));
+
+        // After inspect said "directory", before the listing open.
+        let td3 = TempDir::new().unwrap();
+        let (root3, staging3) = dirs(&td3);
+        put(&root3.join("docs/a.md"), "live");
+        put(&staging3.join("docs/a.md"), "keep-me");
+        let outside3 = sentinel_dir(&td3);
+        let docs3 = root3.join("docs");
+        let moved3 = td3.path().join("moved");
+        let rep3 = with_listing_hook(
+            move |p| {
+                if p == docs3.as_path() && !moved3.exists() {
+                    swap_for_junction(&docs3, &moved3, &outside3);
+                }
+            },
+            || to_staging(&root3, &staging3, &["docs/"], ""),
+        );
+        assert!(
+            rep3.skipped_symlinks.iter().any(|p| p == Path::new("docs")),
+            "listing-time replacement must be opaque, got {rep3:?}"
+        );
+        assert_eq!(fs::read(staging3.join("docs/a.md")).unwrap(), b"keep-me");
+        assert!(!staging_holds(&staging3, SENTINEL));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_explicit_file_under_a_junction_ancestor_is_not_read_windows() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("top.md"), "top");
+        put(&staging.join(".github/a.md"), "old-staged");
+        let outside = sentinel_dir(&td);
+        crate::nofollow::test_links::junction(&root.join(".github"), &outside);
+        assert_eq!(fs::read(root.join(".github/a.md")).unwrap(), SENTINEL);
+
+        let rep = to_staging(&root, &staging, &[".github/a.md", "top.md"], "");
+        assert!(
+            rep.skipped_symlinks
+                .iter()
+                .any(|p| p == Path::new(".github")),
+            "{rep:?}"
+        );
+        assert_eq!(fs::read(staging.join("top.md")).unwrap(), b"top");
+        assert_eq!(
+            fs::read(staging.join(".github/a.md")).unwrap(),
+            b"old-staged"
+        );
+        assert!(!staging_holds(&staging, SENTINEL));
+    }
+
+    /// A junction as the root, or on the root's own path, fails the pass:
+    /// nothing is listed through it and staging is left exactly as it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_root_or_root_ancestor_fails_the_pass_windows() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("docs/a.md"), "live");
+        to_staging(&root, &staging, &["docs/"], "");
+        assert_eq!(fs::read(staging.join("docs/a.md")).unwrap(), b"live");
+
+        let outside = sentinel_dir(&td);
+        put(
+            &outside.join("inner/docs/a.md"),
+            std::str::from_utf8(SENTINEL).unwrap(),
+        );
+        let link = td.path().join("link");
+        crate::nofollow::test_links::junction(&link, &outside);
+        for bad in [link.clone(), link.join("inner")] {
+            assert!(bad.join("a.md").exists() || bad.join("docs/a.md").exists());
+            let got = root_to_staging(
+                &bad,
+                &staging,
+                &tracked(&["docs/"]),
+                "",
+                Limits::default(),
+                None,
+            );
+            assert!(got.is_err(), "{}: {got:?}", bad.display());
+            assert_eq!(fs::read(staging.join("docs/a.md")).unwrap(), b"live");
+            assert!(!staging_holds(&staging, SENTINEL));
+            let m = measure_tree(&bad, Path::new(""), "", Limits::default()).unwrap();
+            assert_eq!(m.bytes, 0, "{}", bad.display());
+        }
+        assert_eq!(fs::read(outside.join("inner/docs/a.md")).unwrap(), SENTINEL);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_and_directory_symlinks_are_opaque_in_the_walk_windows() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("ok.md"), "ok");
+        put(&staging.join("f.md"), "old-f");
+        put(&staging.join("d/a.md"), "old-d");
+        let outside = sentinel_dir(&td);
+        // Developer Mode is on in the test VM: a failure here is a failure.
+        symlink_file(outside.join("a.md"), root.join("f.md")).unwrap();
+        symlink_dir(&outside, root.join("d")).unwrap();
+        assert_eq!(fs::read(root.join("f.md")).unwrap(), SENTINEL);
+        assert_eq!(fs::read(root.join("d/a.md")).unwrap(), SENTINEL);
+
+        let rep = to_staging(&root, &staging, &["ok.md", "f.md", "d/"], "");
+        for p in ["f.md", "d"] {
+            assert!(
+                rep.skipped_symlinks.iter().any(|s| s == Path::new(p)),
+                "{p}: {rep:?}"
+            );
+        }
+        assert_eq!(fs::read(staging.join("ok.md")).unwrap(), b"ok");
+        assert_eq!(fs::read(staging.join("f.md")).unwrap(), b"old-f");
+        assert_eq!(fs::read(staging.join("d/a.md")).unwrap(), b"old-d");
+        assert!(!staging_holds(&staging, SENTINEL));
+    }
+
+    /// `a:b.md` names the stream `b.md` of `a` on NTFS: refused, never
+    /// opened, and `a` is unchanged. `measure_tree` sizes real files.
+    #[cfg(windows)]
+    #[test]
+    fn a_stream_name_beside_its_file_is_refused_windows() {
+        let td = TempDir::new().unwrap();
+        let (root, _) = dirs(&td);
+        put(&root.join("a"), "plain");
+        let l = Limits::default();
+        assert_eq!(measure_tree(&root, Path::new("a"), "", l).unwrap().bytes, 5);
+        assert_eq!(measure_tree(&root, Path::new(""), "", l).unwrap().bytes, 5);
+        assert!(matches!(
+            inspect(&root, Path::new("a:b.md")).unwrap(),
+            Node::Opaque
+        ));
+        assert_eq!(
+            measure_tree(&root, Path::new("a:b.md"), "", l)
+                .unwrap()
+                .bytes,
+            0
+        );
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"plain");
+        assert_eq!(
+            fs::metadata(root.join("a:b.md")).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
     }
 
     /// Listing must not follow a symlink planted after `inspect` returned
@@ -4343,7 +4751,7 @@ mod tests {
     fn state(body: &str, executable: bool) -> FileState {
         FileState {
             bytes: body.as_bytes().to_vec(),
-            executable,
+            executable: exec_bit(executable),
         }
     }
 
@@ -4476,11 +4884,11 @@ mod tests {
         bytes.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 7, 7, 7]);
 
         let dst = td.path().join("auth.json");
-        assert!(write_atomic_bytes(&bytes, false, &dst).is_err());
+        assert!(write_atomic_bytes(&bytes, exec_bit(false), &dst).is_err());
 
         let state = FileState {
             bytes,
-            executable: false,
+            executable: exec_bit(false),
         };
         let out = write_restored_sibling(td.path(), Path::new("auth.json"), &state);
         assert!(!matches!(out, Ok(Restored::Written(_))), "{out:?}");
@@ -4716,7 +5124,7 @@ mod tests {
             rel.clone(),
             Some(FileState {
                 bytes: b"OLD".to_vec(),
-                executable: false,
+                executable: exec_bit(false),
             }),
         );
         let changes = [(Status::Modified, rel.clone())];
@@ -4745,7 +5153,7 @@ mod tests {
 
         let hist = FileState {
             bytes: crypt::seal(&rec, b"HIST").unwrap(),
-            executable: false,
+            executable: exec_bit(false),
         };
         let displaced = td.path().join("displaced");
         let restore = |codec: &Codec| {

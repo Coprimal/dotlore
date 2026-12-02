@@ -2025,6 +2025,7 @@ fn require_plain_rel(rel: &str) -> Result<(), String> {
     let p = Path::new(rel);
     if rel.is_empty()
         || p.is_absolute()
+        || windows_path_form(rel)
         || !p.components().all(|c| matches!(c, Component::Normal(_)))
     {
         return Err(front_msg(format!("unsafe path {rel}")));
@@ -2037,7 +2038,26 @@ fn picker_rel_ok(rel: &str) -> bool {
         return true;
     }
     let p = Path::new(rel);
-    !p.is_absolute() && p.components().all(|c| matches!(c, Component::Normal(_)))
+    !p.is_absolute()
+        && !windows_path_form(rel)
+        && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Rels are `/`-joined by contract. On Windows `\` is a separator and `:`
+/// names a drive or an NTFS alternate data stream, so a rel holding either is
+/// refused. Both are legal in Mac names.
+fn windows_path_form(rel: &str) -> bool {
+    cfg!(windows) && (rel.contains('\\') || rel.contains(':'))
+}
+
+/// [`windows_path_form`] for the commands whose rel is checked further down
+/// (`resolve_in_root`, the engine, `trash::item_path`), which on Windows take
+/// `\` as a separator and `:` inside a name.
+fn refuse_windows_path_form(rel: &str) -> Result<(), String> {
+    if windows_path_form(rel) {
+        return Err(front_msg(format!("unsafe path {rel}")));
+    }
+    Ok(())
 }
 
 fn skipped_dto(rows: &[(PathBuf, u64)]) -> Vec<SkippedFileDto> {
@@ -2128,6 +2148,7 @@ fn read_trash_file_sync(
     pass: &str,
     rel: &str,
 ) -> Result<FileContent, String> {
+    refuse_windows_path_form(rel)?;
     let path = trash::item_path(home, slug, day, pass, rel).map_err(front_err)?;
     let meta = std::fs::symlink_metadata(&path).map_err(front_msg)?;
     if !meta.is_file() {
@@ -2161,6 +2182,7 @@ fn restore_trash_sync(
     rel: Option<&str>,
     choice: RestoreChoice,
 ) -> Result<RestoreResult, String> {
+    rel.map_or(Ok(()), refuse_windows_path_form)?;
     let gate = Gate::load(&engine.home, identity, slug)?;
     if gate.locked() {
         let pass_dir = trash::pass_dir(&engine.home, slug, day, pass).map_err(front_err)?;
@@ -2246,6 +2268,7 @@ fn open_resolution_sync(
     slug: &str,
     rel: &str,
 ) -> Result<(ResolutionSnapshot, ResolutionDto), String> {
+    refuse_windows_path_form(rel)?;
     let gate = Gate::load(&engine.home, identity, slug)?;
     gate.check(Path::new(rel), false)?;
     let snap = engine
@@ -2386,6 +2409,7 @@ fn delete_trash_sync(
     pass: &str,
     rel: Option<&str>,
 ) -> Result<(), String> {
+    rel.map_or(Ok(()), refuse_windows_path_form)?;
     trash::delete(home, slug, day, pass, rel).map_err(front_err)
 }
 
@@ -2577,6 +2601,7 @@ fn read_tracked_file(
         .iter()
         .find(|r| r.slug == slug)
         .ok_or_else(|| format!("unknown root {slug}"))?;
+    refuse_windows_path_form(rel)?;
     let path = resolve_in_root(root, rel).map_err(|e| format!("{e:#}"))?;
     let base = std::fs::canonicalize(&root.path).map_err(front_msg)?;
     let inner = path.strip_prefix(&base).map_err(front_msg)?;
@@ -2603,18 +2628,33 @@ fn starts_sealed(path: &Path) -> bool {
         .is_ok_and(|()| crypt::is_envelope(&head))
 }
 
-/// Windows: the reparse point itself is opened, never its target.
+/// Windows: the reparse point itself is opened, never its target. Fails
+/// closed: any reparse point (a link, a junction, a cloud placeholder) and
+/// any open or read error other than a missing path or a file too short for
+/// the magic count as sealed, so the caller treats the path as locked.
 #[cfg(windows)]
 fn starts_sealed(path: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use std::io::ErrorKind;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
     let mut head = [0u8; crypt::MAGIC.len()];
-    std::fs::OpenOptions::new()
+    let sealed = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok_and(|()| crypt::is_envelope(&head))
+        .and_then(|mut f| {
+            if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Ok(true);
+            }
+            f.read_exact(&mut head)?;
+            Ok(crypt::is_envelope(&head))
+        });
+    match sealed {
+        Ok(sealed) => sealed,
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof),
+    }
 }
 
 /// The unlock gate of one project (README design rule 6): only while
@@ -3301,6 +3341,181 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn entry_picker_rejects_windows_path_forms() {
+        let mut fx = fixture();
+        write(&fx, "docs/a.md", b"ok\n");
+        write(&fx, "notes.md", b"ok\n");
+        let keys = |engine: &mut Engine, slug: &str| -> Vec<String> {
+            let rows = engine.list_entries(slug).unwrap();
+            rows.into_iter().map(|e| e.key).collect()
+        };
+        let before = keys(&mut fx.engine, &fx.slug);
+
+        let forms = [
+            "..\\x",
+            "C:x",
+            "C:\\x",
+            "\\\\srv\\x",
+            "\\\\?\\x",
+            "a\\b.md",
+            "docs\\a.md",
+            "notes.md:x",
+            "docs/a:b.md",
+        ];
+        let mut accepted = Vec::new();
+        for rel in forms {
+            if require_plain_rel(rel).is_ok() {
+                accepted.push(format!("require_plain_rel {rel}"));
+            }
+            if picker_rel_ok(rel) {
+                accepted.push(format!("picker_rel_ok {rel}"));
+            }
+            if list_entry_children_sync(&fx.engine, &fx.slug, rel).is_ok() {
+                accepted.push(format!("list {rel}"));
+            }
+            if inspect_entry_sync(&mut fx.engine, &fx.slug, rel).is_ok() {
+                accepted.push(format!("inspect {rel}"));
+            }
+            if track_entry_sync(&mut fx.engine, &fx.slug, rel, None, true).is_ok() {
+                accepted.push(format!("track {rel}"));
+            }
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+        assert_eq!(
+            keys(&mut fx.engine, &fx.slug),
+            before,
+            "the include-list must not change"
+        );
+
+        assert!(require_plain_rel("docs/a.md").is_ok());
+        assert!(picker_rel_ok("docs/a.md"));
+        assert!(list_entry_children_sync(&fx.engine, &fx.slug, "docs").is_ok());
+        assert!(inspect_entry_sync(&mut fx.engine, &fx.slug, "docs/a.md").is_ok());
+        assert_eq!(
+            track_entry_sync(&mut fx.engine, &fx.slug, "docs/a.md", None, true).unwrap(),
+            TrackResultDto::Done
+        );
+    }
+
+    /// The other IPC commands that take a root- or pass-relative rel from the
+    /// webview refuse the same Windows path forms before anything is read,
+    /// opened, restored or deleted.
+    #[cfg(windows)]
+    #[test]
+    fn rel_commands_reject_windows_path_forms() {
+        let mut fx = fixture();
+        let off = IdentityHandle::default();
+        let home = fx.engine.home.clone();
+        let slug = fx.slug.clone();
+        write(&fx, "docs/a.md", b"live\n");
+        write(&fx, "notes.md", b"live\n");
+        let item = trash_item(&fx, "120000", "docs/a.md", b"trashed\n");
+        let ask = RestoreChoice::Ask;
+        let (day, pass) = ("2026-10-13", "120000");
+
+        let forms = [
+            "..\\x",
+            "C:x",
+            "C:\\x",
+            "\\\\srv\\x",
+            "\\\\?\\x",
+            "docs\\a.md",
+            "notes.md:x",
+            "docs/a.md:x",
+        ];
+        let mut accepted = Vec::new();
+        for rel in forms {
+            // Delete last: a delete that got through would remove the item
+            // the other rows read.
+            let rows: [(&str, Result<(), String>); 5] = [
+                (
+                    "read_file",
+                    read_tracked_file(&home, &off, &slug, rel).map(drop),
+                ),
+                (
+                    "open_resolution",
+                    open_resolution_sync(&mut fx.engine, &off, &slug, rel).map(drop),
+                ),
+                (
+                    "read_trash_file",
+                    read_trash_file_sync(&home, &off, &slug, day, pass, rel).map(drop),
+                ),
+                (
+                    "restore_trash",
+                    restore_trash_sync(&mut fx.engine, &off, &slug, day, pass, Some(rel), ask)
+                        .map(drop),
+                ),
+                (
+                    "delete_trash",
+                    delete_trash_sync(&home, &slug, day, pass, Some(rel)),
+                ),
+            ];
+            for (command, result) in rows {
+                match result {
+                    Err(e) if e.contains("unsafe path") => {}
+                    other => accepted.push(format!("{command} {rel}: {other:?}")),
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "not refused as unsafe: {accepted:?}");
+        assert_eq!(fs::read(&item).unwrap(), b"trashed\n");
+        assert_eq!(
+            fs::read(fx.root.path().join("docs/a.md")).unwrap(),
+            b"live\n"
+        );
+        assert_eq!(
+            fs::read(fx.root.path().join("notes.md")).unwrap(),
+            b"live\n"
+        );
+
+        assert!(read_tracked_file(&home, &off, &slug, "docs/a.md").is_ok());
+        assert!(read_trash_file_sync(&home, &off, &slug, day, pass, "docs/a.md").is_ok());
+    }
+
+    /// Windows: a reparse point at the staged path, or a file that cannot be
+    /// opened or read, counts as sealed (locked), never as plaintext. A
+    /// missing path and a file too short for the magic stay "not sealed".
+    #[cfg(windows)]
+    #[test]
+    fn starts_sealed_fails_closed_on_reparse_points_windows() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let td = TempDir::new().unwrap();
+        let dir = td.path();
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("plain.md"), b"live plaintext, long enough").unwrap();
+        let mut envelope = crypt::MAGIC.to_vec();
+        envelope.extend_from_slice(b"sealed body");
+        fs::write(outside.join("sealed.md"), &envelope).unwrap();
+        crate::nofollow::test_links::junction(&dir.join("junction"), &outside);
+        symlink_dir(&outside, dir.join("dir-link")).unwrap();
+        symlink_file(outside.join("plain.md"), dir.join("file-link")).unwrap();
+        symlink_file(outside.join("sealed.md"), dir.join("sealed-link")).unwrap();
+        fs::write(dir.join("short"), b"ab").unwrap();
+        fs::write(dir.join("plain"), b"plain text, long enough").unwrap();
+        fs::write(dir.join("sealed"), &envelope).unwrap();
+
+        let mut wrong = Vec::new();
+        for (name, want) in [
+            ("junction", true),
+            ("dir-link", true),
+            ("file-link", true),
+            ("sealed-link", true),
+            ("sealed", true),
+            ("plain", false),
+            ("short", false),
+            ("missing", false),
+            ("short/below", false),
+        ] {
+            if starts_sealed(&dir.join(name)) != want {
+                wrong.push(name);
+            }
+        }
+        assert!(wrong.is_empty(), "wrong starts_sealed for {wrong:?}");
+    }
+
     #[test]
     fn untrack_missing_explicit_entry_succeeds() {
         let mut fx = fixture();
@@ -3652,6 +3867,8 @@ mod tests {
         assert_eq!(pass.files[0].status, Some(TrashStatus::NotInProject));
     }
 
+    /// Unix only: off unix `cached_upload_probe` keeps no cache.
+    #[cfg(unix)]
     #[test]
     fn upload_cache_reprobes_a_recreated_file() {
         let td = TempDir::new().unwrap();

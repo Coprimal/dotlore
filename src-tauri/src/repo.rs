@@ -1166,7 +1166,7 @@ impl Repo {
                     p.clone(),
                     Some(FileState {
                         bytes: out.stdout,
-                        executable: modes.get(p).map(|m| m == "100755").unwrap_or(false),
+                        executable: mirror::exec_bit(modes.get(p).is_some_and(|m| m == "100755")),
                     }),
                 );
                 continue;
@@ -1577,7 +1577,7 @@ impl Repo {
             .filter(|f| f.len() == 8 && f.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or(UNKNOWN_ID8);
         let name = crate::conflict::sibling_name(rel, id8, &oid[..7]);
-        write_staged(&self.staging.join(&name), &bytes, false)?;
+        write_staged(&self.staging.join(&name), &bytes, mirror::exec_bit(false))?;
         Ok(name)
     }
 
@@ -2598,7 +2598,7 @@ struct Journal {
 }
 
 /// See [`Repo::staging_fingerprint`]: one stat key per watched file, `None`
-/// when it is absent or cannot be stat'ed.
+/// when it is absent (on unix, also when it cannot be stat'ed).
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct Fingerprint(Vec<Option<StatKey>>);
 
@@ -2606,9 +2606,16 @@ pub struct Fingerprint(Vec<Option<StatKey>>);
 struct StatKey {
     dev: u64,
     ino: u64,
+    /// The high half of Windows' 128-bit file id.
+    #[cfg(windows)]
+    ino_hi: u64,
     size: u64,
     mtime_ns: i128,
     ctime_ns: i128,
+    /// 0 for a key read from the file; a fresh value for an existing file
+    /// whose key could not be read, so it equals no other key.
+    #[cfg(windows)]
+    nonce: u64,
 }
 
 /// The stat key of `path` itself (never a symlink's target).
@@ -2625,21 +2632,38 @@ fn stat_key(path: &Path) -> Option<StatKey> {
     })
 }
 
-/// Interim off unix (the real key is Phase 5): a fresh `ino` on every call,
-/// so an existing file's key never equals an earlier one and the idle skip
-/// never skips. `None` still means absent.
-#[cfg(not(unix))]
+/// The stat key of `path` itself, read from a handle opened on the name
+/// (never a link's target): volume serial, 128-bit file id, size,
+/// `LastWriteTime` and `ChangeTime`. `None` only when the name is missing.
+/// An existing file without a readable key (a reparse point, a volume with
+/// no file id or change time, any failed open or query) gets a fresh
+/// `nonce`, so its key never equals an earlier one and the idle skip never
+/// skips on it.
+#[cfg(windows)]
 fn stat_key(path: &Path) -> Option<StatKey> {
     use std::sync::atomic::AtomicU64;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let m = fs::symlink_metadata(path).ok()?;
-    Some(StatKey {
-        dev: 0,
-        ino: NEXT.fetch_add(1, Ordering::Relaxed),
-        size: m.len(),
-        mtime_ns: 0,
-        ctime_ns: 0,
-    })
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    match crate::nofollow::path_stat(path) {
+        Ok(s) => Some(StatKey {
+            dev: s.volume,
+            ino: s.id as u64,
+            ino_hi: (s.id >> 64) as u64,
+            size: s.size,
+            mtime_ns: s.mtime_ns,
+            ctime_ns: s.ctime_ns,
+            nonce: 0,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(StatKey {
+            dev: 0,
+            ino: 0,
+            ino_hi: 0,
+            size: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            nonce: NEXT.fetch_add(1, Ordering::Relaxed),
+        }),
+    }
 }
 
 /// Per-provider delivery state, kept out of the cloud and out of config.
@@ -3224,7 +3248,7 @@ fn last_author8(git: &Git, rev: &str, rel: &Path) -> Option<String> {
 
 /// Write `bytes` to the staging worktree file `path` (0644 or 0755),
 /// replacing whatever non-directory entry is there.
-fn write_staged(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
+fn write_staged(path: &Path, bytes: &[u8], executable: Option<bool>) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -3232,9 +3256,10 @@ fn write_staged(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
         fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
     }
     fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
-    // No mode bits elsewhere: the default per-user ACLs apply.
+    // No mode bits elsewhere: the default per-user ACLs apply, and git
+    // keeps the index mode (`core.filemode=false`).
     #[cfg(unix)]
-    {
+    if let Some(executable) = executable {
         let mode = if executable { 0o755 } else { 0o644 };
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
@@ -4093,10 +4118,13 @@ mod tests {
             snap[Path::new("CLAUDE.md")],
             Some(FileState {
                 bytes: b"one\n".to_vec(),
-                executable: false
+                executable: Some(false)
             })
         );
-        assert!(snap[Path::new("hooks/run.sh")].as_ref().unwrap().executable);
+        assert_eq!(
+            snap[Path::new("hooks/run.sh")].as_ref().unwrap().executable,
+            Some(true)
+        );
         assert_eq!(snap[Path::new("nope.md")], None);
 
         // A git failure that is not "this path is not in that commit" must
@@ -5021,6 +5049,117 @@ mod tests {
             .ok(&["show", &format!("refs/heads/main:{}", siblings[0])])
             .unwrap();
         assert_eq!(bytes, "B EDIT");
+    }
+
+    // --- exec bit on Windows ------------------------------------------------
+
+    /// A Mac peer's `chmod +x` on `rel`: NTFS cannot hold the bit, so it is
+    /// planted in the peer's staging index and committed as a user event.
+    #[cfg(windows)]
+    fn chmod_x(repo: &Repo, rel: &str) {
+        repo.git
+            .ok(&["update-index", "--chmod=+x", "--", rel])
+            .unwrap();
+        repo.git
+            .ok(&["commit", "-q", "-m", &format!("local {}", repo.id8())])
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    fn head_mode(repo: &Repo, rel: &str) -> String {
+        let entry = repo.git.ok(&["ls-tree", "HEAD", "--", rel]).unwrap();
+        entry
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Device B links `fx`'s published project onto its own empty root.
+    #[cfg(windows)]
+    fn link_b(fx: &Fx) -> (Repo, TempDir, TempDir) {
+        let cloud = fx.cloud();
+        let key = provider_key(&cloud);
+        let bh = TempDir::new().unwrap();
+        let b_root = TempDir::new().unwrap();
+        let b = Repo::init(bh.path(), "proj-claude", b_root.path(), "Mac B Pro", ID_B).unwrap();
+        b.fetch_bundles(&cloud, FetchMode::Normal).unwrap();
+        let mut tx = b
+            .begin_tx(&key, &remote_ref(&key, ID_A), no_resolver)
+            .unwrap();
+        tx.set_target(&b).unwrap();
+        assert!(tx.apply(&b, bh.path()).unwrap().is_empty());
+        tx.finalize(&b).unwrap();
+        (b, bh, b_root)
+    }
+
+    /// B merges what A published since, applies it and finalizes.
+    #[cfg(windows)]
+    fn sync_b(fx: &Fx, b: &Repo, bh: &TempDir) -> MergeOutcome {
+        let cloud = fx.cloud();
+        let key = provider_key(&cloud);
+        b.fetch_bundles(&cloud, FetchMode::Normal).unwrap();
+        let mut tx = b
+            .begin_tx(&key, "HEAD", crate::conflict::resolve_index)
+            .unwrap();
+        let outcome = b.merge_remote(&tx, ID_A).unwrap();
+        tx.set_target(b).unwrap();
+        assert_eq!(tx.apply(b, bh.path()).unwrap(), Vec::<PathBuf>::new());
+        tx.finalize(b).unwrap();
+        outcome
+    }
+
+    /// Bug regression (Windows exec bit): a Mac peer edits an executable
+    /// file. The Windows apply writes the new bytes: the `100755` it expects
+    /// is not drift against a live file that has no exec bit.
+    #[cfg(windows)]
+    #[test]
+    fn exec_bit_a_peer_edit_of_an_executable_file_is_applied() {
+        let fx = fixture();
+        fx.write("run.sh", b"one\n");
+        fx.commit();
+        chmod_x(&fx.repo, "run.sh");
+        fx.repo.publish(&fx.cloud()).unwrap();
+        let (b, bh, b_root) = link_b(&fx);
+        assert_eq!(fs::read(b_root.path().join("run.sh")).unwrap(), b"one\n");
+
+        fx.write("run.sh", b"peer edit\n");
+        assert!(fx.commit());
+        assert_eq!(head_mode(&fx.repo, "run.sh"), "100755");
+        fx.repo.publish(&fx.cloud()).unwrap();
+        assert_eq!(sync_b(&fx, &b, &bh), MergeOutcome::FastForward);
+
+        assert_eq!(
+            fs::read(b_root.path().join("run.sh")).unwrap(),
+            b"peer edit\n"
+        );
+        assert_eq!(head_mode(&b, "run.sh"), "100755");
+    }
+
+    /// Contract (Windows exec bit): a clean merge brings a Mac peer's
+    /// `100644` -> `100755` change in; a Windows edit after it keeps `100755`.
+    #[cfg(windows)]
+    #[test]
+    fn exec_bit_a_windows_edit_after_merging_a_peer_chmod_keeps_100755() {
+        let fx = fixture();
+        fx.write("run.sh", b"one\n");
+        fx.write("notes.md", b"notes\n");
+        fx.commit();
+        fx.repo.publish(&fx.cloud()).unwrap();
+        let (b, bh, b_root) = link_b(&fx);
+        assert_eq!(head_mode(&b, "run.sh"), "100644");
+
+        chmod_x(&fx.repo, "run.sh");
+        fx.repo.publish(&fx.cloud()).unwrap();
+        fs::write(b_root.path().join("notes.md"), b"windows notes\n").unwrap();
+        assert!(b.commit_local(false, bh.path()).unwrap().0);
+        assert_eq!(sync_b(&fx, &b, &bh), MergeOutcome::Clean);
+        assert_eq!(head_mode(&b, "run.sh"), "100755");
+
+        fs::write(b_root.path().join("run.sh"), b"windows edit\n").unwrap();
+        assert!(b.commit_local(false, bh.path()).unwrap().0);
+        assert_eq!(head_mode(&b, "run.sh"), "100755");
+        assert_eq!(b.git.ok(&["show", "HEAD:run.sh"]).unwrap(), "windows edit");
     }
 
     /// A resumed transaction whose Secret path drifted under it captures the

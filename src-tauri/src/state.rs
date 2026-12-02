@@ -555,7 +555,7 @@ mod tests {
             live: PathBuf::from(live),
             head: "0".into(),
             live_blob: "0".into(),
-            live_executable: false,
+            live_executable: None,
             live_bytes: b"x".to_vec(),
             root: None,
             siblings: vec![],

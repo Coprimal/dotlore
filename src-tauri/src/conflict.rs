@@ -459,17 +459,19 @@ fn resolve_one(
         }
         // Both sides have a blob: winner lives, loser is preserved beside it.
         "UU" | "AA" => {
-            let (win, lose) = if ours_win {
-                ("--ours", 3)
+            let (win, win_stage, lose) = if ours_win {
+                ("--ours", 2, 3)
             } else {
-                ("--theirs", 2)
+                ("--theirs", 3, 2)
             };
+            let mode = mode_to_keep(git, path, win_stage)?;
             git.ok(&["checkout", win, "--", &spec])?;
             let blob = stage_blob(git, path, lose)?;
             let bytes = raw(git, &["cat-file", "blob", &blob])?;
             let sibling = sibling_name(path, loser_id8, &blob[..BLOB7]);
             write_regular(&git.repo.join(&sibling), &bytes)?;
             git.ok(&["add", "--", &spec, &pathspec(&sibling)?])?;
+            keep_mode(git, path, mode)?;
             Ok(Some(path.to_path_buf()))
         }
         // Only our side has a blob; the worktree already holds it.
@@ -479,8 +481,10 @@ fn resolve_one(
         }
         // Only their side has a blob.
         "UA" | "DU" => {
+            let mode = mode_to_keep(git, path, 3)?;
             git.ok(&["checkout", "--theirs", "--", &spec])?;
             git.ok(&["add", "--", &spec])?;
+            keep_mode(git, path, mode)?;
             Ok(None)
         }
         // Neither side kept it.
@@ -556,22 +560,55 @@ fn is_unmerged(code: &str) -> bool {
 /// returns — it is the same blob — and it costs one command instead of two
 /// plus a pipe (`Git` forwards no stdin).
 fn stage_blob(git: &Git, path: &Path, stage: u8) -> Result<String> {
+    stage_entry(git, path, stage).map(|(_, object)| object)
+}
+
+/// `(mode, object)` of `path` at `stage` in the unmerged index.
+fn stage_entry(git: &Git, path: &Path, stage: u8) -> Result<(String, String)> {
     let listing = git.ok(&["ls-files", "-u", "--", &pathspec(path)?])?;
     for line in listing.lines() {
         // "<mode> <object> <stage>\t<path>"
         let (meta, _) = line.split_once('\t').unwrap_or((line, ""));
         let mut it = meta.split_whitespace();
-        let (Some(_mode), Some(object), Some(s)) = (it.next(), it.next(), it.next()) else {
+        let (Some(mode), Some(object), Some(s)) = (it.next(), it.next(), it.next()) else {
             continue;
         };
         if s == stage.to_string() && object.len() >= BLOB7 {
-            return Ok(object.to_string());
+            return Ok((mode.to_string(), object.to_string()));
         }
     }
     bail!(
         "no stage {stage} for {} in the merged index",
         path.display()
     )
+}
+
+/// The winning stage's mode, read before the `git add` that resolves
+/// `path`, where the filesystem has no exec bit (Windows): with
+/// `core.filemode=false` that add records the mode of stage 2, or of the
+/// merge base, not the side checked out, so a peer's `100755` would be
+/// lost. `None` on unix, where the add reads the checked-out file's bit.
+fn mode_to_keep(git: &Git, path: &Path, stage: u8) -> Result<Option<String>> {
+    if cfg!(unix) {
+        return Ok(None);
+    }
+    stage_entry(git, path, stage).map(|(mode, _)| Some(mode))
+}
+
+/// Put the [`mode_to_keep`] exec bit back on the resolved index entry.
+/// `update-index` takes a path, not a pathspec; [`pathspec`] still vets it.
+fn keep_mode(git: &Git, path: &Path, mode: Option<String>) -> Result<()> {
+    let flag = match mode.as_deref() {
+        Some("100755") => "--chmod=+x",
+        Some("100644") => "--chmod=-x",
+        _ => return Ok(()),
+    };
+    pathspec(path)?;
+    let rel = path
+        .to_str()
+        .ok_or_else(|| anyhow!("non-utf8 path {}", path.display()))?;
+    git.ok(&["update-index", flag, "--", rel])?;
+    Ok(())
 }
 
 /// Run and require exit 0, keeping stdout as raw bytes.
@@ -963,6 +1000,81 @@ mod tests {
         ga.ok(&["commit", "--no-edit", "-m", "merge bbbbbbbb"])
             .unwrap();
         assert_eq!(ga.ok(&["status", "--porcelain"]).unwrap(), "");
+    }
+
+    /// A Mac peer's `chmod +x`: NTFS cannot hold the bit, so a Windows test
+    /// plants it in the peer's index, beside an edit, in one commit.
+    #[cfg(windows)]
+    fn commit_exec_edit(repo: &Path, rel: &str, body: &[u8], msg: &str, epoch: i64) {
+        write(repo, rel, body);
+        fixture_git(repo, epoch, &["add", "-A"]);
+        fixture_git(repo, epoch, &["update-index", "--chmod=+x", "--", rel]);
+        fixture_git(repo, epoch, &["commit", "-q", "-m", msg]);
+    }
+
+    /// Both repos as a Windows staging repo has them: no exec bit on disk.
+    #[cfg(windows)]
+    fn windows_pair(seed: &[(&str, &[u8])]) -> Pair {
+        let p = pair(seed);
+        for g in [p.ga(), p.gb()] {
+            g.ok(&["config", "core.filemode", "false"]).unwrap();
+        }
+        p
+    }
+
+    #[cfg(windows)]
+    fn head_mode(git: &Git, rel: &str) -> String {
+        let entry = git.ok(&["ls-tree", "HEAD", "--", rel]).unwrap();
+        entry
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Bug regression (Windows exec bit): the newer peer edited `run.sh` and
+    /// made it executable; this device's older edit loses. The merge keeps
+    /// the winner's `100755`, as a Mac records it, not the losing stage's.
+    #[cfg(windows)]
+    #[test]
+    fn exec_bit_a_winning_peer_chmod_survives_the_automatic_resolve() {
+        let p = windows_pair(&[("run.sh", BASE)]);
+        commit_exec_edit(&p.a, "run.sh", A_TEXT, "a1", 2_000_000);
+        write(&p.b, "run.sh", B_TEXT);
+        commit_at(&p.b, "b1", 1_000_000);
+        let gb = p.gb();
+        let r = p.fetch(&gb, &p.a, ID_A);
+        assert!(!winner_is_ours(&gb, &r).unwrap());
+        merge_conflicted(&gb, &r);
+
+        resolve_index(&gb, &r, ID_B, ID_A, Winner::Newer).unwrap();
+        gb.ok(&["commit", "--no-edit", "-m", "merge aaaaaaaa"])
+            .unwrap();
+
+        assert_eq!(read(&p.b, "run.sh"), A_TEXT);
+        assert_eq!(head_mode(&gb, "run.sh"), "100755");
+    }
+
+    /// Bug regression (Windows exec bit): this device deleted `run.sh`; the
+    /// peer edited it and made it executable. The modification is kept with
+    /// its `100755`, not the merge base's `100644`.
+    #[cfg(windows)]
+    #[test]
+    fn exec_bit_a_peer_chmod_survives_a_local_delete() {
+        let p = windows_pair(&[("run.sh", BASE), ("other.md", BASE)]);
+        commit_exec_edit(&p.a, "run.sh", A_TEXT, "a1", 2_000_000);
+        fs::remove_file(p.b.join("run.sh")).unwrap();
+        commit_at(&p.b, "b1", 1_000_000);
+        let gb = p.gb();
+        let r = p.fetch(&gb, &p.a, ID_A);
+        merge_conflicted(&gb, &r);
+
+        resolve_index(&gb, &r, ID_B, ID_A, Winner::Newer).unwrap();
+        gb.ok(&["commit", "--no-edit", "-m", "merge aaaaaaaa"])
+            .unwrap();
+
+        assert_eq!(read(&p.b, "run.sh"), A_TEXT);
+        assert_eq!(head_mode(&gb, "run.sh"), "100755");
     }
 
     /// The convergence guarantee, and the only test that pins the tie-break
