@@ -15,8 +15,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -616,12 +618,13 @@ impl Cloud {
             // `create_new` matches `mirror::write_atomic`: O_EXCL refuses to
             // follow a symlink pre-planted at the temp path. `tmp_name` carries
             // pid+nanos, so an AlreadyExists here is never our own leftover and
-            // is left to propagate rather than retried.
-            let mut w = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            // is left to propagate rather than retried. Elsewhere there are
+            // no mode bits: the default per-user ACLs apply.
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut w = opts.open(&tmp)?;
             io::copy(&mut r, &mut w)?;
             w.sync_all()?;
             drop(w);
@@ -1022,13 +1025,17 @@ pub fn is_bidi_control(c: char) -> bool {
 }
 
 /// Ask iCloud to materialise a dataless file. Best effort, errors ignored.
+/// macOS only (`brctl`); elsewhere a no-op.
 pub fn download_stub(path: &Path) {
+    #[cfg(target_os = "macos")]
     let _ = Command::new("brctl")
         .arg("download")
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
 }
 
 /// The stamp in `name-<digits>.json`, also inside an iCloud stub name.
@@ -1318,6 +1325,7 @@ mod tests {
 
     /// The bundle holds every tracked file's bytes and lands in a folder the
     /// provider shares; 0644 there would expose `settings.json` API keys.
+    #[cfg(unix)]
     #[test]
     fn a_published_bundle_is_not_world_readable() {
         use std::os::unix::fs::PermissionsExt;
@@ -1920,6 +1928,7 @@ mod tests {
     }
 
     /// A tempdir is not in iCloud Drive, so the real probe has no answer.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_real_probe_has_no_answer_outside_icloud() {
         let td = TempDir::new().unwrap();

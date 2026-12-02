@@ -17,6 +17,7 @@ mod about;
 mod alert;
 mod commands;
 mod login_item;
+mod nofollow;
 mod session_mac;
 mod state;
 mod tray;

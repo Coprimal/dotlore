@@ -12,10 +12,9 @@
 //! a merged head.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -823,7 +822,7 @@ impl Repo {
         // pre-opened descriptor is not an option and a fixed name lets any
         // same-user process that can write into `<home>/tmp` redirect every
         // tracked byte — secrets included — somewhere of its choosing. Two
-        // threats, two guards: `unique_id` is 16 bytes of `/dev/urandom`, so
+        // threats, two guards: `unique_id` is 16 bytes from the OS CSPRNG, so
         // no same-uid process can guess the name to plant a symlink at, and
         // `home_tmp_dir` keeps the directory 0700, so the window between
         // git's umask-derived creation mode and the `set_permissions` below
@@ -848,6 +847,8 @@ impl Repo {
             self.git.ok(&["bundle", "create", "-q", &tmp_str, &range])?;
             // The bundle carries every tracked byte; it is 0600 in the cloud
             // and has no business being looser while it waits in tmp.
+            // Elsewhere the default per-user ACLs of the state dir apply.
+            #[cfg(unix)]
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
             self.git.ok(&["bundle", "verify", &tmp_str])?;
             cloud.publish_bundle(&self.slug, &self.my_id, seq, &tmp)?;
@@ -890,7 +891,7 @@ impl Repo {
             else {
                 continue;
             };
-            let rel = PathBuf::from(OsStr::from_bytes(&entry[tab + 1..]));
+            let rel = crate::nofollow::path_from_bytes(&entry[tab + 1..])?;
             if rel.as_os_str() == project::PROJECT_FILE {
                 list_oid = Some(oid.to_string());
             } else if codec.is_secret(&rel) {
@@ -1087,7 +1088,8 @@ impl Repo {
                     // Regular blobs only: a mode-120000 symlink or a 160000
                     // gitlink is not something we write into a live root.
                     if mode.starts_with("100") {
-                        if let Some(p) = usable_entry(path.as_os_str().as_bytes()) {
+                        let bytes = crate::nofollow::path_as_bytes(&path).ok();
+                        if let Some(p) = bytes.and_then(usable_entry) {
                             if entries.contains_rel(&p) {
                                 out.push((Status::Added, p));
                             }
@@ -1195,7 +1197,7 @@ impl Repo {
             };
             out.push((
                 mode.to_string(),
-                PathBuf::from(OsStr::from_bytes(&entry[tab + 1..])),
+                crate::nofollow::path_from_bytes(&entry[tab + 1..])?,
             ));
         }
         Ok(out)
@@ -2660,7 +2662,10 @@ fn provider_slot<'a>(
 /// Switching provider must not reuse another provider's acknowledgements, and
 /// the key ends up inside ref names, so it has to be short and ref-safe.
 pub fn provider_key(cloud: &Cloud) -> String {
-    let path = cloud.base.as_os_str().as_bytes();
+    // Exact on unix. Elsewhere a base is a canonicalized UTF-8 string (IPC,
+    // `config.json`) plus Dotlore's own names, so in practice this converts;
+    // one that does not hashes as the empty path.
+    let path = crate::nofollow::path_as_bytes(&cloud.base).unwrap_or_default();
     let mut msg = format!("blob {}\0", path.len()).into_bytes();
     msg.extend_from_slice(path);
     hex(&sha1(&msg))
@@ -2784,7 +2789,7 @@ pub(crate) fn histories_differ(git: &Git, a: &str, b: &str) -> Result<bool> {
 fn usable_entry(path: &[u8]) -> Option<PathBuf> {
     // `Git::run` takes `&str`, so a name we cannot decode could never be
     // handed back to git. Staging never creates one; another device might.
-    let p = PathBuf::from(OsStr::from_bytes(path));
+    let p = crate::nofollow::path_from_bytes(path).ok()?;
     if p.as_os_str().is_empty() || p.to_str().is_none() {
         return None;
     }
@@ -3155,7 +3160,7 @@ fn index_blob(git: &Git, rel: &Path) -> Result<Option<String>> {
         let meta = String::from_utf8_lossy(&entry[..tab]);
         let f: Vec<&str> = meta.split(' ').collect();
         if let [_, oid, "0"] = f.as_slice() {
-            if &entry[tab + 1..] == rel.as_os_str().as_bytes() {
+            if &entry[tab + 1..] == crate::nofollow::path_as_bytes(rel)? {
                 return Ok(Some(oid.to_string()));
             }
         }
@@ -3199,8 +3204,14 @@ fn write_staged(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
         fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
     }
     fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
-    let mode = if executable { 0o755 } else { 0o644 };
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    // No mode bits elsewhere: the default per-user ACLs apply.
+    #[cfg(unix)]
+    {
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
     Ok(())
 }
 
@@ -3363,6 +3374,8 @@ fn sweep_tmp_litter(repo: &Repo, rel: &Path) {
 fn home_tmp_dir(home: &Path) -> Result<PathBuf> {
     let dir = home.join("tmp");
     fs::create_dir_all(&dir)?;
+    // Elsewhere the default per-user ACLs of the state dir apply.
+    #[cfg(unix)]
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
         .with_context(|| format!("securing {}", dir.display()))?;
     Ok(dir)
@@ -3374,71 +3387,71 @@ fn home_tmp_dir(home: &Path) -> Result<PathBuf> {
 /// second of each pass, not per day, so a file replaced by a directory of the
 /// same name later that day cannot collide with its earlier copy.
 pub(crate) fn trash_dir(home: &Path, slug: &str, now: SystemTime) -> PathBuf {
-    #[repr(C)]
-    struct Tm {
-        sec: i32,
-        min: i32,
-        hour: i32,
-        mday: i32,
-        mon: i32,
-        year: i32,
-        wday: i32,
-        yday: i32,
-        isdst: i32,
-        gmtoff: std::os::raw::c_long,
-        zone: *const std::os::raw::c_char,
-    }
-    extern "C" {
-        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
-    }
     let secs = now
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let mut tm = Tm {
-        sec: 0,
-        min: 0,
-        hour: 0,
-        mday: 0,
-        mon: 0,
-        year: 0,
-        wday: 0,
-        yday: 0,
-        isdst: 0,
-        gmtoff: 0,
-        zone: std::ptr::null(),
-    };
-    // SAFETY: `localtime_r` is in libSystem and glibc, with `time_t` as i64
-    // and this `struct tm` layout on both 64-bit targets. It writes only `tm`.
-    let ok = !unsafe { localtime_r(&secs, &mut tm) }.is_null();
-    let (day, time) = if ok {
-        (
-            format!("{:04}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday),
-            format!("{:02}{:02}{:02}", tm.hour, tm.min, tm.sec),
-        )
-    } else {
-        ("undated".to_string(), secs.to_string())
+    #[cfg(unix)]
+    let (day, time) = {
+        #[repr(C)]
+        struct Tm {
+            sec: i32,
+            min: i32,
+            hour: i32,
+            mday: i32,
+            mon: i32,
+            year: i32,
+            wday: i32,
+            yday: i32,
+            isdst: i32,
+            gmtoff: std::os::raw::c_long,
+            zone: *const std::os::raw::c_char,
+        }
+        extern "C" {
+            fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+        }
+        let mut tm = Tm {
+            sec: 0,
+            min: 0,
+            hour: 0,
+            mday: 0,
+            mon: 0,
+            year: 0,
+            wday: 0,
+            yday: 0,
+            isdst: 0,
+            gmtoff: 0,
+            zone: std::ptr::null(),
+        };
+        // SAFETY: `localtime_r` is in libSystem and glibc, with `time_t` as i64
+        // and this `struct tm` layout on both 64-bit targets. It writes only `tm`.
+        let ok = !unsafe { localtime_r(&secs, &mut tm) }.is_null();
+        if ok {
+            (
+                format!("{:04}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday),
+                format!("{:02}{:02}{:02}", tm.hour, tm.min, tm.sec),
+            )
+        } else {
+            ("undated".to_string(), secs.to_string())
+        }
     };
     home.join("trash").join(slug).join(day).join(time)
 }
 
-/// A name no other process can predict: 16 bytes of `/dev/urandom` as hex, the
-/// same source `config::random_id` uses.
+/// A name no other process can predict: 16 bytes from the OS CSPRNG
+/// (`getrandom`) as hex, the same source `config::random_id` uses.
 ///
 /// Names built from this are the only thing standing between a temp path and a
 /// symlink pre-planted at it by another process of the same user, so the pid +
 /// wall-clock nanos this used to be was not enough: the pid is readable and
 /// the nanos are enumerable by anyone willing to plant a dense set of links
-/// over a future window. That pair is kept only as the fallback for an
-/// unreadable `/dev/urandom` (no `/dev` in a sandbox, descriptors exhausted) —
+/// over a future window. That pair is kept only as the fallback for a
+/// failing CSPRNG read —
 /// unique, so nothing collides or corrupts, merely guessable. Failing a whole
 /// sync over it would be the worse trade.
 pub(crate) fn unique_id() -> String {
     let mut buf = [0u8; 16];
-    if fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok()
-    {
+    if getrandom::getrandom(&mut buf).is_ok() {
         return buf.iter().map(|b| format!("{b:02x}")).collect();
     }
     let nanos = SystemTime::now()
@@ -3464,12 +3477,14 @@ fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
         .into_owned();
     let tmp = dir.join(format!(".{name}.{}.tmp", unique_id()));
     let res = (|| -> Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // Elsewhere the default per-user ACLs of the state dir apply.
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
+        #[cfg(unix)]
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
         f.sync_all()?;
         drop(f);
@@ -3546,6 +3561,8 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
     use std::sync::{Arc, RwLock};
     use tempfile::TempDir;
 
@@ -3609,6 +3626,7 @@ mod tests {
 
     /// `provider_key` claims to be a git blob id; if the hand-rolled SHA-1
     /// drifts from that, this fails.
+    #[cfg(unix)]
     #[test]
     fn provider_key_is_the_git_hash_of_the_base_path() {
         let fx = fixture();
@@ -3776,6 +3794,7 @@ mod tests {
 
     /// A live path under a symlinked folder is not ours to judge: even when
     /// the link's target lacks the file, nothing reaches the trash.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_parent_on_the_live_path_keeps_nothing_in_the_trash() {
         let fx = fixture();
@@ -3874,6 +3893,7 @@ mod tests {
         assert!(usable_entry(b"a.dotlore-tmp").is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn changes_since_none_lists_regular_files_only() {
         let fx = fixture();
@@ -3972,6 +3992,7 @@ mod tests {
     /// The discrimination the fail-closed apply rests on: "not in that commit"
     /// is an absence, anything else is an error. Collapse the two and a
     /// transient git failure starts authorising writes over live files.
+    #[cfg(unix)]
     #[test]
     fn expected_bytes_separates_an_absent_path_from_a_git_error() {
         let fx = fixture();
@@ -4384,6 +4405,7 @@ mod tests {
     /// to retry forever, and removing the symlink lets the journalled
     /// transaction finish on the next resume — the "crash between two applies"
     /// case, with the fail-closed guarantee checked on the symlink's target.
+    #[cfg(unix)]
     #[test]
     fn one_blocked_path_leaves_a_partial_apply_that_resumes_once_it_is_cleared() {
         let fx = fixture();
@@ -4735,6 +4757,7 @@ mod tests {
 
     /// A bootstrapped B and A's next change to `CLAUDE.md` and `agents/x.md`,
     /// ready for B to merge.
+    #[cfg(unix)]
     fn b_behind_a_on_two_files() -> (Fx, Repo, TempDir, TempDir, String) {
         let fx = fixture();
         let cloud = fx.cloud();
@@ -4765,6 +4788,7 @@ mod tests {
 
     /// The engine reads the flag after `resume` too: the fresh handle's own
     /// apply pass sets it.
+    #[cfg(unix)]
     #[test]
     fn a_resume_that_displaces_a_file_reports_it_wrote_to_the_trash() {
         let (_fx, b, bh, b_root, key) = b_behind_a_on_two_files();
@@ -4792,6 +4816,7 @@ mod tests {
     }
 
     /// A pass that fails after displacing a file still reports the trash write.
+    #[cfg(unix)]
     #[test]
     fn an_apply_that_fails_mid_pass_still_reports_the_trash_write() {
         let (_fx, b, bh, b_root, key) = b_behind_a_on_two_files();
@@ -6116,6 +6141,7 @@ mod tests {
     /// umask-derived mode before `publish` can tighten it, and a transaction
     /// worktree for as long as an apply runs. The directory is the only guard
     /// that covers the window git owns.
+    #[cfg(unix)]
     #[test]
     fn the_home_tmp_directory_is_kept_private() {
         let fx = fixture();
@@ -6451,6 +6477,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn path_log_reads_the_executable_bit() {
         let fx = fixture();

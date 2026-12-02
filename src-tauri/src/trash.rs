@@ -513,6 +513,7 @@ fn remove(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
@@ -547,6 +548,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn item_paths_reject_escapes_and_symlinks() {
         let td = TempDir::new().unwrap();
@@ -694,6 +696,7 @@ mod tests {
         assert_eq!(bytes, [4, 3, 1, 2]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn listing_ignores_unknown_folders_and_never_follows_symlinks() {
         let td = TempDir::new().unwrap();
@@ -732,6 +735,7 @@ mod tests {
         assert!(list(&home2, &[], 100).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn status_compares_against_the_live_file() {
         let td = TempDir::new().unwrap();
@@ -824,6 +828,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_under_lists_plain_files_of_a_pass_folder_or_file() {
         let td = TempDir::new().unwrap();
@@ -885,6 +890,7 @@ mod tests {
         assert!(trash.is_dir());
     }
 
+    #[cfg(unix)]
     #[test]
     fn delete_refuses_paths_outside_the_trash() {
         let td = TempDir::new().unwrap();
@@ -906,6 +912,7 @@ mod tests {
         assert!(pass.join("a.md").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn empty_removes_everything_under_trash_and_nothing_else() {
         let td = TempDir::new().unwrap();
@@ -931,6 +938,7 @@ mod tests {
         assert!(outside.join("secret.md").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn empty_refuses_a_symlinked_trash() {
         let td = TempDir::new().unwrap();
@@ -1073,6 +1081,7 @@ mod tests {
         assert!(trash.is_dir());
     }
 
+    #[cfg(unix)]
     #[test]
     fn prune_to_cap_ignores_foreign_names_and_symlinks() {
         let td = TempDir::new().unwrap();
@@ -1109,6 +1118,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn prune_to_cap_refuses_a_symlinked_trash() {
         let td = TempDir::new().unwrap();

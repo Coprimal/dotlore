@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -996,13 +997,15 @@ impl Engine {
     fn reserve_add(home: &Path, slug: &str) -> Result<File> {
         let dir = home.join("adding");
         fs::create_dir_all(&dir)?;
+        // Elsewhere there are no mode bits: the default per-user ACLs of the
+        // state dir apply.
+        #[cfg(unix)]
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(dir.join(slug))?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts.open(dir.join(slug))?;
         match file.try_lock() {
             Ok(()) => Ok(file),
             Err(fs::TryLockError::WouldBlock) => bail!("{slug} is already being added"),
@@ -5913,6 +5916,7 @@ mod tests {
         assert_eq!(cloud.list_bundles("proj-claude").len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_change_key_moves_only_when_what_the_ui_shows_moves() {
         let provider = TempDir::new().unwrap();
@@ -7716,6 +7720,7 @@ mod tests {
 
     /// A listing that fails is not a listing that came back empty: the
     /// cloud is immutable, so a spurious full republish could never be undone.
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_own_device_folder_is_an_error_not_a_republish() {
         use std::os::unix::fs::PermissionsExt;
@@ -9140,6 +9145,7 @@ mod tests {
         assert!(a.home.path().join("config.json").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn wipe_cloud_data_refuses_a_symlinked_cloud_folder() {
         let provider = TempDir::new().unwrap();
@@ -9162,6 +9168,7 @@ mod tests {
         assert_eq!(Config::load(a.home.path()).unwrap().roots.len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn wipe_cloud_data_refuses_a_symlinked_state_folder_before_any_delete() {
         let provider = TempDir::new().unwrap();
@@ -9797,6 +9804,7 @@ mod tests {
         assert!(p2.join("big.bin").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_resumed_apply_that_writes_trash_prunes_to_the_cap() {
         let provider = TempDir::new().unwrap();
@@ -9842,6 +9850,7 @@ mod tests {
         let p = dev.home.path().join(TRASH_PASS).join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, body).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
         p
     }
@@ -9977,6 +9986,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_from_trash_replace_keeps_the_displaced_live_file() {
         let provider = TempDir::new().unwrap();

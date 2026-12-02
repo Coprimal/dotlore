@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1630,6 +1631,7 @@ fn a_deleted_info_attributes_is_restored_by_an_ordinary_cycle() {
 /// "the bundles have not arrived yet" — so the whole root stops committing and
 /// publishing with nothing to act on. It must name the path, and clearing the
 /// path must let the next sync finish.
+#[cfg(unix)]
 #[test]
 fn a_symlinked_live_path_is_reported_instead_of_freezing_the_root() {
     let (mut a, mut b) = standard_start();
@@ -1833,6 +1835,7 @@ fn nested_git_repo_inside_root_is_skipped() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn executable_bit_and_symlinks() {
     let (mut a, mut b) = standard_start();
@@ -2022,10 +2025,13 @@ fn invalid_input_is_rejected_before_any_mutation() {
     assert!(e.add_root(outer.path(), Some("outer")).is_err());
 
     // A symlinked root is never adopted.
-    let link = a.root.path().join("agents-link");
-    std::os::unix::fs::symlink("agents", &link).unwrap();
-    assert!(a.engine.add_root(&link, Some("linked")).is_err());
-    fs::remove_file(&link).unwrap();
+    #[cfg(unix)]
+    {
+        let link = a.root.path().join("agents-link");
+        std::os::unix::fs::symlink("agents", &link).unwrap();
+        assert!(a.engine.add_root(&link, Some("linked")).is_err());
+        fs::remove_file(&link).unwrap();
+    }
 
     // A file path is refused as a project.
     let file = a.root.path().join("CLAUDE.md");
@@ -2626,8 +2632,10 @@ fn own_bundles(dev: &Device) -> Vec<PathBuf> {
 
 /// Makes a file unreadable until dropped, so a failing assertion never
 /// leaves a mode-000 file behind.
+#[cfg(unix)]
 struct Unreadable(PathBuf, fs::Permissions);
 
+#[cfg(unix)]
 impl Unreadable {
     fn new(path: PathBuf) -> Unreadable {
         let original = fs::metadata(&path).unwrap().permissions();
@@ -2636,6 +2644,7 @@ impl Unreadable {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Unreadable {
     fn drop(&mut self) {
         let _ = fs::set_permissions(&self.0, self.1.clone());
@@ -2665,6 +2674,7 @@ fn a_peer_edit_is_applied_by_an_idle_device_without_sync_now() {
     assert_eq!(read(&b, "CLAUDE.md"), read(&a, "CLAUDE.md"));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_peer_bundle_unreadable_at_first_is_fetched_once_readable() {
     let (mut a, mut b) = standard_start();

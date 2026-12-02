@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -306,7 +307,7 @@ pub fn load_cached_wrap(home: &Path) -> BTreeMap<String, CachedWrap> {
 /// Add or replace the cached wrap of `epoch_id`, and drop the entries of
 /// every epoch other than it and `joined` (the currently joined one, so a
 /// wipe that fails before publishing keeps it). Durable before it returns:
-/// temp file, `sync_all`, rename, then an fsync of `home`.
+/// temp file, `sync_all`, rename, then (unix) an fsync of `home`.
 pub fn save_cached_wrap(
     home: &Path,
     epoch_id: &str,
@@ -327,15 +328,20 @@ pub fn save_cached_wrap(
         std::process::id()
     ));
     let res = (|| -> Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // Elsewhere the default per-user ACLs of the state dir apply.
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, home.join(CACHED_WRAP_FILE))?;
+        // std cannot open a directory on Windows (that needs
+        // FILE_FLAG_BACKUP_SEMANTICS); there the file's own `sync_all` and
+        // the rename are what this gets.
+        #[cfg(unix)]
         File::open(home)?.sync_all()?;
         Ok(())
     })();
@@ -492,14 +498,18 @@ pub fn lock(home: &Path) -> Result<HomeLock> {
 /// does.
 fn secure_home(home: &Path) -> Result<()> {
     fs::create_dir_all(home)?;
+    // Elsewhere there are no mode bits: the default per-user ACLs of the
+    // state dir apply.
+    #[cfg(unix)]
     fs::set_permissions(home, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("securing {}", home.display()))
+        .with_context(|| format!("securing {}", home.display()))?;
+    Ok(())
 }
 
-/// 16 bytes of `/dev/urandom` as 32 lowercase hex chars.
+/// 16 bytes from the OS CSPRNG (`getrandom`) as 32 lowercase hex chars.
 fn random_id() -> Result<String> {
     let mut buf = [0u8; 16];
-    File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    getrandom::getrandom(&mut buf).map_err(|e| anyhow::anyhow!("reading random bytes: {e}"))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -567,10 +577,7 @@ mod tests {
             default_slug(Path::new("/a/myproj/CLAUDE.md"), home),
             "myproj-claude-md"
         );
-        assert_eq!(
-            default_slug(Path::new("/Users/x/.claude"), home),
-            "home-claude"
-        );
+        assert_eq!(default_slug(&home.join(".claude"), home), "home-claude");
         // A slug must never be empty: it becomes a cloud path component.
         assert_eq!(default_slug(Path::new("/"), home), "root");
     }
@@ -762,6 +769,7 @@ mod tests {
     /// repaired — not merely set at creation — when an older build or a stray
     /// chmod left it loose. `home` is a path that does not exist yet, so
     /// `create_dir_all` really creates it (a `TempDir` is already 0700).
+    #[cfg(unix)]
     #[test]
     fn the_home_directory_is_kept_private() {
         let td = TempDir::new().unwrap();
@@ -796,18 +804,18 @@ mod tests {
     #[test]
     fn is_agent_matches_anything_under_a_dotted_home_directory() {
         let home = Path::new("/Users/x");
-        let root = |path: &str| Root {
+        let root = |path: PathBuf| Root {
             slug: "t".into(),
-            path: PathBuf::from(path),
+            path,
             initializing: false,
         };
 
-        assert!(root("/Users/x/.claude").is_agent(home));
-        assert!(root("/Users/x/.codex").is_agent(home));
-        assert!(root("/Users/x/.config/opencode").is_agent(home));
-        assert!(!root("/Users/x/projects/site").is_agent(home));
-        assert!(!root("/Users/x/Downloads").is_agent(home));
-        assert!(!root("/opt/thing").is_agent(home));
+        assert!(root(home.join(".claude")).is_agent(home));
+        assert!(root(home.join(".codex")).is_agent(home));
+        assert!(root(home.join(".config").join("opencode")).is_agent(home));
+        assert!(!root(home.join("projects").join("site")).is_agent(home));
+        assert!(!root(home.join("Downloads")).is_agent(home));
+        assert!(!root(PathBuf::from("/opt/thing")).is_agent(home));
     }
 
     #[test]

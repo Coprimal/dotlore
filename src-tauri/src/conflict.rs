@@ -23,9 +23,7 @@
 //! `main` and its staging worktree are finalized later, by the transaction.
 
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -363,8 +361,10 @@ fn entry_at(g: &Git, args: &[&str], rel: &Path) -> Result<Option<(String, String
         let Some(tab) = record.iter().position(|b| *b == b'\t') else {
             continue;
         };
-        if Path::new(OsStr::from_bytes(&record[tab + 1..])) != rel {
-            continue;
+        // A name with no path form here cannot be `rel`.
+        match crate::nofollow::path_from_bytes(&record[tab + 1..]) {
+            Ok(p) if p == rel => {}
+            _ => continue,
         }
         let meta = String::from_utf8_lossy(&record[..tab]);
         let f: Vec<&str> = meta.split(' ').collect();
@@ -411,7 +411,7 @@ fn one_sided(g: &Git, tips: &[String; 2]) -> Result<HashMap<PathBuf, usize>> {
             [_, new, _, _, "A"] if new.starts_with("100") => 1,
             _ => continue,
         };
-        map.insert(PathBuf::from(OsStr::from_bytes(path)), holder);
+        map.insert(crate::nofollow::path_from_bytes(path)?, holder);
     }
     Ok(map)
 }
@@ -1563,6 +1563,7 @@ mod tests {
     /// Symlinks are never followed. Another device can commit a mode-120000
     /// blob at a live path; writing "through" it would put a user's merged
     /// bytes wherever it points.
+    #[cfg(unix)]
     #[test]
     fn resolve_refuses_to_write_through_a_symlink() {
         let home = TempDir::new().unwrap();
@@ -1761,12 +1762,14 @@ mod tests {
     /// The base lacks F. A adds F and deletes it later; B adds F in between.
     /// git keeps B's add, so the settle itself has to remove it.
     fn add_vs_later_delete(b_body: &[u8], b_exec: bool) -> Pair {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let p = pair(&[("other.md", V)]);
         put(&p.a, "F.md", V, "local aaaaaaaa", 100);
         del(&p.a, &["F.md"], "local aaaaaaaa", 300);
         write(&p.b, "F.md", b_body);
         if b_exec {
+            #[cfg(unix)]
             fs::set_permissions(p.b.join("F.md"), fs::Permissions::from_mode(0o755)).unwrap();
         }
         commit_at(&p.b, "local bbbbbbbb", T0 + 200);
@@ -1789,6 +1792,7 @@ mod tests {
         assert_presence(&p, "F.md", Some(W));
     }
 
+    #[cfg(unix)]
     #[test]
     fn presence_never_removes_a_changed_mode() {
         let p = add_vs_later_delete(V, true);

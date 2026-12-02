@@ -1240,6 +1240,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn seed_materialises_only_existing_default_patterns() {
         let td = tempfile::TempDir::new().unwrap();
@@ -1876,6 +1877,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn installed_agent_dirs_skips_missing_paths_and_symlinks() {
         let home = tempfile::TempDir::new().unwrap();

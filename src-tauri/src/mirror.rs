@@ -9,12 +9,11 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +24,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::crypt::{self, IdentityHandle, Recipient};
+use crate::nofollow::{
+    is_unsafe_open, list_dir, listing_replace_hook, open_chain, open_child, open_dir_nofollow,
+    open_root_dir, read_dir_fd, replace_hook,
+};
+#[cfg(all(test, unix))]
+use crate::nofollow::{with_listing_hook, with_replace_hook};
 use crate::project::{EntryList, Limits, SensitiveMatcher, Sensitivity, NEVER_REINCLUDE};
 use crate::repo::HeldEntry;
 
@@ -1804,7 +1809,7 @@ fn inspect_at(root: &Path, dir: &File, rel: &Path) -> Result<(Node, Option<StatK
         return Ok((inspect(root, rel)?, None));
     };
     replace_hook(&root.join(rel));
-    match openat_child(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) {
+    match open_child(dir, name, false) {
         Ok(f) => {
             let md = f.metadata()?;
             Ok((node_of(&md), Some(StatKey::of(&md))))
@@ -1826,136 +1831,6 @@ fn node_of(md: &fs::Metadata) -> Node {
     }
 }
 
-// Darwin / Linux open(2) flags. Dotlore is Mac-only; Linux values keep
-// the helper honest if someone builds the crate elsewhere.
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "macos")]
-const O_DIRECTORY: i32 = 0x0010_0000;
-#[cfg(target_os = "macos")]
-const O_CLOEXEC: i32 = 0x0100_0000;
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(target_os = "linux")]
-const O_DIRECTORY: i32 = 0x10000;
-#[cfg(target_os = "linux")]
-const O_CLOEXEC: i32 = 0o2000000;
-const O_RDONLY: i32 = 0;
-
-#[cfg(target_os = "macos")]
-const ELOOP: i32 = 62;
-#[cfg(target_os = "linux")]
-const ELOOP: i32 = 40;
-const ENOTDIR: i32 = 20;
-
-extern "C" {
-    fn openat(dirfd: i32, pathname: *const libc_c_char, flags: i32) -> i32;
-}
-
-#[cfg(target_os = "macos")]
-enum DIR {}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct Dirent {
-    d_ino: u64,
-    d_seekoff: u64,
-    d_reclen: u16,
-    d_namlen: u16,
-    d_type: u8,
-    d_name: [i8; 1024],
-}
-
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn close(fd: i32) -> i32;
-    fn fdopendir(fd: i32) -> *mut DIR;
-    fn readdir(dirp: *mut DIR) -> *mut Dirent;
-    fn closedir(dirp: *mut DIR) -> i32;
-}
-
-use std::os::raw::c_char as libc_c_char;
-
-fn is_unsafe_open(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(ELOOP) | Some(ENOTDIR)) || e.kind() == ErrorKind::InvalidInput
-}
-
-fn open_root_dir(root: &Path) -> io::Result<File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    opts.open(root)
-}
-
-fn openat_child(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
-    let c_name = CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path component contains NUL"))?;
-    let fd = unsafe { openat(parent.as_raw_fd(), c_name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-/// Open `rel` from `root` one component at a time, never following a symlink.
-fn open_chain(root: &Path, rel: &Path, directory: bool) -> io::Result<File> {
-    let mut fd = open_root_dir(root)?;
-    let mut acc = PathBuf::new();
-    let comps: Vec<_> = rel.components().collect();
-    for (i, component) in comps.iter().enumerate() {
-        let name = match component {
-            Component::Normal(n) => *n,
-            _ => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "path is not a plain relative path",
-                ))
-            }
-        };
-        acc.push(name);
-        replace_hook(&root.join(&acc));
-        let last = i + 1 == comps.len();
-        let mut flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
-        if !last || directory {
-            flags |= O_DIRECTORY;
-        }
-        fd = openat_child(&fd, name, flags)?;
-    }
-    Ok(fd)
-}
-
-fn open_dir_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
-    if rel.as_os_str().is_empty() {
-        open_root_dir(root)
-    } else {
-        open_chain(root, rel, true)
-    }
-}
-
-/// List `rel` through a no-follow directory fd. `None` is missing.
-/// `Some(Err(()))` is a symlink replacement — the caller treats the
-/// prefix as opaque and must not prune its staging subtree.
-fn list_dir(root: &Path, rel: &Path) -> Result<Option<Result<Vec<OsString>, ()>>> {
-    let path = if rel.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel)
-    };
-    listing_replace_hook(&path);
-    let fd = match open_dir_nofollow(root, rel) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) if is_unsafe_open(&e) => return Ok(Some(Err(()))),
-        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
-    };
-    match read_dir_fd(fd) {
-        Ok(names) => Ok(Some(Ok(names))),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) if is_unsafe_open(&e) => Ok(Some(Err(()))),
-        Err(e) => Err(e).with_context(|| format!("listing {}", path.display())),
-    }
-}
-
 /// [`list_dir`] of `rel`, opened by its last name from `parent`, the open
 /// no-follow fd of its parent directory (from the root when `None`), and
 /// returned with the listing so its children can be opened from it. A name
@@ -1973,16 +1848,10 @@ fn list_at(
     };
     listing_replace_hook(&path);
     let opened = match (parent, rel.file_name()) {
-        (Some(parent), Some(name)) => {
-            match openat_child(
-                parent,
-                name,
-                O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY,
-            ) {
-                Err(e) if e.kind() == ErrorKind::NotFound => open_dir_nofollow(root, rel),
-                other => other,
-            }
-        }
+        (Some(parent), Some(name)) => match open_child(parent, name, true) {
+            Err(e) if e.kind() == ErrorKind::NotFound => open_dir_nofollow(root, rel),
+            other => other,
+        },
         _ => open_dir_nofollow(root, rel),
     };
     let dir = match opened {
@@ -1998,64 +1867,6 @@ fn list_at(
         Err(e) if is_unsafe_open(&e) => Ok(Some(Err(()))),
         Err(e) => Err(e).with_context(|| format!("listing {}", path.display())),
     }
-}
-
-/// List through an already-open no-follow directory fd (`fdopendir`).
-#[cfg(target_os = "macos")]
-fn read_dir_fd(dir: File) -> io::Result<Vec<OsString>> {
-    let raw = dir.into_raw_fd();
-    let dirp = unsafe { fdopendir(raw) };
-    if dirp.is_null() {
-        let err = io::Error::last_os_error();
-        unsafe { close(raw) };
-        return Err(err);
-    }
-    let mut names = Vec::new();
-    loop {
-        let ent = unsafe { readdir(dirp) };
-        if ent.is_null() {
-            break;
-        }
-        let namlen = unsafe { (*ent).d_namlen as usize };
-        let bytes =
-            unsafe { std::slice::from_raw_parts((*ent).d_name.as_ptr().cast::<u8>(), namlen) };
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        names.push(OsStr::from_bytes(bytes).to_os_string());
-    }
-    unsafe { closedir(dirp) };
-    Ok(names)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read_dir_fd(dir: File) -> io::Result<Vec<OsString>> {
-    let listing = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
-    let mut names = Vec::new();
-    for entry in listing {
-        names.push(entry?.file_name());
-    }
-    Ok(names)
-}
-
-fn replace_hook(path: &Path) {
-    #[cfg(test)]
-    REPLACE_AT.with(|c| {
-        if let Some(f) = c.borrow().as_ref() {
-            f(path);
-        }
-    });
-    let _ = path;
-}
-
-fn listing_replace_hook(path: &Path) {
-    #[cfg(test)]
-    LISTING_REPLACE_AT.with(|c| {
-        if let Some(f) = c.borrow().as_ref() {
-            f(path);
-        }
-    });
-    let _ = path;
 }
 
 // --- staging -> root ------------------------------------------------------
@@ -2238,45 +2049,6 @@ fn plain_rel(rel: &Path) -> bool {
     !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
-#[cfg(test)]
-thread_local! {
-    static REPLACE_AT: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> =
-        const { std::cell::RefCell::new(None) };
-    static LISTING_REPLACE_AT: std::cell::RefCell<Option<Box<dyn Fn(&Path)>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Test seam: run `hook` between inspecting a path component and opening it.
-#[cfg(test)]
-fn with_replace_hook<F, T>(hook: F, body: impl FnOnce() -> T) -> T
-where
-    F: Fn(&Path) + 'static,
-{
-    REPLACE_AT.with(|c| *c.borrow_mut() = Some(Box::new(hook)));
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-    REPLACE_AT.with(|c| *c.borrow_mut() = None);
-    match out {
-        Ok(v) => v,
-        Err(e) => std::panic::resume_unwind(e),
-    }
-}
-
-/// Test seam: run `hook` after inspect classified a directory and before
-/// the no-follow listing open.
-#[cfg(test)]
-fn with_listing_hook<F, T>(hook: F, body: impl FnOnce() -> T) -> T
-where
-    F: Fn(&Path) + 'static,
-{
-    LISTING_REPLACE_AT.with(|c| *c.borrow_mut() = Some(Box::new(hook)));
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-    LISTING_REPLACE_AT.with(|c| *c.borrow_mut() = None);
-    match out {
-        Ok(v) => v,
-        Err(e) => std::panic::resume_unwind(e),
-    }
-}
-
 /// Test seam: record `rel` as an identical pair at both files' current stat
 /// keys, whatever their bytes, as a stat key blind to an edit would.
 #[cfg(test)]
@@ -2293,6 +2065,7 @@ impl StatCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
@@ -2301,10 +2074,12 @@ mod tests {
         fs::write(path, body).unwrap();
     }
 
+    #[cfg(unix)]
     fn chmod(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
     }
@@ -2656,6 +2431,7 @@ mod tests {
         assert!(!is_binary(b"hello"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn executable_bit_survives_both_directions() {
         let td = TempDir::new().unwrap();
@@ -2684,6 +2460,7 @@ mod tests {
         assert_eq!(mode_of(&other.join("hooks/run.sh")), 0o755);
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_are_never_followed_in_either_direction() {
         let td = TempDir::new().unwrap();
@@ -2783,6 +2560,7 @@ mod tests {
     /// C1: a symlink in the root hides a whole subtree from the walk. Staging
     /// must keep what another device published under it, or the next commit
     /// would publish a deletion of that device's own files.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_subtree_is_never_deleted_from_staging() {
         let td = TempDir::new().unwrap();
@@ -2806,6 +2584,7 @@ mod tests {
 
     /// I1: a tracked root that is itself a symlink must never be written
     /// through.
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_directory_root_is_never_written_through() {
         let td = TempDir::new().unwrap();
@@ -2866,6 +2645,7 @@ mod tests {
 
     /// I6: applying to an existing file keeps its permissions; only the
     /// executable bit follows the staging file.
+    #[cfg(unix)]
     #[test]
     fn apply_keeps_the_existing_targets_permissions() {
         let td = TempDir::new().unwrap();
@@ -2904,6 +2684,7 @@ mod tests {
     /// at 0o644 and the rename carries 0o644 onto the target. Discriminates
     /// under umask 022, 002 and 077; under umask 000 it passes either way
     /// (vacuous, never flaky).
+    #[cfg(unix)]
     #[test]
     fn apply_restores_a_mode_the_umask_would_have_masked() {
         let td = TempDir::new().unwrap();
@@ -2936,6 +2717,7 @@ mod tests {
 
     /// I6, both directions: the executable bit follows staging, every other
     /// permission bit of an existing target is left alone.
+    #[cfg(unix)]
     #[test]
     fn apply_toggles_only_the_exec_bit_on_an_existing_target() {
         let td = TempDir::new().unwrap();
@@ -2984,6 +2766,7 @@ mod tests {
     /// target's bytes to the shared cloud folder. It is reported in `skipped`
     /// rather than aborting: an abort would leave the root half-applied and
     /// re-fail identically on every retry, wedging the slug for good.
+    #[cfg(unix)]
     #[test]
     fn a_symlink_in_staging_is_never_read_through() {
         let td = TempDir::new().unwrap();
@@ -3045,6 +2828,7 @@ mod tests {
     /// entry swapped for a symlink inside that window reaches
     /// `copy_if_changed` as a symlink. The window is not deterministically
     /// drivable through `root_to_staging`, so the guard is exercised directly.
+    #[cfg(unix)]
     #[test]
     fn a_root_entry_swapped_for_a_symlink_is_not_copied_into_staging() {
         let td = TempDir::new().unwrap();
@@ -3126,6 +2910,7 @@ mod tests {
 
     /// Bug regression: a same-size edit whose mtime was put back (`touch -r`)
     /// still moves ctime, so the stat cache misses and the edit is captured.
+    #[cfg(unix)]
     #[test]
     fn a_same_size_edit_with_its_mtime_restored_is_still_captured() {
         use std::os::unix::fs::MetadataExt;
@@ -3227,6 +3012,7 @@ mod tests {
     /// opened again from the root. The replace hook fires once per no-follow
     /// open of the path, so the walk alone is one fire and the copy's
     /// from-root chain a second.
+    #[cfg(unix)]
     #[test]
     fn a_stat_cache_hit_does_not_reopen_the_live_file() {
         use std::cell::Cell;
@@ -3307,6 +3093,7 @@ mod tests {
     /// Every live file an apply deletes or overwrites is copied to the trash
     /// first, and a second copy of the same path never replaces the first.
     /// Without this a wrong merge would leave no local copy to restore.
+    #[cfg(unix)]
     #[test]
     fn displaced_live_files_are_kept_in_the_trash() {
         let td = TempDir::new().unwrap();
@@ -3380,6 +3167,7 @@ mod tests {
 
     /// Each further copy of a path in one pass goes to the next free sibling
     /// pass folder, and the earlier copies are never replaced.
+    #[cfg(unix)]
     #[test]
     fn a_third_copy_in_the_same_pass_goes_to_dash_two() {
         let td = TempDir::new().unwrap();
@@ -3482,6 +3270,7 @@ mod tests {
 
     /// R1: the temp file is created with `O_EXCL`, so a symlink pre-planted at
     /// the predictable temp path is unlinked rather than written through.
+    #[cfg(unix)]
     #[test]
     fn a_pre_planted_temp_symlink_is_not_followed() {
         let td = TempDir::new().unwrap();
@@ -3515,6 +3304,7 @@ mod tests {
 
     /// R1: a leftover temp from a crashed run of the same pid must not wedge
     /// every later apply.
+    #[cfg(unix)]
     #[test]
     fn a_stale_temp_file_is_replaced() {
         let td = TempDir::new().unwrap();
@@ -3557,8 +3347,10 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(unix)]
     const SENTINEL: &[u8] = b"OUTSIDE-ROOT-SENTINEL";
 
+    #[cfg(unix)]
     fn staging_holds(staging: &Path, needle: &[u8]) -> bool {
         fn go(dir: &Path, needle: &[u8]) -> bool {
             for e in fs::read_dir(dir).unwrap().flatten() {
@@ -3577,6 +3369,7 @@ mod tests {
         go(staging, needle)
     }
 
+    #[cfg(unix)]
     fn replace_with_symlink(path: &Path, target: &Path) {
         if fs::symlink_metadata(path)
             .map(|m| m.is_dir())
@@ -3611,6 +3404,7 @@ mod tests {
         assert!(!staging.join("secrets").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_tracked_directory_replaced_by_a_symlink_is_not_read_or_pruned() {
         let td = TempDir::new().unwrap();
@@ -3781,6 +3575,7 @@ mod tests {
     /// `Dir`. Path-based `read_dir` would list the outside directory (empty
     /// here) and `delete_stale` would publish a deletion of every staged
     /// child.
+    #[cfg(unix)]
     #[test]
     fn a_directory_replaced_after_inspect_is_not_listed_or_pruned() {
         let td = TempDir::new().unwrap();
@@ -3842,6 +3637,7 @@ mod tests {
         assert!(!staging_holds(&staging2, SENTINEL));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_explicit_file_under_a_symlink_ancestor_is_not_read_or_published() {
         let td = TempDir::new().unwrap();
@@ -3927,6 +3723,7 @@ mod tests {
 
     /// macOS "Optimize Mac Storage" swaps a tracked file for `.x.md.icloud`:
     /// that is not a deletion, and the placeholder is not a file to track.
+    #[cfg(unix)]
     #[test]
     fn an_evicted_file_keeps_its_staging_copy_and_its_placeholder_is_not_tracked() {
         let td = TempDir::new().unwrap();
@@ -4176,6 +3973,7 @@ mod tests {
         let (root, _) = dirs(td);
         let src = td.path().join("trash").join(rel);
         put(&src, body);
+        #[cfg(unix)]
         chmod(&src, 0o600);
         (root, src, td.path().join("displaced"))
     }
@@ -4214,6 +4012,7 @@ mod tests {
         assert!(!displaced.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_replace_trashes_the_live_file_first_then_overwrites() {
         let td = TempDir::new().unwrap();
@@ -4257,6 +4056,7 @@ mod tests {
 
     /// A Keep both copy takes the live file's permissions, so the old bytes of
     /// a 0600 `settings.json` never land in a world-readable sibling.
+    #[cfg(unix)]
     #[test]
     fn restore_keep_both_keeps_the_live_files_private_mode() {
         let td = TempDir::new().unwrap();
@@ -4295,6 +4095,7 @@ mod tests {
         assert_eq!(mode_of(&root.join("run.restored.sh")), 0o751);
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_keep_both_writes_a_restored_sibling_numbered_if_taken() {
         let td = TempDir::new().unwrap();
@@ -4340,6 +4141,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_keep_both_never_follows_a_planted_sibling_symlink() {
         let td = TempDir::new().unwrap();
@@ -4377,6 +4179,7 @@ mod tests {
         assert!(!displaced.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_never_follows_a_symlinked_root_or_ancestor() {
         let td = TempDir::new().unwrap();
@@ -4420,6 +4223,7 @@ mod tests {
         assert!(files(&root).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_rejects_a_non_regular_source() {
         let td = TempDir::new().unwrap();
@@ -4441,6 +4245,7 @@ mod tests {
         assert!(files(&root).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_gives_the_written_file_a_normal_mode() {
         let td = TempDir::new().unwrap();
@@ -4472,6 +4277,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_state_writes_a_missing_file_with_parents_and_its_exec_bit() {
         let td = TempDir::new().unwrap();
@@ -4519,6 +4325,7 @@ mod tests {
         assert!(!displaced.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_state_replace_trashes_the_live_file_first_then_overwrites() {
         let td = TempDir::new().unwrap();
@@ -4563,6 +4370,7 @@ mod tests {
         assert!(!displaced.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn restore_state_refuses_unsafe_rels_protected_names_and_symlinked_ancestors() {
         let td = TempDir::new().unwrap();

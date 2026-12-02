@@ -10,13 +10,11 @@
 //! state alongside the result.
 
 use std::collections::HashSet;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
-use std::os::raw::c_char as libc_c_char;
-use std::os::unix::ffi::OsStrExt;
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
@@ -36,6 +34,7 @@ use crate::engine::{
 };
 use crate::git;
 use crate::mirror;
+use crate::nofollow::{is_unsafe_open, open_child, open_dir_nofollow, read_dir_fd, O_NOFOLLOW};
 use crate::project;
 use crate::repo;
 use crate::trash::{self, TrashProject};
@@ -2430,7 +2429,7 @@ fn list_children_in(
 }
 
 fn child_kind(dir: &File, name: &OsStr) -> Option<String> {
-    let file = openat_child(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW).ok()?;
+    let file = open_child(dir, name, false).ok()?;
     let md = file.metadata().ok()?;
     if md.is_dir() {
         Some("directory".into())
@@ -2439,139 +2438,6 @@ fn child_kind(dir: &File, name: &OsStr) -> Option<String> {
     } else {
         None
     }
-}
-
-// Darwin / Linux open(2) flags. Same values as mirror.rs — Mac-only product.
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "macos")]
-const O_DIRECTORY: i32 = 0x0010_0000;
-#[cfg(target_os = "macos")]
-const O_CLOEXEC: i32 = 0x0100_0000;
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(target_os = "linux")]
-const O_DIRECTORY: i32 = 0x10000;
-#[cfg(target_os = "linux")]
-const O_CLOEXEC: i32 = 0o2000000;
-const O_RDONLY: i32 = 0;
-
-#[cfg(target_os = "macos")]
-const ELOOP: i32 = 62;
-#[cfg(target_os = "linux")]
-const ELOOP: i32 = 40;
-const ENOTDIR: i32 = 20;
-
-extern "C" {
-    fn openat(dirfd: i32, pathname: *const libc_c_char, flags: i32) -> i32;
-}
-
-#[cfg(target_os = "macos")]
-enum DIR {}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct Dirent {
-    d_ino: u64,
-    d_seekoff: u64,
-    d_reclen: u16,
-    d_namlen: u16,
-    d_type: u8,
-    d_name: [i8; 1024],
-}
-
-// `mirror` declares the same libc functions with its own opaque `DIR`.
-// The two wrappers never exchange pointers; the layouts match.
-#[cfg(target_os = "macos")]
-#[allow(clashing_extern_declarations)]
-extern "C" {
-    fn close(fd: i32) -> i32;
-    fn fdopendir(fd: i32) -> *mut DIR;
-    fn readdir(dirp: *mut DIR) -> *mut Dirent;
-    fn closedir(dirp: *mut DIR) -> i32;
-}
-
-fn is_unsafe_open(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(ELOOP) | Some(ENOTDIR)) || e.kind() == ErrorKind::InvalidInput
-}
-
-fn open_root_dir(root: &Path) -> io::Result<File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    opts.open(root)
-}
-
-fn openat_child(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
-    let c_name = CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path component contains NUL"))?;
-    let fd = unsafe { openat(parent.as_raw_fd(), c_name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-fn open_chain(root: &Path, rel: &Path) -> io::Result<File> {
-    let mut fd = open_root_dir(root)?;
-    for component in rel.components() {
-        let name = match component {
-            Component::Normal(n) => n,
-            _ => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "path is not a plain relative path",
-                ))
-            }
-        };
-        fd = openat_child(&fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)?;
-    }
-    Ok(fd)
-}
-
-fn open_dir_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
-    if rel.as_os_str().is_empty() {
-        open_root_dir(root)
-    } else {
-        open_chain(root, rel)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn read_dir_fd(dir: File) -> io::Result<Vec<OsString>> {
-    let raw = dir.into_raw_fd();
-    let dirp = unsafe { fdopendir(raw) };
-    if dirp.is_null() {
-        let err = io::Error::last_os_error();
-        unsafe { close(raw) };
-        return Err(err);
-    }
-    let mut names = Vec::new();
-    loop {
-        let ent = unsafe { readdir(dirp) };
-        if ent.is_null() {
-            break;
-        }
-        let namlen = unsafe { (*ent).d_namlen as usize };
-        let bytes =
-            unsafe { std::slice::from_raw_parts((*ent).d_name.as_ptr().cast::<u8>(), namlen) };
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        names.push(OsStr::from_bytes(bytes).to_os_string());
-    }
-    unsafe { closedir(dirp) };
-    Ok(names)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read_dir_fd(dir: File) -> io::Result<Vec<OsString>> {
-    let listing = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
-    let mut names = Vec::new();
-    for entry in listing {
-        names.push(entry?.file_name());
-    }
-    Ok(names)
 }
 
 #[cfg(test)]
@@ -2590,7 +2456,7 @@ fn listing_replace_hook(path: &Path) {
     let _ = path;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn with_listing_replace<T>(hook: impl Fn(&Path) + 'static, f: impl FnOnce() -> T) -> T {
     LISTING_REPLACE_AT.with(|c| *c.borrow_mut() = Some(Box::new(hook)));
     let out = f();
@@ -2781,6 +2647,7 @@ fn preview_bytes(len: u64, bytes: Option<Vec<u8>>) -> FileContent {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use std::sync::Arc;
@@ -2839,6 +2706,7 @@ mod tests {
         assert_eq!(cloud_folder_target(provider.path()), provider.path());
     }
 
+    #[cfg(unix)]
     fn dir_root(path: PathBuf) -> config::Root {
         config::Root {
             slug: "test".into(),
@@ -2893,6 +2761,7 @@ mod tests {
         write(fx, rel, &vec![b'x'; n]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_in_root_rejects_paths_escaping_the_root() {
         let tmp = TempDir::new().unwrap();
@@ -3226,6 +3095,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn entry_picker_cannot_list_above_root_or_follow_symlinks() {
         let fx = fixture();
