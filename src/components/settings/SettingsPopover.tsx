@@ -719,7 +719,7 @@ export function SettingsSync({
 }
 
 export function SettingsGeneral() {
-  const { locked } = useRoots();
+  const { busy, locked, loadingRoots, seeding, startTour } = useRoots();
   const [loginOn, setLoginOn] = useState(false);
   const [theme, setTheme] = useTheme();
   const [home, setHome] = useState<string | null>(null);
@@ -856,6 +856,35 @@ export function SettingsGeneral() {
             <FolderOpen className="size-4" aria-hidden />
           </TooltipTrigger>
           <TooltipContent>Go to deleted and replaced files</TooltipContent>
+        </Tooltip>
+      </div>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-col">
+          <span className="text-sm">Tour</span>
+          <span className="text-xs text-muted-foreground">
+            A short walk through the window, with a demo project.
+          </span>
+        </div>
+        <Tooltip>
+          <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              aria-label="Show the tour again"
+              disabled={
+                busy ||
+                locked ||
+                loadingRoots ||
+                seeding.length > 0 ||
+                !startTour
+              }
+              onClick={() => startTour?.()}
+            >
+              Show the tour again
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Show the tour again</TooltipContent>
         </Tooltip>
       </div>
     </div>

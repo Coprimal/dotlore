@@ -236,7 +236,10 @@ export function Footer() {
   }
 
   return (
-    <footer className="flex h-11 items-center gap-4 border-t border-border px-3 text-[0.8rem] text-muted-foreground">
+    <footer
+      data-tour="footer"
+      className="flex h-11 items-center gap-4 border-t border-border px-3 text-[0.8rem] text-muted-foreground"
+    >
       <div
         className="flex min-w-0 flex-1 items-center gap-2.5"
         aria-busy={busy || loadingRoots || taskLabel !== null || status.glyph === "spin"}

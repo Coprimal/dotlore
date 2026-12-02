@@ -97,6 +97,11 @@ export type RootsContextValue = RootsState & {
   refreshRoots: () => Promise<void>;
   /** Register `path` without locking the rest of the window. */
   addProject: (path: string, slug: string) => Promise<void>;
+  /**
+   * Show the guided tour over a demo window; false when refused (a listing
+   * or project add still runs). App's, absent in fixtures.
+   */
+  startTour?: () => boolean;
   inflight: number;
   busy: boolean;
   /** A write is in flight: the global lock, or a background footer task. */

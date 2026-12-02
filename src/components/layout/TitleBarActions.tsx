@@ -98,7 +98,9 @@ export function TitleBarActions() {
         <ScrollText aria-hidden />
       </LinkButton>
       <ThemeToggle />
-      <SettingsPopover />
+      <span data-tour="settings" className="inline-flex">
+        <SettingsPopover />
+      </span>
     </div>
   );
 }

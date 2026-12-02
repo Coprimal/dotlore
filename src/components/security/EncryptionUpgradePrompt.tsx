@@ -15,6 +15,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { isDemoMode, onDemoModeEnd } from "@/lib/demo";
 import {
   encryptionStatus,
   listenSession,
@@ -171,15 +172,25 @@ export function EncryptionUpgradePrompt({
     setShown(next);
   }, []);
 
-  /** Secret files exist; cached until a root's `rev` changes or a task ends. */
+  /**
+   * Secret files exist; cached until a root's `rev` changes, a task ends or
+   * the tour ends. A load that met demo mode is never cached.
+   */
   const hasSecret = useCallback((): Promise<boolean> => {
     const key = `${revKeyRef.current}#${taskSeqRef.current}`;
     const cached = secretRef.current;
     if (cached?.key === key) return cached.value;
+    const forget = () => {
+      if (secretRef.current?.key === key) secretRef.current = null;
+    };
+    const demoAtStart = isDemoMode();
     const value = loadSensitiveFiles().then(
-      (projects) => projects.length > 0,
+      (projects) => {
+        if (demoAtStart || isDemoMode()) forget();
+        return projects.length > 0;
+      },
       () => {
-        if (secretRef.current?.key === key) secretRef.current = null;
+        forget();
         return false;
       },
     );
@@ -192,6 +203,8 @@ export function EncryptionUpgradePrompt({
       const gen = ++genRef.current;
       // Its own Confirm is in flight: hold everything until it settles.
       if (confirmingRef.current) return;
+      // The tour: its reads are demo answers. It re-runs when the tour ends.
+      if (isDemoMode()) return;
       let status: EncryptionStatus;
       let pending: boolean;
       try {
@@ -205,6 +218,7 @@ export function EncryptionUpgradePrompt({
         return;
       }
       if (gen !== genRef.current || confirmingRef.current) return;
+      if (isDemoMode()) return;
       const current = shownRef.current;
       const seen = seenEpochIds();
 
@@ -221,7 +235,7 @@ export function EncryptionUpgradePrompt({
         if (next === "none") return;
         // The costly input, only once everything else says `choice`.
         if (next === "choice" && !(await hasSecret())) return;
-        if (gen !== genRef.current || busyRef.current) return;
+        if (gen !== genRef.current || busyRef.current || isDemoMode()) return;
         show({ kind: next, status });
         return;
       }
@@ -299,6 +313,17 @@ export function EncryptionUpgradePrompt({
     }
     wasBusy.current = busy;
   }, [busy, evaluate]);
+
+  // The tour dropped status and session pushes: drop what may be stale or
+  // demo-made, and read again.
+  useEffect(
+    () =>
+      onDemoModeEnd(() => {
+        secretRef.current = null;
+        void evaluate();
+      }),
+    [evaluate],
+  );
 
   // `settings_merged` / `joining` change only on status pushes.
   useEffect(() => {

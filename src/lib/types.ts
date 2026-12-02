@@ -1,7 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-
 import { errorMessage } from "./errors";
+import { call, on, type UnlistenFn } from "./tauri-gate";
 
 /** Mirrors `engine::RootStatus` (`#[serde(tag = "kind", content = "detail")]`). */
 export type RootStatus =
@@ -317,7 +315,8 @@ export function undecided(status: EncryptionStatus): boolean {
  * `@/lib/ipc`, whose closed test mock factories would throw on a new export.
  */
 export function takeOpenUnlock(): Promise<boolean> {
-  return invoke("take_open_unlock");
+  // The tour (demo mode) answers false; the real flag is not consumed.
+  return call("take_open_unlock");
 }
 
 const unlockRequests = new Set<() => void>();
@@ -339,9 +338,11 @@ export function onUnlockRequest(listener: () => void): () => void {
   };
 }
 
-/** `dotlore://open-unlock`, from the tray's "Unlock…" row. */
+/**
+ * `dotlore://open-unlock`, from the tray's "Unlock…" row. A click during the
+ * tour is held until it ends (the tray sets no take-once flag while the
+ * window exists).
+ */
 export function listenOpenUnlock(handler: () => void): Promise<UnlistenFn> {
-  return listen("dotlore://open-unlock", () => {
-    handler();
-  });
+  return on("dotlore://open-unlock", () => handler(), { catchUp: true });
 }

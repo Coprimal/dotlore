@@ -1,7 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-
+import { isDemoRefusal } from "./demo";
 import { errorMessage } from "./errors";
+import { call, on, type UnlistenFn } from "./tauri-gate";
 import {
   isAlreadyDecided,
   isLockedError,
@@ -145,7 +144,7 @@ export function setBanner(message: string | null): void {
  * a failure: the view that met it offers Unlock instead.
  */
 export function reportError(message: string): void {
-  if (isLockedError(message)) return;
+  if (isLockedError(message) || isDemoRefusal(message)) return;
   const entry = { id: nextErrorId++, message, at: Date.now() };
   errorLog = [entry, ...errorLog].slice(0, ERROR_LOG_CAP);
   banner = message;
@@ -223,30 +222,30 @@ export async function runTask<T>(
 }
 
 export function listRoots(): Promise<RootRow[]> {
-  return invoke("list_roots");
+  return call("list_roots");
 }
 
 export function trackedFiles(slug: string): Promise<TrackedFile[]> {
-  return invoke("tracked_files", { slug });
+  return call("tracked_files", { slug });
 }
 
 export function readFile(slug: string, rel: string): Promise<FileContent> {
-  return invoke("read_file", { slug, rel });
+  return call("read_file", { slug, rel });
 }
 
 export function conflicts(slug: string): Promise<ConflictView[]> {
-  return invoke("conflicts", { slug });
+  return call("conflicts", { slug });
 }
 
 export function openResolution(
   slug: string,
   rel: string,
 ): Promise<ResolutionDto> {
-  return invoke("open_resolution", { slug, rel });
+  return call("open_resolution", { slug, rel });
 }
 
 export function closeResolution(slug: string, rel: string): Promise<void> {
-  return invoke("close_resolution", { slug, rel });
+  return call("close_resolution", { slug, rel });
 }
 
 export function resolveConflict(
@@ -256,7 +255,7 @@ export function resolveConflict(
   content: string,
 ): Promise<ResolveResultDto | typeof BLOCKED> {
   return runTask(`Resolving ${rel}…`, () =>
-    invoke<ResolveResultDto>("resolve_conflict", {
+    call<ResolveResultDto>("resolve_conflict", {
       slug,
       rel,
       discardSiblings,
@@ -273,7 +272,7 @@ export function resolveBinary(
   sibling?: string | null,
 ): Promise<ResolveResultDto | typeof BLOCKED> {
   return runTask(`Resolving ${rel}…`, () =>
-    invoke<ResolveResultDto>("resolve_binary", {
+    call<ResolveResultDto>("resolve_binary", {
       slug,
       rel,
       keep,
@@ -283,35 +282,35 @@ export function resolveBinary(
 }
 
 export function providerDir(): Promise<string | null> {
-  return invoke("provider_dir");
+  return call("provider_dir");
 }
 
 /** Whether the provider has uploaded this device's cloud files. */
 export function cloudUpload(): Promise<UploadState> {
-  return invoke("cloud_upload");
+  return call("cloud_upload");
 }
 
 /** The provider's `dotlore` folder, or the provider before the first publish. */
 export function openCloudFolder(): Promise<void> {
-  return invoke("open_cloud_folder");
+  return call("open_cloud_folder");
 }
 
 /** The state dir this app runs on (`DOTLORE_HOME`). */
 export function appHome(): Promise<string> {
-  return invoke("app_home");
+  return call("app_home");
 }
 
 export function openAppHome(): Promise<void> {
-  return invoke("open_app_home");
+  return call("open_app_home");
 }
 
 /** Open the local trash: every file sync deleted or overwrote, by day. */
 export function openTrash(): Promise<void> {
-  return invoke("open_trash");
+  return call("open_trash");
 }
 
 export function listTrash(): Promise<TrashProject[]> {
-  return invoke("list_trash");
+  return call("list_trash");
 }
 
 export function readTrashFile(
@@ -320,7 +319,7 @@ export function readTrashFile(
   pass: string,
   rel: string,
 ): Promise<FileContent> {
-  return invoke("read_trash_file", { slug, day, pass, rel });
+  return call("read_trash_file", { slug, day, pass, rel });
 }
 
 /** Restore one file, or the whole pass when `rel` is null. */
@@ -332,18 +331,18 @@ export function restoreTrash(
   choice: RestoreChoice,
 ): Promise<RestoreResult | typeof BLOCKED> {
   return runTask("Restoring…", () =>
-    invoke<RestoreResult>("restore_trash", { slug, day, pass, rel, choice }),
+    call<RestoreResult>("restore_trash", { slug, day, pass, rel, choice }),
   );
 }
 
 /** One file's versions in the local staging history, newest first. */
 export function fileHistory(slug: string, rel: string): Promise<HistoryVersion[]> {
-  return invoke("file_history", { slug, rel });
+  return call("file_history", { slug, rel });
 }
 
 /** Tracked files absent from the project, with the version that deleted each. */
 export function deletedFiles(slug: string): Promise<DeletedFile[]> {
-  return invoke("deleted_files", { slug });
+  return call("deleted_files", { slug });
 }
 
 export function readHistoryFile(
@@ -351,7 +350,7 @@ export function readHistoryFile(
   rel: string,
   commit: string,
 ): Promise<FileContent> {
-  return invoke("read_history_file", { slug, rel, commit });
+  return call("read_history_file", { slug, rel, commit });
 }
 
 /** Restore one file as it was at `commit`. */
@@ -362,7 +361,7 @@ export function restoreHistory(
   choice: RestoreChoice,
 ): Promise<RestoreResult | typeof BLOCKED> {
   return runTask("Restoring…", () =>
-    invoke<RestoreResult>("restore_history", { slug, rel, commit, choice }),
+    call<RestoreResult>("restore_history", { slug, rel, commit, choice }),
   );
 }
 
@@ -374,29 +373,29 @@ export function deleteTrash(
   rel: string | null,
 ): Promise<void | typeof BLOCKED> {
   return runTask("Deleting…", () =>
-    invoke<void>("delete_trash", { slug, day, pass, rel }),
+    call<void>("delete_trash", { slug, day, pass, rel }),
   );
 }
 
 export function emptyTrash(): Promise<void | typeof BLOCKED> {
-  return runTask("Emptying trash…", () => invoke<void>("empty_trash"));
+  return runTask("Emptying trash…", () => call<void>("empty_trash"));
 }
 
 /** Delete every dated trash pass before `before` (`YYYY-MM-DD`); resolves to a count. */
 export function deleteTrashOlderThan(before: string): Promise<number | typeof BLOCKED> {
   return runTask("Deleting…", () =>
-    invoke<number>("delete_trash_older_than", { before }),
+    call<number>("delete_trash_older_than", { before }),
   );
 }
 
 export function gitMissing(): Promise<boolean> {
-  return invoke("git_missing");
+  return call("git_missing");
 }
 
 export function syncNow(): Promise<void> {
   syncing += 1;
   emit();
-  return run(() => invoke<void>("sync_now")).finally(() => {
+  return run(() => call<void>("sync_now")).finally(() => {
     syncing = Math.max(0, syncing - 1);
     emit();
   });
@@ -404,7 +403,7 @@ export function syncNow(): Promise<void> {
 
 export function setProvider(dir: string): Promise<void | typeof BLOCKED> {
   return runTask("Switching cloud folder…", () =>
-    invoke<void>("set_provider", { dir }),
+    call<void>("set_provider", { dir }),
   );
 }
 
@@ -413,31 +412,31 @@ export function setProvider(dir: string): Promise<void | typeof BLOCKED> {
  * shows its own seeding state while pattern files are copied.
  */
 export function addRoot(path: string, slug?: string): Promise<string> {
-  return invoke("add_root", { path, slug: slug ?? null });
+  return call("add_root", { path, slug: slug ?? null });
 }
 
 export function importInstalledAgents(): Promise<ImportAgentsDto | typeof BLOCKED> {
   return runTask("Looking for agent folders…", () =>
-    invoke<ImportAgentsDto>("import_installed_agents"),
+    call<ImportAgentsDto>("import_installed_agents"),
   );
 }
 
 export function linkRoot(slug: string, path: string): Promise<void | typeof BLOCKED> {
   return runTask(`Linking ${slug}…`, () =>
-    invoke<void>("link_root", { slug, path }),
+    call<void>("link_root", { slug, path }),
   );
 }
 
 export function removeRoot(slug: string): Promise<void | typeof BLOCKED> {
   return runTask(`Unlinking ${slug}…`, () =>
-    invoke<void>("remove_root", { slug }),
+    call<void>("remove_root", { slug }),
   );
 }
 
 /** Remove, then hide the project's cloud row on this Mac. */
 export function forgetRoot(slug: string): Promise<void | typeof BLOCKED> {
   return runTask(`Removing ${slug}…`, () =>
-    invoke<void>("forget_root", { slug }),
+    call<void>("forget_root", { slug }),
   );
 }
 
@@ -465,7 +464,7 @@ export function wipeCloudData({
   seen,
 }: WipeOptions): Promise<WipeReport | typeof BLOCKED> {
   return runTask(WIPE_LABEL, () =>
-    invoke<WipeReport>("wipe_cloud_data", {
+    call<WipeReport>("wipe_cloud_data", {
       encrypt,
       password: password ?? null,
       seen: seen ?? null,
@@ -474,26 +473,26 @@ export function wipeCloudData({
 }
 
 export function encryptionStatus(): Promise<EncryptionStatus> {
-  return invoke("encryption_status");
+  return call("encryption_status");
 }
 
 /** Rejects with the reason (e.g. a wrong password); the dialog shows it. */
 export function unlock(password: string): Promise<void> {
-  return invoke("unlock", { password });
+  return call("unlock", { password });
 }
 
 /** Forget the key now. */
 export function lock(): Promise<void> {
-  return invoke("lock");
+  return call("lock");
 }
 
 /** Rejects with the reason (e.g. a wrong old password); the dialog shows it. */
 export function changePassword(old: string, next: string): Promise<void> {
-  return invoke("change_password", { old, new: next });
+  return call("change_password", { old, new: next });
 }
 
 export function setLockPolicy(policy: LockPolicy): Promise<void> {
-  return run(() => invoke("set_lock_policy", { policy }));
+  return run(() => call("set_lock_policy", { policy }));
 }
 
 /**
@@ -505,49 +504,49 @@ export function setEncryptionChoice(
   seen?: WipeSeen | null,
 ): Promise<void> {
   return run(() =>
-    invoke("set_encryption_choice", { choice, seen: seen ?? null }),
+    call("set_encryption_choice", { choice, seen: seen ?? null }),
   );
 }
 
 export function dismissEncryptionNotice(): Promise<void> {
-  return run(() => invoke("dismiss_encryption_notice"));
+  return run(() => call("dismiss_encryption_notice"));
 }
 
 export function onboardingState(): Promise<OnboardingState> {
-  return invoke("onboarding_state");
+  return call("onboarding_state");
 }
 
 /** Rejects with the reason; the onboarding step shows it. */
 export function finishOnboarding(): Promise<void> {
-  return invoke("finish_onboarding");
+  return call("finish_onboarding");
 }
 
 export function recoverRoot(slug: string): Promise<void | typeof BLOCKED> {
   return runTask(`Rebuilding ${slug}…`, () =>
-    invoke<void>("recover_root", { slug }),
+    call<void>("recover_root", { slug }),
   );
 }
 
 export function listLinkable(): Promise<LinkableRow[]> {
-  return invoke("list_linkable");
+  return call("list_linkable");
 }
 
 export function listEntries(slug: string): Promise<EntryView[]> {
-  return invoke("list_entries", { slug });
+  return call("list_entries", { slug });
 }
 
 export function listEntryChildren(
   slug: string,
   rel: string,
 ): Promise<PickerRow[]> {
-  return invoke("list_entry_children", { slug, rel });
+  return call("list_entry_children", { slug, rel });
 }
 
 export function inspectEntry(
   slug: string,
   rel: string,
 ): Promise<InspectedEntryDto> {
-  return invoke("inspect_entry", { slug, rel });
+  return call("inspect_entry", { slug, rel });
 }
 
 export function trackEntry(
@@ -556,7 +555,7 @@ export function trackEntry(
   options: { confirmedFolderBytes?: number | null; confirmedSensitive?: boolean } = {},
 ): Promise<TrackResultDto> {
   return run(() =>
-    invoke("track_entry", {
+    call("track_entry", {
       slug,
       rel,
       confirmedFolderBytes: options.confirmedFolderBytes ?? null,
@@ -570,7 +569,7 @@ export function untrackEntry(
   rel: string,
 ): Promise<EntryView[] | typeof BLOCKED> {
   return runTask(`Untracking ${rel}…`, () =>
-    invoke<EntryView[]>("untrack_entry", { slug, rel }),
+    call<EntryView[]>("untrack_entry", { slug, rel }),
   );
 }
 
@@ -640,14 +639,14 @@ export async function applyTrackBatch(
       setTaskLabel(`${verb} ${op.rel}…${progress}`);
       try {
         if (op.action === "untrack") {
-          await invoke("untrack_entry", { slug, rel: op.rel });
+          await call("untrack_entry", { slug, rel: op.rel });
           continue;
         }
         let confirmedFolderBytes = op.confirmedFolderBytes ?? null;
         let confirmedSensitive = confirmedOps.has(op);
         let confirmedFolder = false;
         for (;;) {
-          const result = await invoke<TrackResultDto>("track_entry", {
+          const result = await call<TrackResultDto>("track_entry", {
             slug,
             rel: op.rel,
             confirmedFolderBytes,
@@ -722,28 +721,28 @@ export async function applyTrackBatch(
 }
 
 export function defaultPatterns(): Promise<string[]> {
-  return invoke("default_patterns");
+  return call("default_patterns");
 }
 
 export function setDefaultPatterns(patterns: string[]): Promise<void> {
-  return run(() => invoke("set_default_patterns", { patterns }));
+  return run(() => call("set_default_patterns", { patterns }));
 }
 
 export function defaultIgnore(): Promise<string> {
-  return invoke("default_ignore");
+  return call("default_ignore");
 }
 
 export function setDefaultIgnore(ignore: string): Promise<void> {
-  return run(() => invoke("set_default_ignore", { ignore }));
+  return run(() => call("set_default_ignore", { ignore }));
 }
 
 /** Untrack never-list matches in every current root; files stay on disk. */
 export function applyDefaultIgnore(): Promise<void | typeof BLOCKED> {
-  return runTask("Applying never-list…", () => invoke<void>("apply_default_ignore"));
+  return runTask("Applying never-list…", () => call<void>("apply_default_ignore"));
 }
 
 export function projectIgnore(slug: string): Promise<string> {
-  return invoke("project_ignore", { slug });
+  return call("project_ignore", { slug });
 }
 
 /** Save one project's own ignore list and untrack its matches; files stay on disk. */
@@ -752,14 +751,14 @@ export function setProjectIgnore(
   ignore: string,
 ): Promise<void | typeof BLOCKED> {
   return runTask("Applying ignore list…", () =>
-    invoke<void>("set_project_ignore", { slug, ignore }),
+    call<void>("set_project_ignore", { slug, ignore }),
   );
 }
 
 /** Track new pattern matches in every current root. */
 export function applyDefaultPatterns(): Promise<void | typeof BLOCKED> {
   return runTask("Applying patterns…", () =>
-    invoke<void>("apply_default_patterns"),
+    call<void>("apply_default_patterns"),
   );
 }
 
@@ -770,102 +769,96 @@ export type PatternCatalog = {
 };
 
 export function patternCatalogs(): Promise<PatternCatalog[]> {
-  return invoke("pattern_catalogs");
+  return call("pattern_catalogs");
 }
 
 export function setPatternCatalog(
   catalog: string,
   patterns: string[],
 ): Promise<void> {
-  return run(() => invoke("set_pattern_catalog", { catalog, patterns }));
+  return run(() => call("set_pattern_catalog", { catalog, patterns }));
 }
 
 export function sensitivePatterns(): Promise<string[]> {
-  return invoke("sensitive_patterns");
+  return call("sensitive_patterns");
 }
 
 export function setSensitivePatterns(patterns: string[]): Promise<void> {
-  return run(() => invoke("set_sensitive_patterns", { patterns }));
+  return run(() => call("set_sensitive_patterns", { patterns }));
 }
 
 export function deviceName(): Promise<string> {
-  return invoke("device_name");
+  return call("device_name");
 }
 
 /** Resolves to the name as stored, after the backend's own cleaning. */
 export function setDeviceName(name: string): Promise<string> {
-  return run(() => invoke("set_device_name", { name }));
+  return run(() => call("set_device_name", { name }));
 }
 
 export function listDevices(): Promise<DeviceRow[]> {
-  return invoke("list_devices");
+  return call("list_devices");
 }
 
 export function maxFileMb(): Promise<number> {
-  return invoke("max_file_mb");
+  return call("max_file_mb");
 }
 
 export function setMaxFileMb(mb: number): Promise<void> {
-  return run(() => invoke("set_max_file_mb", { mb }));
+  return run(() => call("set_max_file_mb", { mb }));
 }
 
 export function maxSeedFolderMb(): Promise<number> {
-  return invoke("max_seed_folder_mb");
+  return call("max_seed_folder_mb");
 }
 
 export function setMaxSeedFolderMb(mb: number): Promise<void> {
-  return run(() => invoke("set_max_seed_folder_mb", { mb }));
+  return run(() => call("set_max_seed_folder_mb", { mb }));
 }
 
 export function trashMaxMb(): Promise<number> {
-  return invoke("trash_max_mb");
+  return call("trash_max_mb");
 }
 
 /** Rejected below 100 MB by the backend. */
 export function setTrashMaxMb(mb: number): Promise<void> {
-  return run(() => invoke("set_trash_max_mb", { mb }));
+  return run(() => call("set_trash_max_mb", { mb }));
 }
 
 export function icloudDir(): Promise<string> {
-  return invoke("icloud_dir");
+  return call("icloud_dir");
 }
 
 export function listCloudMounts(): Promise<string[]> {
-  return invoke("list_cloud_mounts");
+  return call("list_cloud_mounts");
 }
 
 export function loginItemEnabled(): Promise<boolean> {
-  return invoke("login_item_enabled");
+  return call("login_item_enabled");
 }
 
 export function setLoginItem(on: boolean): Promise<void> {
-  return run(() => invoke("set_login_item", { on }));
+  return run(() => call("set_login_item", { on }));
 }
 
 export function listenStatus(
   handler: (payload: StatusPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<StatusPayload>("dotlore://status", (event) => {
-    handler(event.payload);
-  });
+  return on<StatusPayload>("dotlore://status", handler);
 }
 
 /** `dotlore://session`: encryption on/off, lock state and the notice. */
 export function listenSession(
   handler: (payload: SessionPayload) => void,
 ): Promise<UnlistenFn> {
-  return listen<SessionPayload>("dotlore://session", (event) => {
-    handler(event.payload);
-  });
+  return on<SessionPayload>("dotlore://session", handler);
 }
 
 /** `dotlore://cycle`: true while a daemon cycle runs, false once it reported. */
 export function listenCycle(
   handler: (running: boolean) => void,
 ): Promise<UnlistenFn> {
-  return listen<boolean>("dotlore://cycle", (event) => {
-    handler(event.payload);
-  });
+  return on<boolean>("dotlore://cycle", handler);
 }
 
 /** `dotlore://update-progress`, from `updater.rs`. */
@@ -876,38 +869,32 @@ export type UpdateProgress =
 
 /** The version the last update check found, or null. */
 export function updateAvailable(): Promise<string | null> {
-  return invoke("update_available");
+  return call("update_available");
 }
 
 /** Open the native install prompt for the update already found. */
 export function promptUpdate(): Promise<void> {
-  return invoke("prompt_update");
+  return call("prompt_update");
 }
 
 export function listenUpdate(
   handler: (version: string | null) => void,
 ): Promise<UnlistenFn> {
-  return listen<string | null>("dotlore://update", (event) => {
-    handler(event.payload);
-  });
+  return on<string | null>("dotlore://update", handler);
 }
 
 export function listenUpdateProgress(
   handler: (progress: UpdateProgress) => void,
 ): Promise<UnlistenFn> {
-  return listen<UpdateProgress>("dotlore://update-progress", (event) => {
-    handler(event.payload);
-  });
+  return on<UpdateProgress>("dotlore://update-progress", handler);
 }
 
 /** True once when the tray's Settings row built this window. */
 export function takeOpenSettings(): Promise<boolean> {
-  return invoke("take_open_settings");
+  return call("take_open_settings");
 }
 
 /** `dotlore://open-settings`, from the tray's Settings row. */
 export function listenOpenSettings(handler: () => void): Promise<UnlistenFn> {
-  return listen("dotlore://open-settings", () => {
-    handler();
-  });
+  return on("dotlore://open-settings", () => handler());
 }

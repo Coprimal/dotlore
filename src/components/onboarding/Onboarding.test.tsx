@@ -17,6 +17,7 @@ import type { EncryptionStatus } from "@/lib/types";
 import {
   canFinishNonChoice,
   confirmShown,
+  nextStep,
   Onboarding,
   onboardingStep,
   runFinish,
@@ -28,6 +29,12 @@ import {
 //   (what a relaunch finds stored), `status: OnboardingState` (`{ pending }`).
 //   Returns a step id: "cloud-folder" | "encryption" | "done". Steps that store
 //   nothing (Phase 8's tour) are never returned, so a relaunch skips them.
+// - Phase 8 (task 8.4): `nextStep(id)` (today private) is exported and walks
+//   the STEPS order "cloud-folder" -> "tour" -> "encryption"; `OnboardingStepId`
+//   gains "tour". The tour step does not call `next` when the tour ends:
+//   Finish and Skip tour both end App's tour, `Onboarding` mounts again, and
+//   `onboardingStep` (the tour stores nothing) returns "encryption". The step
+//   calls `next` only when no tour starts (no `startTour`, or App refuses).
 // - `runFinish({ confirm, finishOnboarding, importInstalledAgents })`:
 //   `confirm: () => Promise<ConfirmResult>` answers the encryption step
 //   (`{ open: false }` at once after EncryptionChoice's own `runConfirm`
@@ -149,6 +156,15 @@ describe("onboardingStep", () => {
     for (const [name, providerDir, pending, want] of rows) {
       expect(onboardingStep({ providerDir }, { pending }), name).toBe(want);
     }
+  });
+});
+
+describe("tour step", () => {
+  it("sits between the cloud folder and the encryption step, which Skip tour reaches", () => {
+    expect(nextStep("cloud-folder")).toBe("tour");
+    // A step skipped without a tour leaves through `next`; after Finish or
+    // Skip tour, `Onboarding` remounts and `onboardingStep` says "encryption".
+    expect(nextStep("tour")).toBe("encryption");
   });
 });
 

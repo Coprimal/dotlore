@@ -500,7 +500,10 @@ export function FileTree() {
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
-      <header className="flex h-row min-w-0 shrink-0 items-center gap-2 border-b border-border px-3">
+      <header
+        data-tour="project-header"
+        className="flex h-row min-w-0 shrink-0 items-center gap-2 border-b border-border px-3"
+      >
         <span className="min-w-0 flex-1 truncate text-foreground" title={root.name}>
           {root.name}
         </span>
@@ -565,7 +568,10 @@ export function FileTree() {
           }}
         />
       </div>
-      <div className="panel-scroll min-h-0 min-w-0 flex-1 overflow-auto">
+      <div
+        data-tour="file-tree"
+        className="panel-scroll min-h-0 min-w-0 flex-1 overflow-auto"
+      >
         <div className="flex flex-col gap-0.5 px-1.5 py-1">
         {filtering && visibleTree.length === 0 ? (
           <p className="px-2 py-1.5 text-sm text-muted-foreground">

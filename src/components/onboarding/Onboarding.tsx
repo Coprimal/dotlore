@@ -36,8 +36,8 @@ import {
   type OnboardingState,
 } from "@/lib/types";
 
-/** A step of the flow; Phase 8 adds the tour after `cloud-folder`. */
-export type OnboardingStepId = "cloud-folder" | "encryption";
+/** A step of the flow, in the order of `STEPS`. */
+export type OnboardingStepId = "cloud-folder" | "tour" | "encryption";
 
 /** What a relaunch finds stored. */
 export type StoredOnboarding = { providerDir: string | null };
@@ -156,9 +156,10 @@ type OnboardingStepDef = {
   render: (context: StepContext) => ReactNode;
 };
 
-/** In order; Phase 8 inserts its tour entry right after `cloud-folder`. */
+/** In order. */
 const STEPS: readonly OnboardingStepDef[] = [
   { id: "cloud-folder", render: () => <ProviderSetup /> },
+  { id: "tour", render: ({ next }) => <TourStep next={next} /> },
   {
     id: "encryption",
     render: ({ initialStatus, importAgents, onFinished }) => (
@@ -171,14 +172,14 @@ const STEPS: readonly OnboardingStepDef[] = [
   },
 ];
 
-function nextStep(id: OnboardingStepId): OnboardingStepId {
+export function nextStep(id: OnboardingStepId): OnboardingStepId {
   const index = STEPS.findIndex((step) => step.id === id);
   return STEPS[Math.min(index + 1, STEPS.length - 1)].id;
 }
 
 /**
  * The new-install flow, shown by App while `onboarding_state` is pending:
- * cloud folder, then the encryption step, then `finish_onboarding` and the
+ * cloud folder, the tour, the encryption step, then `finish_onboarding` and the
  * installed-agent import.
  */
 export function Onboarding({
@@ -309,6 +310,26 @@ function Placeholder() {
       </div>
     </div>
   );
+}
+
+/**
+ * Asks App to show the tour once `applyProvider`'s chain has settled. App
+ * then draws the demo window instead of this flow; when the tour ends, the
+ * flow mounts again and `onboardingStep` resumes it at the encryption step.
+ * Without App's `startTour` (a fixture), or when App refuses to start it,
+ * the step is skipped.
+ */
+function TourStep({ next }: { next: () => void }) {
+  const { loadingRoots, startTour } = useRoots();
+  const started = useRef(false);
+
+  useEffect(() => {
+    if (loadingRoots || started.current) return;
+    started.current = true;
+    if (!startTour?.()) next();
+  }, [loadingRoots, startTour, next]);
+
+  return <Placeholder />;
 }
 
 function EncryptionStep({

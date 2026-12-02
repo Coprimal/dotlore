@@ -27,6 +27,7 @@ import {
   Onboarding,
   shouldImportAgents,
 } from "@/components/onboarding/Onboarding";
+import { endTour, TourHost } from "@/components/onboarding/TourHost";
 import { EncryptionUpgradePrompt } from "@/components/security/EncryptionUpgradePrompt";
 import { UnlockDialog } from "@/components/security/UnlockDialog";
 import { Sidebar } from "@/components/sidebar/Sidebar";
@@ -39,6 +40,7 @@ import { Toaster } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useCloseGuard } from "@/lib/close-guard";
 import { uniqueConflictRels } from "@/lib/conflicts";
+import { isDemoMode } from "@/lib/demo";
 import { errorMessage } from "@/lib/errors";
 import {
   addRoot,
@@ -189,6 +191,26 @@ function MainColumn({
   return <div className="h-full min-h-0 overflow-hidden">{main}</div>;
 }
 
+const noop = () => {};
+
+/** The window `TourHost` draws: every column, whatever onboarding hides. */
+function TourWindow() {
+  const { view } = useRoots();
+  return (
+    <Shell
+      hideTree={view !== "root"}
+      sidebar={<Sidebar />}
+      tree={<FileTree />}
+      main={
+        <div className="h-full min-h-0 overflow-hidden">
+          <MainPanel />
+        </div>
+      }
+      footer={<Footer />}
+    />
+  );
+}
+
 export function App() {
   const [state, setState] = useState<RootsState>(() => ({
     ...emptyRootsState,
@@ -200,6 +222,16 @@ export function App() {
   /** Onboarding runs: the installed-agent import waits until it finishes. */
   const [onboardingPending, setOnboardingPending] = useState(false);
   const onboardingPendingRef = useRef(false);
+  /** The guided tour shows the demo window instead of the user's projects. */
+  const [tour, setTour] = useState(false);
+  const tourRef = useRef(false);
+  /** Bumped when a tour starts: a load begun before it is dropped. */
+  const tourSeqRef = useRef(0);
+  /**
+   * The tour runs, or its demo mode is still on: a read would get demo
+   * answers, so no load may write App's real roots state.
+   */
+  const inTour = useCallback(() => tourRef.current || isDemoMode(), []);
   const liveRef = useRef<RootRow[]>([]);
   const discoveryGen = useRef(0);
   const discoveryErrorRef = useRef<string | null>(null);
@@ -234,13 +266,24 @@ export function App() {
    * holding `rows` has merged.
    */
   const queueCounts = useCallback((rows: RootRow[]): Promise<void> => {
+    if (inTour()) return Promise.resolve();
     for (const row of rows) pendingCounts.current.set(row.slug, row);
     if (countsNext.current) return countsNext.current;
     const next = countsTail.current.then(async () => {
       countsNext.current = null;
       const batch = [...pendingCounts.current.values()];
       pendingCounts.current.clear();
+      // A tour met on the way: drop the batch (the refresh after the tour
+      // reloads every root) and let a later status push reload these.
+      const seq = tourSeqRef.current;
+      const dropped = () => {
+        if (!inTour() && seq === tourSeqRef.current) return false;
+        for (const row of batch) delete loadedAtRef.current[row.slug];
+        return true;
+      };
+      if (dropped()) return;
       const loaded = await loadTrackedCounts(batch);
+      if (dropped()) return;
       for (const [slug, stats] of Object.entries(loaded)) {
         // Let the next status push retry a failed load.
         if (stats === null) delete loadedAtRef.current[slug];
@@ -260,9 +303,12 @@ export function App() {
     countsNext.current = next;
     countsTail.current = next;
     return next;
-  }, []);
+  }, [inTour]);
 
   const refreshCombined = useCallback(async () => {
+    // The refresh after the tour reloads everything.
+    if (inTour()) return;
+    const seq = tourSeqRef.current;
     const generation = ++discoveryGen.current;
     const [local, cloud] = await Promise.all([
       listRoots().then(
@@ -281,6 +327,7 @@ export function App() {
       ),
     ]);
     if (generation !== discoveryGen.current) return;
+    if (inTour() || seq !== tourSeqRef.current) return;
 
     const applied = applyRootDiscovery({
       generation,
@@ -293,6 +340,7 @@ export function App() {
     const discovered = applied.roots;
     setState((current) => {
       if (generation !== discoveryGen.current) return current;
+      if (inTour() || seq !== tourSeqRef.current) return current;
       // `listRoots` rows carry no rev: keep the last one seen per slug.
       const revs = new Map(current.roots.map((row) => [row.slug, row.rev]));
       const withRevs = discovered.map((row) =>
@@ -330,7 +378,7 @@ export function App() {
       );
     });
     await queueCounts(discovered);
-  }, [queueCounts]);
+  }, [inTour, queueCounts]);
 
   useEffect(() => {
     let cancelled = false;
@@ -644,6 +692,50 @@ export function App() {
     setOnboardingPending(false);
   }, []);
 
+  /**
+   * Onboarding's tour step and Settings' replay. Not while a listing or a
+   * project add runs (demo mode would answer their reads); an open resolver
+   * is closed the normal way first. False when refused.
+   */
+  const startTour = useCallback((): boolean => {
+    const canStart = () =>
+      !tourRef.current &&
+      !stateRef.current.loadingRoots &&
+      seedingSlugs.current.size === 0;
+    if (!canStart()) return false;
+    guardLeave(() => {
+      if (!canStart()) return;
+      tourRef.current = true;
+      tourSeqRef.current += 1;
+      setState((current) => ({ ...current, resolvingRel: null }));
+      setTour(true);
+    });
+    return true;
+  }, [guardLeave]);
+
+  /** Finish, Skip tour, Esc or an error: `TourHost` unmounts, then the effect below runs. */
+  const finishTour = useCallback(() => {
+    setTour(false);
+  }, []);
+
+  // After the tour: `TourHost`'s unmount has turned demo mode off. Events
+  // were dropped meanwhile, so forget what the last ones said, then reload.
+  const tourShown = useRef(false);
+  useEffect(() => {
+    if (tour) {
+      tourShown.current = true;
+      return;
+    }
+    if (!tourShown.current) return;
+    tourShown.current = false;
+    liveRef.current = [];
+    setState((current) =>
+      current.cycling ? applyCycle(current, false) : current,
+    );
+    tourRef.current = false;
+    void endTour({ refresh: refreshCombined }).catch(() => {});
+  }, [tour, refreshCombined]);
+
   const value = useMemo(
     () => ({
       ...state,
@@ -665,6 +757,7 @@ export function App() {
       applyProvider,
       refreshRoots,
       addProject,
+      startTour,
       inflight: work.inflight,
       busy: work.inflight > 0,
       locked: work.inflight > 0 || work.taskLabel !== null,
@@ -691,6 +784,7 @@ export function App() {
       applyProvider,
       refreshRoots,
       addProject,
+      startTour,
       work,
     ],
   );
@@ -720,23 +814,32 @@ export function App() {
             />
             <Toaster>
               <NoticeToasts banner={work.banner} gitMissing={state.gitMissing} />
-              <Shell
-                hideTree={ready && (onboarding || state.view !== "root")}
-                sidebar={!ready ? <SidebarSkeleton /> : onboarding ? null : <Sidebar />}
-                tree={!ready ? <TreeSkeleton /> : <FileTree />}
-                main={
-                  !ready ? (
-                    <MainSkeleton />
-                  ) : (
-                    <MainColumn
-                      onboardingPending={onboardingPending}
-                      importAgents={importAgentsAfterOnboarding}
-                      onOnboardingFinished={finishOnboardingFlow}
-                    />
-                  )
-                }
-                footer={<Footer />}
-              />
+              {tour ? (
+                // The full window, with the demo project, under the tour.
+                <SidebarQueryProvider query="" setQuery={noop}>
+                  <TourHost onEnd={finishTour}>
+                    <TourWindow />
+                  </TourHost>
+                </SidebarQueryProvider>
+              ) : (
+                <Shell
+                  hideTree={ready && (onboarding || state.view !== "root")}
+                  sidebar={!ready ? <SidebarSkeleton /> : onboarding ? null : <Sidebar />}
+                  tree={!ready ? <TreeSkeleton /> : <FileTree />}
+                  main={
+                    !ready ? (
+                      <MainSkeleton />
+                    ) : (
+                      <MainColumn
+                        onboardingPending={onboardingPending}
+                        importAgents={importAgentsAfterOnboarding}
+                        onOnboardingFinished={finishOnboardingFlow}
+                      />
+                    )
+                  }
+                  footer={<Footer />}
+                />
+              )}
             </Toaster>
           </RootsContext.Provider>
         </SidebarQueryProvider>

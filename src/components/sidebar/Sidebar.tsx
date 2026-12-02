@@ -182,10 +182,13 @@ function AddSectionButton({
   label,
   onPick,
   disabled,
+  tour,
 }: {
   label: string;
   onPick: () => void;
   disabled?: boolean;
+  /** The guided tour's `data-tour` step id. */
+  tour?: string;
 }) {
   return (
     <Tooltip>
@@ -195,6 +198,7 @@ function AddSectionButton({
             variant="ghost"
             size="icon-xs"
             aria-label={label}
+            data-tour={tour}
             disabled={disabled}
             onClick={onPick}
           />
@@ -518,7 +522,7 @@ export function Sidebar() {
 
   return (
     <nav aria-label="Roots" className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center gap-2 px-3 pt-3 pb-2">
+      <div data-tour="search" className="flex items-center gap-2 px-3 pt-3 pb-2">
         <SearchBar value={query} onChange={setQuery} />
       </div>
       <div className="sidebar-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
@@ -539,6 +543,8 @@ export function Sidebar() {
           }
           onClick={showStarred}
         />
+        {(errors > 0 || conflicts > 0) && (
+        <div data-tour="attention" className="flex flex-col gap-0.5">
         {errors > 0 && (
           <SidebarItem
             label="Errors"
@@ -561,6 +567,9 @@ export function Sidebar() {
             onClick={showConflicts}
           />
         )}
+        </div>
+        )}
+        <div data-tour="sensitive" className="flex flex-col">
         <SidebarItem
           label="Sensitive"
           selected={view === "sensitive"}
@@ -569,6 +578,8 @@ export function Sidebar() {
           }
           onClick={() => showSensitive?.()}
         />
+        </div>
+        <div data-tour="trash" className="flex flex-col">
         <SidebarItem
           label="Trash"
           selected={view === "trash"}
@@ -577,6 +588,7 @@ export function Sidebar() {
           }
           onClick={showTrash}
         />
+        </div>
         <SidebarSection
           id="agents"
           title="Agents"
@@ -623,6 +635,7 @@ export function Sidebar() {
         >
           {agents.map((row) => renderRoot(row, `sidebar-root-${row.slug}`))}
         </SidebarSection>
+        <div data-tour="projects" className="flex flex-col">
         <SidebarSection
           id="projects"
           title="Projects"
@@ -641,6 +654,7 @@ export function Sidebar() {
               )}
               <AddSectionButton
                 label="Add project"
+                tour="add-project"
                 disabled={locked || loadingRoots}
                 onPick={() => void startAdd()}
               />
@@ -649,6 +663,7 @@ export function Sidebar() {
         >
           {projects.map((row) => renderRoot(row, `sidebar-root-${row.slug}`))}
         </SidebarSection>
+        </div>
         </div>
       </div>
       <AddRootDialog
