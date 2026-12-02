@@ -70,8 +70,8 @@ function SensitiveSkeleton() {
         ))}
       </div>
       <Centered>
-        {/* Two elements: `animate-spin` and `animate-in` both set `animation`. */}
-        <span aria-hidden className="inline-flex animate-in fade-in delay-150 fill-mode-both">
+        {/* Two elements: `animate-spin` and `appear-delayed` both set `animation`. */}
+        <span aria-hidden className="inline-flex appear-delayed">
           <Loader2 className="size-4 animate-spin text-muted-foreground" />
         </span>
       </Centered>

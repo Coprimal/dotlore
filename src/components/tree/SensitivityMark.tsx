@@ -10,18 +10,22 @@ export function sensitiveNameClass(
   return sensitivity === "secret" ? "text-status-sensitive" : undefined;
 }
 
+/** The mark's text, or null for a plain file. */
+export function sensitivityLabel(sensitivity: Sensitivity | null | undefined): string | null {
+  return sensitivity === "secret"
+    ? "Sensitive file — may contain secrets"
+    : sensitivity === "tokenHint"
+      ? "May contain API tokens"
+      : null;
+}
+
 /** Key or hint icon with a tooltip; renders nothing for a plain file. */
 export function SensitivityMark({
   sensitivity,
 }: {
   sensitivity: Sensitivity | null | undefined;
 }) {
-  const label =
-    sensitivity === "secret"
-      ? "Sensitive file — may contain secrets"
-      : sensitivity === "tokenHint"
-        ? "May contain API tokens"
-        : null;
+  const label = sensitivityLabel(sensitivity);
   if (!label) return null;
 
   return (

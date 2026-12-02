@@ -15,6 +15,7 @@ import {
   useEncryptionStatus,
 } from "@/components/settings/EncryptionSettings";
 import { SettingsSeedList } from "@/components/settings/SettingsSeedList";
+import { nextTab } from "@/components/settings/tab-keys";
 import {
   defaultEncrypt,
   WipeCloudDataAlert,
@@ -86,6 +87,8 @@ const SETTINGS_TABS = [
 ] as const;
 
 type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];
+
+const TAB_IDS: readonly SettingsTab[] = SETTINGS_TABS.map(({ id }) => id);
 
 export function ignoreToLines(text: string): string[] {
   return text.split("\n").filter((line) => line.length > 0);
@@ -928,6 +931,15 @@ export function SettingsPanel({
           role="tablist"
           aria-label="Settings sections"
           className="grid grid-cols-6 rounded-4xl border border-border p-0.5"
+          onKeyDown={(event) => {
+            const next = nextTab(TAB_IDS, tab, event.key);
+            if (!next) return;
+            event.preventDefault();
+            setTab(next);
+            event.currentTarget
+              .querySelector<HTMLElement>(`#settings-tab-${next}`)
+              ?.focus();
+          }}
         >
           {SETTINGS_TABS.map(({ id, label }) => (
             <Button
@@ -937,6 +949,7 @@ export function SettingsPanel({
               id={`settings-tab-${id}`}
               aria-controls={`settings-panel-${id}`}
               aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
               variant={tab === id ? "default" : "ghost"}
               size="xs"
               className="w-full"

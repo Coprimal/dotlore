@@ -79,6 +79,8 @@ export function SettingsSeedList({
                 <TooltipTrigger
                   render={
                     <span
+                      role="img"
+                      tabIndex={0}
                       className="inline-flex size-6 shrink-0 items-center justify-center text-muted-foreground"
                       aria-label={fixedLabel(line)}
                     />

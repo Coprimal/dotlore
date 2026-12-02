@@ -169,6 +169,49 @@ function Message({ children }: { children: ReactNode }) {
   );
 }
 
+const BAR = "h-3 rounded-2xl bg-muted motion-safe:animate-pulse";
+const PREVIEW_LINES = ["70%", "45%", "62%", "38%", "55%"];
+const ROW_WIDTHS = ["55%", "40%", "62%", "48%"];
+
+/** Text lines while the preview loads. */
+function PreviewLines() {
+  return (
+    <div className="flex min-w-0 flex-1 flex-col gap-2.5 px-6 py-4">
+      {PREVIEW_LINES.map((width, index) => (
+        <div key={index} aria-hidden className={BAR} style={{ width }} />
+      ))}
+    </div>
+  );
+}
+
+/** Two-line list rows, as in the loaded list. */
+function RowLines() {
+  return (
+    <div className="flex flex-col gap-0.5 p-2">
+      {ROW_WIDTHS.map((width, index) => (
+        <div key={index} className="flex flex-col gap-1.5 px-3 py-2.5">
+          <div aria-hidden className={BAR} style={{ width }} />
+          <div aria-hidden className={cn(BAR, "h-2.5 w-1/3")} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The loaded body's shape while it loads; shown only after ~150 ms. */
+function Skeleton({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label={label}
+      className="flex min-h-0 flex-1 appear-delayed"
+    >
+      {children}
+    </div>
+  );
+}
+
 function versionLabel(version: HistoryVersion, now: Date): string {
   const label = `${relativeTime(version.time, now)} · ${version.device_name}`;
   return version.deleted ? `${label} · Deleted` : label;
@@ -190,11 +233,9 @@ function Preview({
   if (error) return <Message>{error}</Message>;
   if (!content) {
     return (
-      <Centered>
-        <p role="status" className="text-muted-foreground">
-          Loading…
-        </p>
-      </Centered>
+      <Skeleton label="Loading version">
+        <PreviewLines />
+      </Skeleton>
     );
   }
   if (content.too_large) {
@@ -276,12 +317,24 @@ export function HistoryView({
             </TipButton>
           </div>
         </Centered>
+      ) : rel === null ? (
+        <Skeleton label="Loading deleted files">
+          <div className="min-w-0 flex-1">
+            <RowLines />
+          </div>
+        </Skeleton>
       ) : (
-        <Centered>
-          <p role="status" className="text-muted-foreground">
-            Loading…
-          </p>
-        </Centered>
+        <Skeleton label="Loading history">
+          <div className="w-72 shrink-0 border-r border-border">
+            <RowLines />
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex h-row shrink-0 items-center border-b border-border px-4">
+              <div aria-hidden className={cn(BAR, "w-48")} />
+            </div>
+            <PreviewLines />
+          </div>
+        </Skeleton>
       );
   } else if (list.length === 0) {
     body = (

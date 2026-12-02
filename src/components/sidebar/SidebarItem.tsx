@@ -45,6 +45,12 @@ type SidebarItemProps = {
   title?: string;
   selected?: boolean;
   statusKind?: RootStatus["kind"];
+  /** Tooltip and accessible name of the status dot. */
+  statusLabel?: string;
+  /** The row's key in the sidebar's roving tabindex (see `Sidebar`). */
+  rowKey?: string;
+  /** This row is the sidebar's one Tab stop. */
+  tabbable?: boolean;
   leading?: ReactNode;
   conflictCount?: number;
   /** A plain count badge, for nav rows. */
@@ -81,6 +87,9 @@ export function SidebarItem({
   title,
   selected = false,
   statusKind,
+  statusLabel,
+  rowKey,
+  tabbable = false,
   leading,
   conflictCount = 0,
   count = 0,
@@ -117,6 +126,9 @@ export function SidebarItem({
       <button
         type="button"
         title={title}
+        data-sidebar-row={rowKey}
+        tabIndex={rowKey === undefined ? undefined : tabbable ? 0 : -1}
+        aria-current={selected ? "true" : undefined}
         onClick={onClick}
         className={cn(
           "flex min-w-0 flex-1 items-center gap-2 text-left text-sidebar-foreground",
@@ -124,10 +136,7 @@ export function SidebarItem({
         )}
       >
         {statusKind ? (
-          <span
-            aria-hidden
-            className={cn("size-2.5 shrink-0 rounded-full", statusDotClass(statusKind))}
-          />
+          <StatusDot kind={statusKind} label={statusLabel ?? statusKind} />
         ) : (
           leading
         )}
@@ -275,6 +284,26 @@ export function SidebarItem({
         ) : null}
       </ContextMenuContent>
     </ContextMenu>
+  );
+}
+
+/** The dot with its text, so the status is not told by colour alone. */
+function StatusDot({ kind, label }: { kind: RootStatus["kind"]; label: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        // Empty title: the row's native path title does not show over the tooltip.
+        render={
+          <span role="img" className="inline-flex shrink-0" aria-label={label} title="" />
+        }
+      >
+        <span
+          aria-hidden
+          className={cn("size-2.5 shrink-0 rounded-full", statusDotClass(kind))}
+        />
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   );
 }
 

@@ -268,7 +268,7 @@ describe("HistoryView, one file", () => {
 
   it("empty, loading and error states", () => {
     expect(render({ versions: [] })).toContain("No earlier versions");
-    expect(render({ versions: null })).toContain("Loading");
+    expect(render({ versions: null })).toContain('aria-label="Loading history"');
     const failed = render({ versions: null, listError: "boom" });
     expect(failed).toContain("Could not read the history.");
     expect(failed).toContain("boom");
@@ -398,7 +398,7 @@ describe("HistoryPanel", () => {
         </RootsContext.Provider>
       </TooltipProvider>,
     );
-    expect(html).toContain("Loading");
+    expect(html).toContain('aria-label="Loading history"');
     expect(html).toContain('aria-label="Back"');
   });
 });

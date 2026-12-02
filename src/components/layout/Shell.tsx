@@ -1,13 +1,17 @@
-import { useCallback, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
 
 import { cn } from "@/lib/utils";
 
 import { useAppBodyRef } from "./app-body";
 import { TitleBar } from "./TitleBar";
+import { displayTreeWidth, SIDEBAR_W, TREE_MAX, TREE_MIN } from "./tree-width";
 
-const SIDEBAR_W = 240;
-const TREE_MIN = 180;
-const TREE_MAX = 480;
 const TREE_DEFAULT = 280;
 const TREE_WIDTH_KEY = "dotlore.treeWidth";
 
@@ -45,10 +49,20 @@ export function Shell({
   main,
   footer,
 }: ShellProps) {
+  // The stored preference; what is shown is clamped to the window, so a
+  // temporarily small window never overwrites it.
   const [treeWidth, setTreeWidth] = useState(readTreeWidth);
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
+  const shownTreeWidth = displayTreeWidth(treeWidth, windowWidth);
+
+  useEffect(() => {
+    const onWindowResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener("resize", onWindowResize);
+    return () => window.removeEventListener("resize", onWindowResize);
+  }, []);
 
   const onResize = useCallback((width: number) => {
-    const next = Math.min(TREE_MAX, Math.max(TREE_MIN, width));
+    const next = displayTreeWidth(width, window.innerWidth);
     setTreeWidth(next);
     writeTreeWidth(next);
   }, []);
@@ -58,7 +72,7 @@ export function Shell({
     ? "1fr"
     : hideTree
       ? `${SIDEBAR_W}px 1fr`
-      : `${SIDEBAR_W}px ${treeWidth}px 1fr`;
+      : `${SIDEBAR_W}px ${shownTreeWidth}px 1fr`;
   const appBodyRef = useAppBodyRef();
 
   return (
@@ -78,7 +92,7 @@ export function Shell({
             <section className="relative flex min-h-0 min-w-0 flex-col overflow-hidden bg-background">
               {tree}
               <ResizeHandle
-                width={treeWidth}
+                width={shownTreeWidth}
                 onResize={onResize}
               />
             </section>

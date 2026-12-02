@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { sensitivePatternFor, withSensitivePattern } from "./sensitive-pattern";
+import {
+  canUnmarkSensitive,
+  sensitivePatternFor,
+  withSensitivePattern,
+  withoutSensitivePattern,
+} from "./sensitive-pattern";
 
 describe("sensitivePatternFor", () => {
   it("anchors a plain rel at the root", () => {
@@ -38,5 +43,42 @@ describe("withSensitivePattern", () => {
   it("returns the same list when the pattern is already present", () => {
     const patterns = ["*.key", "  /a.json  "];
     expect(withSensitivePattern(patterns, "/a.json")).toBe(patterns);
+  });
+});
+
+describe("withoutSensitivePattern", () => {
+  it("removes only that line, never a builtin or an unrelated custom line", () => {
+    const patterns = ["*.key", "secrets*", "!secrets*.md", "*.md", "/notes/plan.md"];
+    expect(withoutSensitivePattern(patterns, "/notes/plan.md")).toEqual([
+      "*.key",
+      "secrets*",
+      "!secrets*.md",
+      "*.md",
+    ]);
+    expect(withoutSensitivePattern(patterns, "/other.md")).toBe(patterns);
+  });
+});
+
+describe("canUnmarkSensitive", () => {
+  const builtins = [".env", "*.key", "secrets*", "!secrets*.md"];
+
+  it("is eligible when the custom list holds the pattern Mark as sensitive made for the path", () => {
+    for (const rel of ["notes/plan.md", "secrets.md", "a b "]) {
+      expect(canUnmarkSensitive(rel, ["*.pem", sensitivePatternFor(rel)], builtins), rel).toBe(
+        true,
+      );
+    }
+  });
+
+  it("is not eligible when a builtin also matches the path, by name or by a parent folder", () => {
+    for (const rel of [".env", "certs/server.key", "secrets/plan.md"]) {
+      expect(canUnmarkSensitive(rel, [sensitivePatternFor(rel)], builtins), rel).toBe(false);
+    }
+  });
+
+  it("is not eligible when only an unrelated custom pattern matches", () => {
+    expect(canUnmarkSensitive("notes/plan.md", ["*.md", "/notes/", "/plan.md"], builtins)).toBe(
+      false,
+    );
   });
 });

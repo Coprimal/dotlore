@@ -161,10 +161,10 @@ export function FilePane({ rel, content, error, actions }: FilePaneProps) {
     body = <FileContentSkeleton />;
   } else if (content.too_large) {
     body = (
-      <Message>{`File too large to preview (${content.bytes_len} bytes)`}</Message>
+      <Message>{`File too large to preview (${formatBytes(content.bytes_len)})`}</Message>
     );
   } else if (content.binary) {
-    body = <Message>{`Binary file — ${content.bytes_len} bytes`}</Message>;
+    body = <Message>{`Binary file — ${formatBytes(content.bytes_len)}`}</Message>;
   } else if (content.text !== null) {
     body = <ReadOnlyEditor rel={rel} text={content.text} wrap={wrap} />;
   } else {

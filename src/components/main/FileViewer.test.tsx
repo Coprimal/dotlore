@@ -105,12 +105,17 @@ describe("FilePane", () => {
   });
 
   it("shows too-large and binary messages", () => {
-    const base = { text: null, binary: false, too_large: false, bytes_len: 42 };
+    const base = {
+      text: null,
+      binary: false,
+      too_large: false,
+      bytes_len: 70 * 1024 * 1024,
+    };
     expect(renderPane({ ...base, too_large: true })).toContain(
-      "File too large to preview (42 bytes)",
+      "File too large to preview (70.0 MB)",
     );
     expect(renderPane({ ...base, binary: true })).toContain(
-      "Binary file — 42 bytes",
+      "Binary file — 70.0 MB",
     );
   });
 

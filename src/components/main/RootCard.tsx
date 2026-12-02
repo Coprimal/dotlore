@@ -31,7 +31,7 @@ function statusDotClass(kind: RootStatus["kind"]): string {
   }
 }
 
-function statusAria(status: RootStatus): string {
+export function statusAria(status: RootStatus): string {
   switch (status.kind) {
     case "Synced":
       return "Synced";

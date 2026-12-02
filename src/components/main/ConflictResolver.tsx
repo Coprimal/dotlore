@@ -124,6 +124,45 @@ function BinaryCard({
   );
 }
 
+const SKELETON_LINES = ["72%", "48%", "64%", "30%", "56%"];
+
+/** The two panes while the conflict loads; shown only after ~150 ms. */
+function ResolverSkeleton() {
+  const bar = "h-3 rounded-2xl bg-muted motion-safe:animate-pulse";
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Loading conflict"
+      className="flex min-h-0 flex-1 flex-col appear-delayed"
+    >
+      <div className="grid shrink-0 grid-cols-2 border-b border-border">
+        <div className="flex h-8 items-center px-pad-x">
+          <div aria-hidden className={cn(bar, "w-20")} />
+        </div>
+        <div className="flex h-8 items-center border-l border-border px-pad-x">
+          <div aria-hidden className={cn(bar, "w-28")} />
+        </div>
+      </div>
+      <div className="grid min-h-0 flex-1 grid-cols-2">
+        {[0, 1].map((side) => (
+          <div
+            key={side}
+            className={cn(
+              "flex flex-col gap-2.5 px-pad-x py-3",
+              side === 1 && "border-l border-border",
+            )}
+          >
+            {SKELETON_LINES.map((width, index) => (
+              <div key={index} aria-hidden className={bar} style={{ width }} />
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function errorMessage(error: unknown): string {
   if (typeof error === "string" && error.length > 0) return error;
   if (error instanceof Error && error.message.length > 0) return error.message;
@@ -619,9 +658,7 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
           <p className="text-center text-muted-foreground">{error}</p>
         </div>
       ) : !dto ? (
-        <div className="flex min-h-0 flex-1 items-center justify-center px-6">
-          <p className="text-center text-muted-foreground">Loading…</p>
-        </div>
+        <ResolverSkeleton />
       ) : dto.binary ? (
         <div className="flex min-h-0 flex-1 items-center justify-center px-6">
           <div className="flex w-full max-w-lg gap-3">

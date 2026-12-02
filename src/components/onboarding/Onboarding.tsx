@@ -279,10 +279,10 @@ function StepCard({
 /** Its spinner fades in only after ~150 ms, so a fast read does not flash it. */
 function DelayedSpinner() {
   return (
-    // Two elements: `animate-spin` and `animate-in` both set `animation`.
+    // Two elements: `animate-spin` and `appear-delayed` both set `animation`.
     <span
       aria-hidden
-      className="inline-flex animate-in fade-in delay-150 fill-mode-both"
+      className="inline-flex appear-delayed"
     >
       <Loader2 className="size-4 animate-spin text-muted-foreground" />
     </span>

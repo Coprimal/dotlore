@@ -101,8 +101,38 @@ describe("TreeNode folder", () => {
     );
     expect(html).not.toContain("Expand cache");
     expect(html).not.toContain("Collapse cache");
-    expect(html).toContain("cache");
-    expect(html).toContain("6.0 MB");
+    // The visible name and size, not the row's aria-label, which names both.
+    expect(html).toContain(">cache<");
+    expect(html).toContain(">6.0 MB<");
+  });
+
+  it("names the treeitem by its own name and status, not the chevron's Collapse label", () => {
+    const html = renderToStaticMarkup(
+      <TreeNode
+        node={{
+          name: "docs",
+          path: "docs",
+          kind: "folder",
+          bytes: 0,
+          state: "Synced",
+          children: [file("docs/a.md")],
+        }}
+        depth={0}
+        selectedRel={null}
+        conflictSet={new Set()}
+        isOpen={() => true}
+        onToggle={() => {}}
+        onSelect={() => {}}
+        entries={entries}
+        onUntrack={() => {}}
+        rootPath="/Users/demo/git/dotlore"
+        maxFileBytes={50 * 1024 * 1024}
+        sensitivityByRel={new Map()}
+      />,
+    );
+    const row = /<div[^>]*role="treeitem"[^>]*data-tree-path="docs"[^>]*>/.exec(html)?.[0];
+    // Name, size, status; never the chevron's "Collapse docs".
+    expect(row).toMatch(/aria-label="docs, [^",]+, Synced"/);
   });
 });
 
@@ -118,7 +148,10 @@ describe("TreeNode untrack", () => {
   });
 
   it("identifies the covering entry on an inherited-only node", () => {
-    expect(renderNode("docs/readme.md")).toContain("Covered by docs/");
+    // In the row's accessible name, not only in markup a reader skips.
+    expect(renderNode("docs/readme.md")).toMatch(
+      /role="treeitem"[^>]*aria-label="[^"]*covered by docs\/[^"]*"/,
+    );
   });
 });
 
@@ -129,7 +162,8 @@ describe("TreeNode sensitivity", () => {
     expect(html).toContain("lucide-key-round");
     expect(html).not.toContain("lucide-triangle-alert");
     expect(html).not.toContain("text-amber-500");
-    expect(html.indexOf('aria-label="Sensitive file')).toBeLessThan(html.indexOf("0 bytes"));
+    // The visible size text, not the row's aria-label, which also names it.
+    expect(html.indexOf('aria-label="Sensitive file')).toBeLessThan(html.indexOf(">0 bytes<"));
   });
 
   it("shows a muted hint for a TokenHint file", () => {
