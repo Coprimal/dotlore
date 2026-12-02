@@ -1797,7 +1797,7 @@ impl Repo {
             };
         };
         if let Ok(md) = fs::symlink_metadata(&dst) {
-            let same_mode = (md.permissions().mode() & 0o111 != 0) == state.executable;
+            let same_mode = mirror::exec_of(&md) == state.executable;
             if md.is_file() && same_mode {
                 let staged =
                     fs::read(&dst).with_context(|| format!("reading {}", dst.display()))?;
@@ -2602,6 +2602,7 @@ struct StatKey {
 }
 
 /// The stat key of `path` itself (never a symlink's target).
+#[cfg(unix)]
 fn stat_key(path: &Path) -> Option<StatKey> {
     let m = fs::symlink_metadata(path).ok()?;
     let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
@@ -2611,6 +2612,23 @@ fn stat_key(path: &Path) -> Option<StatKey> {
         size: m.size(),
         mtime_ns: ns(m.mtime(), m.mtime_nsec()),
         ctime_ns: ns(m.ctime(), m.ctime_nsec()),
+    })
+}
+
+/// Interim off unix (the real key is Phase 5): a fresh `ino` on every call,
+/// so an existing file's key never equals an earlier one and the idle skip
+/// never skips. `None` still means absent.
+#[cfg(not(unix))]
+fn stat_key(path: &Path) -> Option<StatKey> {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let m = fs::symlink_metadata(path).ok()?;
+    Some(StatKey {
+        dev: 0,
+        ino: NEXT.fetch_add(1, Ordering::Relaxed),
+        size: m.len(),
+        mtime_ns: 0,
+        ctime_ns: 0,
     })
 }
 
@@ -3256,7 +3274,7 @@ fn desired_state(
     }
     Ok(Desired::Write(Some(FileState {
         bytes,
-        executable: md.permissions().mode() & 0o111 != 0,
+        executable: mirror::exec_of(&md),
     })))
 }
 
@@ -3293,7 +3311,7 @@ fn live_state(root: &Path, target: &Path) -> Result<Option<Option<FileState>>> {
         Err(_) => Ok(None),
         Ok(md) if md.is_file() => Ok(Some(Some(FileState {
             bytes: fs::read(target)?,
-            executable: md.permissions().mode() & 0o111 != 0,
+            executable: mirror::exec_of(&md),
         }))),
         Ok(_) => Ok(None),
     }
@@ -3430,6 +3448,49 @@ pub(crate) fn trash_dir(home: &Path, slug: &str, now: SystemTime) -> PathBuf {
             (
                 format!("{:04}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday),
                 format!("{:02}{:02}{:02}", tm.hour, tm.min, tm.sec),
+            )
+        } else {
+            ("undated".to_string(), secs.to_string())
+        }
+    };
+    // `now` as a FILETIME (100 ns ticks since 1601-01-01 UTC), then to the
+    // local wall clock of that instant.
+    #[cfg(windows)]
+    let (day, time) = {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime,
+        };
+        let nanos = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let ticks = secs as u64 * 10_000_000 + u64::from(nanos / 100) + 116_444_736_000_000_000;
+        let ft = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let zero = SYSTEMTIME {
+            wYear: 0,
+            wMonth: 0,
+            wDayOfWeek: 0,
+            wDay: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        };
+        let (mut utc, mut st) = (zero, zero);
+        // SAFETY: both calls read only `ft` / `utc` and write only the
+        // `SYSTEMTIME` they are given; a null zone means the current one.
+        let ok = unsafe {
+            FileTimeToSystemTime(&ft, &mut utc) != 0
+                && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut st) != 0
+        };
+        if ok {
+            (
+                format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay),
+                format!("{:02}{:02}{:02}", st.wHour, st.wMinute, st.wSecond),
             )
         } else {
             ("undated".to_string(), secs.to_string())

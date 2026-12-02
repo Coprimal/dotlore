@@ -34,11 +34,14 @@ use crate::engine::{
 };
 use crate::git;
 use crate::mirror;
-use crate::nofollow::{is_unsafe_open, open_child, open_dir_nofollow, read_dir_fd, O_NOFOLLOW};
+#[cfg(unix)]
+use crate::nofollow::O_NOFOLLOW;
+use crate::nofollow::{is_unsafe_open, open_child, open_dir_nofollow, read_dir_fd};
 use crate::project;
 use crate::repo;
 use crate::trash::{self, TrashProject};
 
+#[cfg(target_os = "macos")]
 use crate::login_item;
 use crate::state::{load_cfg, AppState, RootRow, Session, StatusPayload};
 use crate::tray::one_line;
@@ -411,8 +414,14 @@ pub async fn cloud_upload(state: State<'_, AppState>) -> Result<UploadState, Str
         // Read-only: the joined epoch directory, or the legacy top.
         let cloud = Cloud::new_open(engine::cloud_root(&cfg, &provider));
         let slugs: Vec<String> = cfg.roots.into_iter().map(|r| r.slug).collect();
+        #[cfg(target_os = "macos")]
+        let probe = crate::upload_mac::is_uploaded;
+        // No upload state outside macOS: every file answers "not a synced
+        // item", as a non-iCloud provider does, so the status stays Unknown.
+        #[cfg(not(target_os = "macos"))]
+        let probe = |_: &Path| -> Option<bool> { None };
         Ok(cloud.upload_state(&slugs, &cfg.device_id, |p| {
-            cached_upload_probe(&cache, p, crate::upload_mac::is_uploaded)
+            cached_upload_probe(&cache, p, probe)
         }))
     })
     .await
@@ -424,6 +433,7 @@ pub async fn cloud_upload(state: State<'_, AppState>) -> Result<UploadState, Str
 /// stat'ed before the probe, so a swap in between cannot cache the new inode
 /// on the old file's answer. Without metadata there is no key: probe, keep
 /// nothing.
+#[cfg(unix)]
 fn cached_upload_probe(
     cache: &Mutex<HashSet<(PathBuf, u64, u64)>>,
     path: &Path,
@@ -448,6 +458,16 @@ fn cached_upload_probe(
             .insert(key);
     }
     answer
+}
+
+/// Off unix there is no inode to key on: always probe, keep nothing.
+#[cfg(not(unix))]
+fn cached_upload_probe(
+    _cache: &Mutex<HashSet<(PathBuf, u64, u64)>>,
+    path: &Path,
+    probe: impl Fn(&Path) -> Option<bool>,
+) -> Option<bool> {
+    probe(path)
 }
 
 /// Forget every confirmed upload: the cloud folder they lived in moved or
@@ -702,6 +722,7 @@ fn cloud_folder_target(provider: &Path) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn open_folder(dir: &Path) -> Result<(), String> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSString, NSURL};
@@ -712,6 +733,14 @@ fn open_folder(dir: &Path) -> Result<(), String> {
     } else {
         Err(format!("Could not open {}", dir.display()))
     }
+}
+
+/// The opener plugin, with no child process: on Windows a folder goes to
+/// `SHOpenFolderAndSelectItems`, with `ShellExecuteExW` as the fallback.
+#[cfg(not(target_os = "macos"))]
+fn open_folder(dir: &Path) -> Result<(), String> {
+    tauri_plugin_opener::open_path(dir, None::<&str>)
+        .map_err(|e| format!("Could not open {}: {e}", dir.display()))
 }
 
 /// `async` so the main thread never waits on it: [`git::which_git`] spawns
@@ -1625,14 +1654,30 @@ pub fn icloud_dir(state: State<'_, AppState>) -> String {
     state.home_dir.join(ICLOUD).to_string_lossy().into_owned()
 }
 
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub fn login_item_enabled(state: State<'_, AppState>) -> bool {
     login_item::is_enabled(&state.home_dir)
 }
 
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub fn set_login_item(state: State<'_, AppState>, on: bool) -> Result<(), String> {
     login_item::set(&state.home_dir, on).map_err(front_err)
+}
+
+/// No login item outside macOS yet: always off, and turning it on fails.
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+pub fn login_item_enabled() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+pub fn set_login_item(on: bool) -> Result<(), String> {
+    let _ = on;
+    Err("Start at login is not supported on this system yet.".to_string())
 }
 
 /// True once after the tray's Settings row built the window.
@@ -2492,11 +2537,26 @@ const ENVELOPE_OVERHEAD: u64 = (crypt::HEADER_LEN + engine::POLY1305_TAG_LEN) as
 
 /// Whether the regular file at `path` starts with the envelope magic.
 /// Reads only the magic's length; never follows a symlink.
+#[cfg(unix)]
 fn starts_sealed(path: &Path) -> bool {
     let mut head = [0u8; crypt::MAGIC.len()];
     std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok_and(|()| crypt::is_envelope(&head))
+}
+
+/// Windows: the reparse point itself is opened, never its target.
+#[cfg(windows)]
+fn starts_sealed(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    let mut head = [0u8; crypt::MAGIC.len()];
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .and_then(|mut f| f.read_exact(&mut head))
         .is_ok_and(|()| crypt::is_envelope(&head))

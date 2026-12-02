@@ -256,7 +256,12 @@ mod tests {
         std::fs::create_dir_all(&hooks)?;
         let marker = dir.path().join("ran");
         let hook = hooks.join("pre-commit");
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display()))?;
+        #[cfg(unix)]
+        let target = marker.display().to_string();
+        // Git for Windows' sh reads `\` as an escape: forward slashes, quoted.
+        #[cfg(windows)]
+        let target = format!("'{}'", marker.display().to_string().replace('\\', "/"));
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {target}\n"))?;
         #[cfg(unix)]
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
 

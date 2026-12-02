@@ -259,10 +259,69 @@ mod imp {
     }
 }
 
+/// Interim Windows backend (the real one is Phase 5): fail closed. Every open
+/// is `Unsupported`, which [`is_unsafe_open`] calls unsafe, so callers treat
+/// each path as opaque — never as missing, never as safe to read.
+#[cfg(windows)]
+mod imp {
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::io::{self, ErrorKind};
+    use std::path::Path;
+
+    use anyhow::Result;
+
+    fn unsupported() -> io::Error {
+        io::Error::new(
+            ErrorKind::Unsupported,
+            "no-follow open is not available on Windows yet",
+        )
+    }
+
+    pub(crate) fn is_unsafe_open(e: &io::Error) -> bool {
+        matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput)
+    }
+
+    pub(crate) fn open_root_dir(_root: &Path) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn open_child(_parent: &File, _name: &OsStr, _directory: bool) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn open_chain(_root: &Path, _rel: &Path, _directory: bool) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn open_dir_nofollow(_root: &Path, _rel: &Path) -> io::Result<File> {
+        Err(unsupported())
+    }
+
+    /// Every listing is unsafe: the caller treats the prefix as opaque.
+    pub(crate) fn list_dir(_root: &Path, _rel: &Path) -> Result<Option<Result<Vec<OsString>, ()>>> {
+        Ok(Some(Err(())))
+    }
+
+    pub(crate) fn read_dir_fd(_dir: File) -> io::Result<Vec<OsString>> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn replace_hook(_path: &Path) {}
+
+    pub(crate) fn listing_replace_hook(_path: &Path) {}
+}
+
 #[cfg(unix)]
 pub(crate) use imp::{
     is_unsafe_open, list_dir, listing_replace_hook, open_chain, open_child, open_dir_nofollow,
     open_root_dir, read_dir_fd, replace_hook, O_NOFOLLOW,
+};
+
+#[cfg(windows)]
+pub(crate) use imp::{
+    is_unsafe_open, list_dir, listing_replace_hook, open_chain, open_child, open_dir_nofollow,
+    open_root_dir, read_dir_fd, replace_hook,
 };
 
 #[cfg(all(unix, test))]

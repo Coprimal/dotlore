@@ -121,6 +121,7 @@ struct StatKey {
 }
 
 impl StatKey {
+    #[cfg(unix)]
     fn of(md: &fs::Metadata) -> StatKey {
         StatKey {
             dev: md.dev(),
@@ -132,13 +133,35 @@ impl StatKey {
         }
     }
 
+    /// Interim off unix (the real key is Phase 5): no key. It is never
+    /// [`settled`](Self::settled), so the cache records nothing and every
+    /// compare reads the bytes.
+    #[cfg(not(unix))]
+    fn of(md: &fs::Metadata) -> StatKey {
+        StatKey {
+            dev: 0,
+            ino: 0,
+            size: md.len(),
+            mtime_ns: 0,
+            ctime_ns: 0,
+            mode: 0,
+        }
+    }
+
     /// Both times at or before `cutoff_ns`, so a later write cannot share
     /// this key's timestamp tick.
+    #[cfg(unix)]
     fn settled(&self, cutoff_ns: i128) -> bool {
         self.mtime_ns <= cutoff_ns && self.ctime_ns <= cutoff_ns
     }
+
+    #[cfg(not(unix))]
+    fn settled(&self, _cutoff_ns: i128) -> bool {
+        false
+    }
 }
 
+#[cfg(unix)]
 fn ns(secs: i64, nsec: i64) -> i128 {
     i128::from(secs) * 1_000_000_000 + i128::from(nsec)
 }
@@ -841,11 +864,7 @@ pub fn apply_to_root_codec(
                             keep_in_trash(trash, rel, old)?;
                         }
                         match plain {
-                            Some(bytes) => write_atomic_bytes(
-                                &bytes,
-                                is_exec(md.permissions().mode()),
-                                &target,
-                            )?,
+                            Some(bytes) => write_atomic_bytes(&bytes, exec_of(&md), &target)?,
                             None => write_atomic(&src, &target)?,
                         }
                     }
@@ -904,12 +923,7 @@ pub(crate) fn keep_in_trash(trash: &Path, rel: &Path, old: &FileState) -> Result
         let path = pass.join(rel);
         let dir = path.parent().unwrap_or(&pass);
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&path)
-        {
+        match create_mode(fs::OpenOptions::new().write(true).create_new(true), mode).open(&path) {
             Ok(mut f) => {
                 f.write_all(&old.bytes)
                     .and_then(|()| f.sync_all())
@@ -1071,7 +1085,7 @@ fn read_restore_source(src: &Path) -> Result<FileState> {
     }
     Ok(FileState {
         bytes: fs::read(src).with_context(|| format!("reading {}", src.display()))?,
-        executable: is_exec(md.permissions().mode()),
+        executable: exec_of(&md),
     })
 }
 
@@ -1138,10 +1152,7 @@ fn write_restored_sibling(root: &Path, rel: &Path, state: &FileState) -> Result<
         if symlink_on_path(root, path.parent().unwrap_or(root)) {
             return Ok(Restored::Skipped);
         }
-        let mut f = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
+        let mut f = match create_mode(fs::OpenOptions::new().write(true).create_new(true), mode)
             .open(&path)
         {
             Ok(f) => f,
@@ -1152,8 +1163,7 @@ fn write_restored_sibling(root: &Path, rel: &Path, state: &FileState) -> Result<
             Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
         };
         // `mode` was masked by the umask at open; `fchmod` on the handle.
-        let res = f
-            .set_permissions(fs::Permissions::from_mode(mode))
+        let res = set_file_mode(&f, mode)
             .and_then(|()| f.write_all(&state.bytes))
             .and_then(|()| f.sync_all());
         if let Err(e) = res {
@@ -1202,6 +1212,16 @@ fn walk(
     let (dir, names) = match list_at(root, parent, rel)? {
         None => return Ok(()),
         Some(Err(())) => {
+            // Interim off unix (Phase 5): every open fails closed, so the
+            // root is always unsafe. Nothing listed would make the pass
+            // delete all of staging; abort it instead.
+            #[cfg(not(unix))]
+            if rel.as_os_str().is_empty() {
+                bail!(
+                    "tracked root {} cannot be walked safely yet",
+                    root.display()
+                );
+            }
             if !rel.as_os_str().is_empty() {
                 mark_opaque(rel, opaque, report);
             }
@@ -1483,14 +1503,14 @@ fn copy_if_changed_cached(
         return Ok(None);
     }
     let live = StatKey::of(&md);
-    let executable = is_exec(md.permissions().mode());
+    let executable = exec_of(&md);
     let mut bytes = Vec::new();
     src.read_to_end(&mut bytes)
         .with_context(|| format!("reading {}", root.join(rel).display()))?;
 
     match fs::symlink_metadata(dst) {
         Ok(dmd) if dmd.is_file() => {
-            if is_exec(dmd.permissions().mode()) == executable && fs::read(dst)? == bytes {
+            if exec_of(&dmd) == executable && fs::read(dst)? == bytes {
                 record(cache, rel, live, &dmd);
                 return Ok(Some(false));
             }
@@ -1503,7 +1523,7 @@ fn copy_if_changed_cached(
         fs::create_dir_all(parent)?;
     }
     fs::write(dst, &bytes).with_context(|| format!("writing {}", dst.display()))?;
-    fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
+    set_mode(dst, mode_for(executable))?;
     Ok(Some(true))
 }
 
@@ -1546,7 +1566,7 @@ fn copy_if_changed_codec(
         return Ok(None);
     }
     let live = StatKey::of(&md);
-    let executable = is_exec(md.permissions().mode());
+    let executable = exec_of(&md);
     let mut bytes = Vec::new();
     src.read_to_end(&mut bytes)
         .with_context(|| format!("reading {}", root.join(rel).display()))?;
@@ -1554,7 +1574,7 @@ fn copy_if_changed_codec(
     let mut sticky = false;
     match fs::symlink_metadata(dst) {
         Ok(dmd) if dmd.is_file() => {
-            let same_mode = is_exec(dmd.permissions().mode()) == executable;
+            let same_mode = exec_of(&dmd) == executable;
             let staged = fs::read(dst)?;
             if crypt::is_envelope(&staged) {
                 sticky = true;
@@ -1569,7 +1589,7 @@ fn copy_if_changed_codec(
                     }
                     // Only the exec bit moved: no new envelope for it.
                     Some(true) => {
-                        fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
+                        set_mode(dst, mode_for(executable))?;
                         return Ok(Some(true));
                     }
                     Some(false) => {}
@@ -1594,7 +1614,7 @@ fn copy_if_changed_codec(
         fs::create_dir_all(parent)?;
     }
     fs::write(dst, &out).with_context(|| format!("writing {}", dst.display()))?;
-    fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
+    set_mode(dst, mode_for(executable))?;
     Ok(Some(true))
 }
 
@@ -1627,7 +1647,7 @@ fn copy_held(
     if !md.is_file() {
         return Ok(None);
     }
-    let executable = is_exec(md.permissions().mode());
+    let executable = exec_of(&md);
     let mut bytes = Vec::new();
     src.read_to_end(&mut bytes)
         .with_context(|| format!("reading {}", root.join(rel).display()))?;
@@ -1638,7 +1658,7 @@ fn copy_held(
 
     match fs::symlink_metadata(dst) {
         Ok(dmd) if dmd.is_file() => {
-            if is_exec(dmd.permissions().mode()) == executable {
+            if exec_of(&dmd) == executable {
                 let staged = fs::read(dst)?;
                 let same = if crypt::is_envelope(&staged) {
                     codec.and_then(|c| c.cached_plain(rel, &sha_hex(&staged))) == Some(live_hash)
@@ -1668,7 +1688,7 @@ fn copy_held(
         fs::create_dir_all(parent)?;
     }
     fs::write(dst, &out).with_context(|| format!("writing {}", dst.display()))?;
-    fs::set_permissions(dst, fs::Permissions::from_mode(mode_for(executable)))?;
+    set_mode(dst, mode_for(executable))?;
     Ok(Some(true))
 }
 
@@ -1882,7 +1902,7 @@ fn current_state(path: &Path) -> Result<Option<Option<FileState>>> {
         Err(_) => Ok(None),
         Ok(md) if md.is_file() => Ok(Some(Some(FileState {
             bytes: fs::read(path)?,
-            executable: is_exec(md.permissions().mode()),
+            executable: exec_of(&md),
         }))),
         Ok(_) => Ok(None),
     }
@@ -1935,7 +1955,7 @@ fn write_atomic(src: &Path, dst: &Path) -> Result<()> {
         bail!("staging file {} is not a regular file", src.display());
     }
     let bytes = fs::read(src)?;
-    write_atomic_bytes(&bytes, is_exec(md.permissions().mode()), dst)
+    write_atomic_bytes(&bytes, exec_of(&md), dst)
 }
 
 /// Write `bytes` to `dst` atomically: a private temp file beside it, synced,
@@ -1964,7 +1984,7 @@ fn write_atomic_bytes(bytes: &[u8], executable: bool, dst: &Path) -> Result<()> 
         // pre-planted at the predictable pid-based temp path. A leftover from
         // a crashed run of the same pid is removed once, then retried.
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true).mode(mode);
+        create_mode(opts.write(true).create_new(true), mode);
         let mut f = match opts.open(&tmp) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 fs::remove_file(&tmp)?;
@@ -1976,7 +1996,7 @@ fn write_atomic_bytes(bytes: &[u8], executable: bool, dst: &Path) -> Result<()> 
         // `mode` was masked by the umask at open; restore it exactly. On the
         // open handle: `File::set_permissions` is `fchmod`, so it cannot be
         // redirected by swapping the predictable temp path for a symlink.
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        set_file_mode(&f, mode)?;
         // Without this the rename can be durable while the bytes are not: a
         // crash would leave a truncated live file that the next mirror pass
         // reads as a user edit and publishes to every other device.
@@ -2012,7 +2032,7 @@ fn is_exec(mode: u32) -> bool {
 fn mode_like(template: &Path, exec: bool) -> u32 {
     match fs::symlink_metadata(template) {
         Ok(md) if md.file_type().is_file() => {
-            let cur = md.permissions().mode() & 0o777;
+            let cur = mode_of(&md) & 0o777;
             if exec {
                 cur | 0o111
             } else {
@@ -2029,6 +2049,56 @@ fn mode_for(executable: bool) -> u32 {
     } else {
         0o644
     }
+}
+
+/// Whether the file `md` describes is executable.
+pub(crate) fn exec_of(md: &fs::Metadata) -> bool {
+    is_exec(mode_of(md))
+}
+
+// The unix arms below are the mode calls this file always made. Interim off
+// unix (replaced by an `Option<bool>` exec bit in Phase 5): no file is
+// executable and no permission is ever set.
+
+#[cfg(unix)]
+fn mode_of(md: &fs::Metadata) -> u32 {
+    md.permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn mode_of(_md: &fs::Metadata) -> u32 {
+    mode_for(false)
+}
+
+#[cfg(unix)]
+fn create_mode(opts: &mut fs::OpenOptions, mode: u32) -> &mut fs::OpenOptions {
+    opts.mode(mode)
+}
+
+#[cfg(not(unix))]
+fn create_mode(opts: &mut fs::OpenOptions, _mode: u32) -> &mut fs::OpenOptions {
+    opts
+}
+
+/// `fchmod` on the open handle.
+#[cfg(unix)]
+fn set_file_mode(f: &File, mode: u32) -> std::io::Result<()> {
+    f.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_f: &File, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Names that are staging-private and must never be mirrored either way.

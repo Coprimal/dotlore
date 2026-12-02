@@ -13,15 +13,20 @@ pub mod repo;
 pub mod settings;
 pub mod trash;
 
+#[cfg(target_os = "macos")]
 mod about;
+#[cfg(target_os = "macos")]
 mod alert;
 mod commands;
+#[cfg(target_os = "macos")]
 mod login_item;
 mod nofollow;
+#[cfg(target_os = "macos")]
 mod session_mac;
 mod state;
 mod tray;
 mod updater;
+#[cfg(target_os = "macos")]
 mod upload_mac;
 
 use std::fs::{File, TryLockError};
@@ -53,18 +58,22 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             // Regular (the Tauri default) shows the Dock icon while the window
             // is open; closing it drops to Accessory, leaving only the
             // menu-bar item, and `show_window` brings the icon back.
+            #[cfg(target_os = "macos")]
             let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
 
             if let Some(window) = app.get_webview_window(WINDOW) {
                 watch_window(app.handle(), &window);
             }
 
+            #[cfg(target_os = "macos")]
             if let Err(e) = login_item::upgrade(&home_dir) {
                 eprintln!("dotlore: {e:#}");
             }
             app.manage(AppState::new(home, home_dir));
             app.state::<AppState>().start_runtime(app.handle());
+            #[cfg(target_os = "macos")]
             session_mac::install(app);
+            #[cfg(target_os = "macos")]
             about::install(app)?;
             // The tray listens for `dotlore://update` before the first check runs.
             tray::build(app)?;
@@ -155,20 +164,27 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
         ])
         .build(tauri::generate_context!())
         .expect("error while running Dotlore")
-        .run(|app, event| match event {
-            RunEvent::Reopen { .. } => show_window(app),
-            // Closing the window destroys it, webview and all, so a hidden
-            // window does not keep WebKit's content process alive. The app
-            // itself lives on in the menu bar; only Quit (`exit(0)`) ends it.
-            RunEvent::ExitRequested {
-                code: None, api, ..
-            } => api.prevent_exit(),
-            _ => {}
+        .run(|app, event| {
+            // Only the macOS arm below needs the handle.
+            #[cfg(not(target_os = "macos"))]
+            let _ = app;
+            match event {
+                #[cfg(target_os = "macos")]
+                RunEvent::Reopen { .. } => show_window(app),
+                // Closing the window destroys it, webview and all, so a hidden
+                // window does not keep WebKit's content process alive. The app
+                // itself lives on in the menu bar; only Quit (`exit(0)`) ends it.
+                RunEvent::ExitRequested {
+                    code: None, api, ..
+                } => api.prevent_exit(),
+                _ => {}
+            }
         });
 }
 
 /// Show the window, building it again from the config if it was closed.
 pub(crate) fn show_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     let window = match app.get_webview_window(WINDOW) {
         Some(window) => window,
@@ -206,6 +222,7 @@ fn watch_window(app: &AppHandle, window: &WebviewWindow) {
         if let WindowEvent::Destroyed = event {
             // A resolver open in the old page never got to close its snapshot.
             handle.state::<AppState>().close_all_snapshots();
+            #[cfg(target_os = "macos")]
             let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
         }
     });

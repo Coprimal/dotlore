@@ -5493,7 +5493,7 @@ fn root_state(path: &Path) -> Result<Option<FileState>> {
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         Ok(md) if md.is_file() => Ok(Some(FileState {
             bytes: fs::read(path)?,
-            executable: md.permissions().mode() & 0o111 != 0,
+            executable: mirror::exec_of(&md),
         })),
         Ok(_) => bail!("{} is not a regular file", path.display()),
     }

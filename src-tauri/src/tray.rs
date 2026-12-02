@@ -12,6 +12,7 @@ use tauri::menu::{Menu, MenuBuilder, MenuEvent, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{App, AppHandle, Emitter, Listener, Manager};
 
+#[cfg(target_os = "macos")]
 use crate::about;
 use crate::cloud::is_bidi_control;
 use crate::daemon::Cmd;
@@ -344,7 +345,10 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
         }
         ID_UPDATE => updater::prompt_available(app),
         ID_CHECK_UPDATES => updater::check_now(app),
+        #[cfg(target_os = "macos")]
         ID_ABOUT => about::show(app),
+        #[cfg(not(target_os = "macos"))]
+        ID_ABOUT => show_about(app),
         ID_SETTINGS => {
             if app.get_webview_window(WINDOW).is_none() {
                 app.state::<AppState>()
@@ -370,6 +374,19 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
         }
         _ => {}
     }
+}
+
+/// `about.rs` is AppKit's About panel. Elsewhere: a plain message with the
+/// name and version, through the dialog plugin's non-blocking form.
+#[cfg(not(target_os = "macos"))]
+fn show_about(app: &AppHandle) {
+    use tauri_plugin_dialog::DialogExt;
+
+    let info = app.package_info();
+    app.dialog()
+        .message(format!("{} {}", info.name, info.version))
+        .title(format!("About {}", info.name))
+        .show(|_| {});
 }
 
 fn build_menu(app: &AppHandle, view: &TrayView) -> tauri::Result<Menu<tauri::Wry>> {
