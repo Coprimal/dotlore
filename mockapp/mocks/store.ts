@@ -111,7 +111,48 @@ export type MockState = {
   historyContents: Record<string, FileContent>;
   deletedFiles: Record<string, DeletedFile[]>;
   encryption: MockEncryption;
+  /** `onboarding_state`: a fresh install until `finish_onboarding`. */
+  onboardingPending: boolean;
+  /** Agent folders `import_installed_agents` adds once onboarding is done. */
+  installedAgents: InstalledAgent[];
 };
+
+/** An installed agent folder (`~/.claude`, …) the import can add. */
+export type InstalledAgent = {
+  path: string;
+  files: Record<string, FileRecord>;
+};
+
+/** `~/.claude` and `~/.codex`, as the `first-run` scenario finds them. */
+export function demoInstalledAgents(): InstalledAgent[] {
+  return [
+    {
+      path: "/Users/demo/.claude",
+      files: {
+        "CLAUDE.md": {
+          text: "# Global guidance\n\nPrefer small, focused changes.\n",
+          binary: false,
+          too_large: false,
+        },
+        "settings.json": {
+          text: '{\n  "model": "opus"\n}\n',
+          binary: false,
+          too_large: false,
+        },
+      },
+    },
+    {
+      path: "/Users/demo/.codex",
+      files: {
+        "AGENTS.md": {
+          text: "# Codex\n\nRun the tests before you finish.\n",
+          binary: false,
+          too_large: false,
+        },
+      },
+    },
+  ];
+}
 
 /** The mock state dir; the trash lives under `<APP_HOME>/trash`. */
 export const APP_HOME = "/Users/demo/Library/Application Support/dotlore";
@@ -465,6 +506,8 @@ export function emptyPopulated(): MockState {
     ...demoTrash(),
     ...demoHistory(files),
     encryption: plainEncryption(),
+    onboardingPending: false,
+    installedAgents: [],
   };
 }
 
@@ -529,6 +572,10 @@ export function resetStore(next?: Partial<MockState>): void {
     : seed.historyContents;
   store.deletedFiles = next?.deletedFiles ? clone(next.deletedFiles) : seed.deletedFiles;
   store.encryption = next?.encryption ? clone(next.encryption) : seed.encryption;
+  store.onboardingPending = next?.onboardingPending ?? seed.onboardingPending;
+  store.installedAgents = next?.installedAgents
+    ? clone(next.installedAgents)
+    : seed.installedAgents;
   if (lockedFromUrl()) applyLockedEncryption();
 }
 

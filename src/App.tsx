@@ -23,6 +23,10 @@ import { EmptyState } from "@/components/main/EmptyState";
 import { ErrorsPanel } from "@/components/main/ErrorsPanel";
 import { FileViewer } from "@/components/main/FileViewer";
 import { NoticeToasts } from "@/components/notices/NoticeToasts";
+import {
+  Onboarding,
+  shouldImportAgents,
+} from "@/components/onboarding/Onboarding";
 import { EncryptionUpgradePrompt } from "@/components/security/EncryptionUpgradePrompt";
 import { UnlockDialog } from "@/components/security/UnlockDialog";
 import { Sidebar } from "@/components/sidebar/Sidebar";
@@ -47,6 +51,7 @@ import {
   listRoots,
   listenCycle,
   listenStatus,
+  onboardingState,
   providerDir as fetchProviderDir,
   reportError,
   setBanner,
@@ -160,13 +165,28 @@ function MainPanel() {
   return <FileViewer slug={selectedSlug} rel={selectedRel} />;
 }
 
-function MainColumn() {
+function MainColumn({
+  onboardingPending,
+  importAgents,
+  onOnboardingFinished,
+}: {
+  onboardingPending: boolean;
+  importAgents: () => Promise<void>;
+  onOnboardingFinished: () => void;
+}) {
   const { providerDir } = useRoots();
-  return (
-    <div className="h-full min-h-0 overflow-hidden">
-      {providerDir === null ? <ProviderSetup /> : <MainPanel />}
-    </div>
-  );
+  let main = <MainPanel />;
+  if (onboardingPending) {
+    main = (
+      <Onboarding
+        importAgents={importAgents}
+        onFinished={onOnboardingFinished}
+      />
+    );
+  } else if (providerDir === null) {
+    main = <ProviderSetup />;
+  }
+  return <div className="h-full min-h-0 overflow-hidden">{main}</div>;
 }
 
 export function App() {
@@ -177,6 +197,9 @@ export function App() {
   }));
   const [sidebarQuery, setSidebarQuery] = useState("");
   const [ready, setReady] = useState(false);
+  /** Onboarding runs: the installed-agent import waits until it finishes. */
+  const [onboardingPending, setOnboardingPending] = useState(false);
+  const onboardingPendingRef = useRef(false);
   const liveRef = useRef<RootRow[]>([]);
   const discoveryGen = useRef(0);
   const discoveryErrorRef = useRef<string | null>(null);
@@ -313,17 +336,25 @@ export function App() {
     let cancelled = false;
 
     void (async () => {
-      const [providerDir, gitMissing] = await Promise.all([
+      const [providerDir, gitMissing, onboarding] = await Promise.all([
         fetchProviderDir().catch((): null => null),
         fetchGitMissing().catch((): boolean => false),
+        onboardingState().catch((): null => null),
       ]);
       if (cancelled) return;
+      // Unknown: a Mac without a cloud folder is still onboarding; one with a
+      // folder shows the window but skips the import this launch.
+      const pending = onboarding?.pending ?? providerDir === null;
+      onboardingPendingRef.current = pending;
+      setOnboardingPending(pending);
       setState((current) => ({
         ...current,
         providerDir,
         gitMissing,
       }));
-      await importAgentsWhenReady(providerDir);
+      if (onboarding !== null && shouldImportAgents(onboarding)) {
+        await importAgentsWhenReady(providerDir);
+      }
       if (cancelled) return;
       await refreshCombined();
       if (cancelled) return;
@@ -589,13 +620,29 @@ export function App() {
         ...current,
         providerDir: resolved,
       }));
-      await importAgentsWhenReady(resolved);
+      if (shouldImportAgents({ pending: onboardingPendingRef.current })) {
+        await importAgentsWhenReady(resolved);
+      }
       await refreshCombined();
       setState((current) => ({ ...current, loadingRoots: false }));
     })();
   }, [refreshCombined]);
 
   const refreshRoots = refreshCombined;
+
+  /**
+   * Onboarding's import, once its encryption step is answered; the window
+   * then opens on the imported projects. Never rejects (`runFinish`).
+   */
+  const importAgentsAfterOnboarding = useCallback(async () => {
+    await importAgentsWhenReady(stateRef.current.providerDir);
+    await refreshCombined().catch(() => {});
+  }, [refreshCombined]);
+
+  const finishOnboardingFlow = useCallback(() => {
+    onboardingPendingRef.current = false;
+    setOnboardingPending(false);
+  }, []);
 
   const value = useMemo(
     () => ({
@@ -648,7 +695,8 @@ export function App() {
     ],
   );
 
-  const onboarding = ready && state.providerDir === null;
+  const onboarding =
+    ready && (onboardingPending || state.providerDir === null);
 
   return (
     <TooltipProvider delay={400}>
@@ -676,7 +724,17 @@ export function App() {
                 hideTree={ready && (onboarding || state.view !== "root")}
                 sidebar={!ready ? <SidebarSkeleton /> : onboarding ? null : <Sidebar />}
                 tree={!ready ? <TreeSkeleton /> : <FileTree />}
-                main={!ready ? <MainSkeleton /> : <MainColumn />}
+                main={
+                  !ready ? (
+                    <MainSkeleton />
+                  ) : (
+                    <MainColumn
+                      onboardingPending={onboardingPending}
+                      importAgents={importAgentsAfterOnboarding}
+                      onOnboardingFinished={finishOnboardingFlow}
+                    />
+                  )
+                }
                 footer={<Footer />}
               />
             </Toaster>

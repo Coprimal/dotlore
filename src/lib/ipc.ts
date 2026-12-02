@@ -517,8 +517,9 @@ export function onboardingState(): Promise<OnboardingState> {
   return invoke("onboarding_state");
 }
 
+/** Rejects with the reason; the onboarding step shows it. */
 export function finishOnboarding(): Promise<void> {
-  return run(() => invoke("finish_onboarding"));
+  return invoke("finish_onboarding");
 }
 
 export function recoverRoot(slug: string): Promise<void | typeof BLOCKED> {

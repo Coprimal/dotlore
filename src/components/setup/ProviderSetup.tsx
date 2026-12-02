@@ -9,6 +9,9 @@ export function ProviderSetup() {
             Choose a cloud folder
           </h1>
           <p className="text-sm text-muted-foreground">
+            Dotlore syncs your AI config between your Macs.
+          </p>
+          <p className="text-sm text-muted-foreground">
             Dotlore syncs through a folder you already sync — iCloud Drive,
             Google Drive, or any other.
           </p>

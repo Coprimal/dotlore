@@ -1,6 +1,7 @@
 import { LINKABLE_ROWS } from "../fixtures/roots";
 import {
   applyLockedEncryption,
+  demoInstalledAgents,
   emptyPopulated,
   MAC_MINI,
   plainEncryption,
@@ -31,6 +32,27 @@ sensitiveSeed.entries.dotlore!.push(
 );
 
 const seeds: Record<string, ScenarioSeed> = {
+  // A fresh install: onboarding pending, an empty undecided cloud folder;
+  // `~/.claude` and `~/.codex` are imported only once onboarding is done.
+  "first-run": {
+    providerDir: null,
+    roots: [],
+    files: {},
+    conflicts: {},
+    linkable: [],
+    trash: [],
+    trashContents: {},
+    history: {},
+    historyContents: {},
+    deletedFiles: {},
+    onboardingPending: true,
+    installedAgents: demoInstalledAgents(),
+    encryption: {
+      ...plainEncryption(),
+      choice: null,
+      cloud_has_peer_data: false,
+    },
+  },
   setup: { providerDir: null, roots: [], files: {}, conflicts: {} },
   empty: {
     roots: [],

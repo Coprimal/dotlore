@@ -155,6 +155,36 @@ function wipeCloudData(args: Record<string, unknown>) {
   return { readded, failed: [], key_wrap_published: true };
 }
 
+/**
+ * Adds each installed agent folder not tracked yet, like the engine; nothing
+ * while onboarding is pending (the engine's guard: no publish before the
+ * encryption choice).
+ */
+function importInstalledAgents() {
+  if (store.onboardingPending) return { added: [], failed: [] };
+  const added: string[] = [];
+  for (const agent of store.installedAgents) {
+    if (store.roots.some((row) => row.path === agent.path)) continue;
+    const slug = defaultSlug(agent.path);
+    if (store.roots.some((row) => row.slug === slug)) continue;
+    store.roots.push({
+      slug,
+      path: agent.path,
+      name: nameFromPath(agent.path),
+      is_agent: true,
+      linked: true,
+      status: { kind: "Synced" },
+    });
+    store.files[slug] = structuredClone(agent.files);
+    store.entries[slug] = Object.keys(agent.files)
+      .sort()
+      .map((key) => ({ key, kind: "file" as const, covering: [] }));
+    added.push(slug);
+  }
+  if (added.length > 0) emitStatus();
+  return { added, failed: [] };
+}
+
 function nameFromPath(path: string): string {
   const parts = path.split("/").filter((part) => part.length > 0);
   return parts.at(-1) ?? path;
@@ -716,7 +746,7 @@ const handlers: Record<
     emitStatus();
     return slug;
   },
-  import_installed_agents: () => ({ added: [], failed: [] }),
+  import_installed_agents: importInstalledAgents,
   link_root: (args) => {
     const slug = argString(args, "slug");
     const path = argString(args, "path");
@@ -797,8 +827,10 @@ const handlers: Record<
     store.encryption.notice = null;
     emitSession();
   },
-  onboarding_state: () => ({ pending: false }),
-  finish_onboarding: () => undefined,
+  onboarding_state: () => ({ pending: store.onboardingPending }),
+  finish_onboarding: () => {
+    store.onboardingPending = false;
+  },
   take_open_unlock: () => false,
   recover_root: (args) => {
     const row = requireRoot(argString(args, "slug"));
@@ -891,7 +923,7 @@ const handlers: Record<
     throw new Error(`cannot untrack ${rel}: not an explicit include entry`);
   },
   icloud_dir: () => icloudPath(),
-  list_gdrive_mounts: () => gdriveMounts(),
+  list_cloud_mounts: () => gdriveMounts(),
   login_item_enabled: () => store.loginItem,
   update_available: () => null,
   prompt_update: () => undefined,

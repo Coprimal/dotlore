@@ -1,6 +1,11 @@
 import type { Scenario } from "./types";
 
 export const scenarios: Scenario[] = [
+  {
+    id: "first-run",
+    label: "First run",
+    detail: "Fresh install, no cloud folder",
+  },
   { id: "setup", label: "Setup", detail: "Choose a cloud folder" },
   { id: "empty", label: "Empty", detail: "Provider set, no roots" },
   { id: "populated", label: "Populated", detail: "File viewer" },
