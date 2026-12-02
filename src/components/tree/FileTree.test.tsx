@@ -304,14 +304,14 @@ describe("FileTree More menu", () => {
     return menuItems.find((props) => props.children === "Unlink");
   }
 
-  it("unlinks a linked project from Unlink, just above Remove", () => {
+  it("asks before unlinking from Unlink, just above Remove", () => {
     removeRoot.mockClear();
     renderMenu(linked);
     const labels = menuItems.map((props) => props.children);
     expect(labels.indexOf("Unlink")).toBe(labels.indexOf("Remove") - 1);
     expect(unlinkItem()?.disabled).toBe(false);
     unlinkItem()?.onClick?.();
-    expect(removeRoot).toHaveBeenCalledExactlyOnceWith("dotlore");
+    expect(removeRoot).not.toHaveBeenCalled();
   });
 
   it("disables Unlink on an unlinked row", () => {

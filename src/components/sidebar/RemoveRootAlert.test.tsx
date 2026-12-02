@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -39,7 +39,7 @@ vi.mock("@/components/ui/alert-dialog", () => {
   };
 });
 
-function render(): string {
+function render(props: Partial<ComponentProps<typeof RemoveRootAlert>> = {}): string {
   actions.length = 0;
   const value = {
     ...emptyRootsState,
@@ -48,7 +48,7 @@ function render(): string {
   } as unknown as RootsContextValue;
   return renderToStaticMarkup(
     <RootsContext.Provider value={value}>
-      <RemoveRootAlert slug="notes" name="Notes" open onOpenChange={() => {}} />
+      <RemoveRootAlert slug="notes" name="Notes" open onOpenChange={() => {}} {...props} />
     </RootsContext.Provider>,
   );
 }
@@ -70,5 +70,14 @@ describe("RemoveRootAlert", () => {
     actions.at(-1)?.({ preventDefault: () => {} });
     expect(forgetRoot).toHaveBeenCalledExactlyOnceWith("notes");
     expect(removeRoot).not.toHaveBeenCalled();
+  });
+
+  it("unlinks only once the unlink variant is confirmed", () => {
+    const onUnlink = vi.fn(async () => {});
+    render({ variant: "unlink", onUnlink });
+    expect(onUnlink).not.toHaveBeenCalled();
+    actions.at(-1)?.({ preventDefault: () => {} });
+    expect(onUnlink).toHaveBeenCalledExactlyOnceWith("notes");
+    expect(forgetRoot).not.toHaveBeenCalled();
   });
 });

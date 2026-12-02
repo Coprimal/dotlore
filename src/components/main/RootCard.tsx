@@ -75,6 +75,7 @@ export function RootCard({ row }: RootCardProps) {
     seeding,
   } = useRoots();
   const starred = starredSlugs.includes(row.slug);
+  const starLabel = starred ? "Unstar" : "Star";
   const tracked = trackedBySlug[row.slug];
   const fileCount = tracked?.files ?? 0;
   const trackedBytes = tracked?.bytes ?? 0;
@@ -116,26 +117,33 @@ export function RootCard({ row }: RootCardProps) {
           className="flex min-w-0 flex-1 items-center gap-2.5 text-muted-foreground"
         >
           {conflicts > 0 ? (
-            <button
-              type="button"
-              aria-label={statusAria(row.status)}
-              onClick={() => openFirstConflict(row.slug)}
-              className="flex items-center gap-2 hover:text-foreground"
-            >
-              <span
-                aria-hidden
-                className={cn(
-                  "size-2 shrink-0 rounded-full",
-                  statusDotClass(row.status.kind),
-                )}
-              />
-              <Badge
-                variant="secondary"
-                className="h-5 min-w-5 px-1.5 text-xs tabular-nums"
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={statusAria(row.status)}
+                    onClick={() => openFirstConflict(row.slug)}
+                    className="flex items-center gap-2 hover:text-foreground"
+                  />
+                }
               >
-                {conflicts}
-              </Badge>
-            </button>
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-2 shrink-0 rounded-full",
+                    statusDotClass(row.status.kind),
+                  )}
+                />
+                <Badge
+                  variant="secondary"
+                  className="h-5 min-w-5 px-1.5 text-xs tabular-nums"
+                >
+                  {conflicts}
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>{statusAria(row.status)}</TooltipContent>
+            </Tooltip>
           ) : (
             <span
               aria-hidden
@@ -152,21 +160,28 @@ export function RootCard({ row }: RootCardProps) {
           </span>
         </span>
         <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            aria-label={starred ? "Unstar" : "Star"}
-            aria-pressed={starred}
-            onClick={() => toggleStar(row.slug)}
-            className={cn(
-              "rounded-md p-1.5 text-muted-foreground transition-colors duration-[var(--dur-short)] ease-[var(--ease-out)] hover:text-foreground",
-              starred && "text-foreground",
-            )}
-          >
-            <Star
-              aria-hidden
-              className={cn("size-3", starred && "fill-current")}
-            />
-          </button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={starLabel}
+                  aria-pressed={starred}
+                  onClick={() => toggleStar(row.slug)}
+                  className={cn(
+                    "rounded-md p-1.5 text-muted-foreground transition-colors duration-[var(--dur-short)] ease-[var(--ease-out)] hover:text-foreground",
+                    starred && "text-foreground",
+                  )}
+                />
+              }
+            >
+              <Star
+                aria-hidden
+                className={cn("size-3", starred && "fill-current")}
+              />
+            </TooltipTrigger>
+            <TooltipContent>{starLabel}</TooltipContent>
+          </Tooltip>
           <Tooltip>
             <TooltipTrigger
               render={

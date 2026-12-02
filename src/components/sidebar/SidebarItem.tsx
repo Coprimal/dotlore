@@ -1,4 +1,4 @@
-import { Loader2, Star, Unlink } from "lucide-react";
+import { Link, Loader2, Star } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { KeepAllMenuItems } from "@/components/tree/KeepAllMenuItems";
@@ -36,6 +36,8 @@ function statusDotClass(kind: RootStatus["kind"]): string {
       return "bg-status-error";
   }
 }
+
+const LINK_LABEL = "Link to a local folder";
 
 type SidebarItemProps = {
   id?: string;
@@ -101,6 +103,7 @@ export function SidebarItem({
   writeDisabled = false,
   dimmed = false,
 }: SidebarItemProps) {
+  const conflictLabel = `${conflictCount} ${conflictCount === 1 ? "conflict" : "conflicts"}`;
   const row = (
     <div
       id={id}
@@ -131,22 +134,29 @@ export function SidebarItem({
         <span className="min-w-0 flex-1 truncate text-sm">{label}</span>
       </button>
       {conflictCount > 0 && (
-        <button
-          type="button"
-          aria-label={`${conflictCount} ${conflictCount === 1 ? "conflict" : "conflicts"}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            (onConflictClick ?? onClick)();
-          }}
-          className="shrink-0"
-        >
-          <Badge
-            variant="secondary"
-            className="h-5 min-w-5 px-1.5 text-xs tabular-nums"
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={conflictLabel}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  (onConflictClick ?? onClick)();
+                }}
+                className="shrink-0"
+              />
+            }
           >
-            {conflictCount}
-          </Badge>
-        </button>
+            <Badge
+              variant="secondary"
+              className="h-5 min-w-5 px-1.5 text-xs tabular-nums"
+            >
+              {conflictCount}
+            </Badge>
+          </TooltipTrigger>
+          <TooltipContent>{conflictLabel}</TooltipContent>
+        </Tooltip>
       )}
       {count > 0 &&
         (countLabel ? (
@@ -181,23 +191,30 @@ export function SidebarItem({
         </HoverOnly>
       )}
       {linked === false && onLink && (
-        <button
-          type="button"
-          aria-label="Link to a local folder"
-          aria-busy={linking || undefined}
-          disabled={writeDisabled || linking}
-          onClick={(event) => {
-            event.stopPropagation();
-            onLink();
-          }}
-          className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
-        >
-          {linking ? (
-            <Loader2 aria-hidden className="size-3.5 animate-spin" />
-          ) : (
-            <Unlink aria-hidden className="size-3.5" />
-          )}
-        </button>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={LINK_LABEL}
+                aria-busy={linking || undefined}
+                disabled={writeDisabled || linking}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onLink();
+                }}
+                className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
+              />
+            }
+          >
+            {linking ? (
+              <Loader2 aria-hidden className="size-3.5 animate-spin" />
+            ) : (
+              <Link aria-hidden className="size-3.5" />
+            )}
+          </TooltipTrigger>
+          <TooltipContent>{LINK_LABEL}</TooltipContent>
+        </Tooltip>
       )}
     </div>
   );
@@ -225,7 +242,7 @@ export function SidebarItem({
       <ContextMenuTrigger render={<div className="w-full" />}>{row}</ContextMenuTrigger>
       <ContextMenuContent className="min-w-40">
         {keepAll === "loading" ? (
-          <ContextMenuItem disabled>Keep all from this machine</ContextMenuItem>
+          <ContextMenuItem disabled>Keep all from this Mac</ContextMenuItem>
         ) : keepMenu ? (
           <KeepAllMenuItems
             menu={keepMenu}

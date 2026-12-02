@@ -65,6 +65,8 @@ const RESULT_DEFAULT = 180;
 const RESULT_MIN = 80;
 /** Quiet period after ↑/↓ before scroll events may recompute `current`. */
 const NAV_SETTLE_MS = 150;
+const PREV_CHANGE_LABEL = "Previous change";
+const NEXT_CHANGE_LABEL = "Next change";
 
 type Summary = ReturnType<typeof slotSummary>;
 
@@ -542,6 +544,7 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
   const checked = siblingPath ? discard[siblingPath] !== false : true;
   const device = other?.label ?? "other device";
   const title = other ? otherTitle(other) : "from other device";
+  const expandLabel = expanded ? "Exit full window" : "Expand to full window";
 
   return (
     <div
@@ -562,7 +565,7 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
           {rel}
         </span>
         <span className="shrink-0 text-xs text-muted-foreground">
-          this machine vs {device}
+          this Mac vs {device}
         </span>
         <div className="ml-auto flex min-w-0 items-center gap-1">
           {sides && sides.cloud.length > 1
@@ -582,14 +585,21 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
                 </button>
               ))
             : null}
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={expanded ? "Exit full window" : "Expand to full window"}
-            onClick={() => setExpanded((current) => !current)}
-          >
-            {expanded ? <Minimize2 /> : <Maximize2 />}
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={expandLabel}
+                  onClick={() => setExpanded((current) => !current)}
+                />
+              }
+            >
+              {expanded ? <Minimize2 /> : <Maximize2 />}
+            </TooltipTrigger>
+            <TooltipContent>{expandLabel}</TooltipContent>
+          </Tooltip>
         </div>
       </header>
 
@@ -616,10 +626,10 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
         <div className="flex min-h-0 flex-1 items-center justify-center px-6">
           <div className="flex w-full max-w-lg gap-3">
             <BinaryCard
-              label="THIS MACHINE"
-              device="this machine"
+              label="THIS MAC"
+              device="this Mac"
               bytes={sides?.mine.bytesLen ?? 0}
-              actionLabel="Keep this machine"
+              actionLabel="Keep this Mac"
               disabled={locked}
               onKeep={() => {
                 void handleBinary("mine");
@@ -641,7 +651,7 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
         <>
           <div className="grid shrink-0 grid-cols-2 border-b border-border text-label text-muted-foreground">
             <div className="flex items-center justify-between gap-2 px-pad-x py-1">
-              THIS MACHINE
+              THIS MAC
               <Button variant="ghost" size="xs" onClick={() => handleKeepAll("a")}>
                 Keep all
               </Button>
@@ -672,27 +682,41 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
           <div className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center px-pad-x py-1 text-label text-muted-foreground">
             <span>Result</span>
             <div className="flex items-center gap-1">
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                aria-label="Previous conflict"
-                disabled={total === 0 || current <= 0}
-                onClick={() => navigateRef.current?.(current - 1)}
-              >
-                <ChevronUp />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={PREV_CHANGE_LABEL}
+                      disabled={total === 0 || current <= 0}
+                      onClick={() => navigateRef.current?.(current - 1)}
+                    />
+                  }
+                >
+                  <ChevronUp />
+                </TooltipTrigger>
+                <TooltipContent>{PREV_CHANGE_LABEL}</TooltipContent>
+              </Tooltip>
               <span className="min-w-8 text-center tabular-nums">
                 {total === 0 ? "0/0" : `${current + 1}/${total}`}
               </span>
-              <Button
-                variant="ghost"
-                size="icon-xs"
-                aria-label="Next conflict"
-                disabled={total === 0 || current >= total - 1}
-                onClick={() => navigateRef.current?.(current + 1)}
-              >
-                <ChevronDown />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={NEXT_CHANGE_LABEL}
+                      disabled={total === 0 || current >= total - 1}
+                      onClick={() => navigateRef.current?.(current + 1)}
+                    />
+                  }
+                >
+                  <ChevronDown />
+                </TooltipTrigger>
+                <TooltipContent>{NEXT_CHANGE_LABEL}</TooltipContent>
+              </Tooltip>
             </div>
           </div>
           <div ref={resultParentRef} className="min-h-0 flex-1 overflow-hidden" />

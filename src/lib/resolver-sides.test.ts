@@ -30,7 +30,7 @@ describe("resolverSides", () => {
     const sides = resolverSides(dto([sibling({ path: "CLAUDE.conflict-11111111-abc1234.md" })]));
     expect(sides.mine).toEqual({
       source: null,
-      label: "this machine",
+      label: "this Mac",
       text: "live text",
       bytesLen: 9,
     });
@@ -53,7 +53,7 @@ describe("resolverSides", () => {
     );
     expect(sides.mine).toEqual({
       source: "CLAUDE.conflict-aaaaaaaa-def5678.md",
-      label: "this machine",
+      label: "this Mac",
       text: "my text",
       bytesLen: 7,
     });
@@ -83,7 +83,7 @@ describe("resolverSides", () => {
     expect(sides.mine.text).toBe("first");
     expect(sides.cloud.map((s) => [s.source, s.label])).toEqual([
       [null, "synced version"],
-      ["a.conflict-aaaaaaaa-2222222.md", "this machine (other copy)"],
+      ["a.conflict-aaaaaaaa-2222222.md", "this Mac (other copy)"],
     ]);
   });
 });

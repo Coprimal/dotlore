@@ -199,7 +199,7 @@ describe("errors panel", () => {
     render([], failures);
     const dismiss = clicks.get("Dismiss");
     expect(dismiss).toHaveLength(2);
-    dismiss?.[1]?.();
+    dismiss?.[1]?.({ nativeEvent: new Event("click") });
     expect(dismissError).toHaveBeenCalledExactlyOnceWith(3);
   });
 

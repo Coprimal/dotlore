@@ -298,7 +298,7 @@ export function FileViewer({ slug, rel }: FileViewerProps) {
       rel={rel}
       content={content}
       error={error}
-      actions={<FileHeaderActions path={livePath} />}
+      actions={<FileHeaderActions path={livePath} slug={slug} rel={rel} />}
     />
   );
 }

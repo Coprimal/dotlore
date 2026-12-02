@@ -240,15 +240,22 @@ function CommandErrorItem({ entry }: { entry: ErrorLogEntry }) {
           {new Date(entry.at).toLocaleTimeString()}
         </time>
       </div>
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        className="shrink-0 text-muted-foreground"
-        aria-label="Dismiss"
-        onClick={() => dismissError(entry.id)}
-      >
-        <X aria-hidden />
-      </Button>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="shrink-0 text-muted-foreground"
+              aria-label="Dismiss"
+              onClick={() => dismissError(entry.id)}
+            />
+          }
+        >
+          <X aria-hidden />
+        </TooltipTrigger>
+        <TooltipContent>Dismiss</TooltipContent>
+      </Tooltip>
     </li>
   );
 }

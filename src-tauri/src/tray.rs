@@ -495,7 +495,7 @@ fn build_menu(app: &AppHandle, view: &TrayView) -> tauri::Result<Menu<tauri::Wry
         match row.as_deref() {
             None => menu = menu.separator(),
             Some("Open Dotlore") => menu = menu.text(ID_OPEN, "Open Dotlore"),
-            Some("Sync Now") => menu = menu.text(ID_SYNC, "Sync Now"),
+            Some("Sync now") => menu = menu.text(ID_SYNC, "Sync now"),
             Some("Unlock…") => menu = menu.text(ID_UNLOCK, "Unlock…"),
             Some("Lock now") => menu = menu.text(ID_LOCK, "Lock now"),
             Some("Settings…") => menu = menu.text(ID_SETTINGS, "Settings…"),
@@ -550,7 +550,7 @@ pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
     }
     items.push(None);
     items.push(Some("Open Dotlore".to_string()));
-    items.push(Some("Sync Now".to_string()));
+    items.push(Some("Sync now".to_string()));
     if view.encryption_on {
         items.push(Some(
             if view.unlocked {
@@ -647,7 +647,7 @@ mod tests {
                 Some("Error: cycle failed".into()),
                 None,
                 Some("Open Dotlore".into()),
-                Some("Sync Now".into()),
+                Some("Sync now".into()),
                 None,
                 Some("Settings…".into()),
                 None,
@@ -672,7 +672,7 @@ mod tests {
             vec![
                 None,
                 Some("Open Dotlore".into()),
-                Some("Sync Now".into()),
+                Some("Sync now".into()),
                 None,
                 Some("Settings…".into()),
                 None,

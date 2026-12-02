@@ -39,12 +39,12 @@ export function resolverSides(dto: ResolutionDto): ResolverSides {
   }));
   const index = dto.siblings.findIndex((s) => s.is_me);
   if (index < 0) {
-    return { mine: { ...live, label: "this machine" }, cloud: siblings };
+    return { mine: { ...live, label: "this Mac" }, cloud: siblings };
   }
-  const mine = { ...siblings[index], label: "this machine" };
+  const mine = { ...siblings[index], label: "this Mac" };
   // A second loss on the same path leaves another `is_me` sibling.
   const rest = siblings
-    .map((side, i) => (dto.siblings[i].is_me ? { ...side, label: "this machine (other copy)" } : side))
+    .map((side, i) => (dto.siblings[i].is_me ? { ...side, label: "this Mac (other copy)" } : side))
     .filter((_, i) => i !== index);
   return { mine, cloud: [live, ...rest] };
 }

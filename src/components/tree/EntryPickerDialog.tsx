@@ -497,7 +497,7 @@ function TrackMark({
         )}
         onClick={onClick}
       >
-        {tracked ? "untrack" : "track"}
+        {tracked ? "Untrack" : "Track"}
       </Button>
     </span>
   );

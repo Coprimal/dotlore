@@ -22,3 +22,8 @@ export function defaultSlug(path: string): string {
   const slug = sanitize(name);
   return slug.length > 0 ? slug : "root";
 }
+
+/** `[a-z0-9]+(-[a-z0-9]+)*`, the rule core `check_slug` and `valid_slug` hold slugs to. */
+export function isValidSlug(slug: string): boolean {
+  return /^[a-z0-9]+(-[a-z0-9]+)*$/.test(slug);
+}

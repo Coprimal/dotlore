@@ -657,7 +657,7 @@ export function FileTree() {
         ) : null}
         {!root.linked ? (
           <p className="px-2 py-1.5 text-sm text-muted-foreground">
-            This folder is in your cloud but not linked on this machine. Use the
+            This folder is in your cloud but not linked on this Mac. Use the
             link button on its sidebar row to pick a local folder.
           </p>
         ) : null}

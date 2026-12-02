@@ -489,7 +489,7 @@ describe("Sidebar keep-all", () => {
     expect(html).toContain('aria-label="3 conflicts"');
     expect(html).not.toContain('aria-label="Go to location"');
     expect(html).not.toContain('aria-label="Remove"');
-    expect(html).not.toContain("Keep all from this machine for");
+    expect(html).not.toContain("Keep all from this Mac for");
     expect(menuOpenHandlers).toHaveLength(1);
     menuOpenHandlers[0]?.(true);
     expect(conflicts).toHaveBeenCalledTimes(1);

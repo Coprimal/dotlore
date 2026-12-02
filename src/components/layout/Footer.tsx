@@ -43,6 +43,8 @@ function heldLabel(held: number): string {
 }
 
 const LOCKED_LABEL = "Encryption is on — locked. Unlock Dotlore";
+const PREV_FILE_LABEL = "Previous conflicted file";
+const NEXT_FILE_LABEL = "Next conflicted file";
 
 const UNKNOWN_UPLOAD: UploadState = { kind: "Unknown" };
 const UPLOAD_POLL_MS = 5000;
@@ -295,18 +297,25 @@ export function Footer() {
             <span className="truncate">Working…</span>
           </>
         ) : status.glyph === "warn" ? (
-          <Button
-            variant="ghost"
-            size="xs"
-            className="-ml-1.5 min-w-0 gap-2 px-1.5 font-normal"
-            aria-label={`${status.text} — show them`}
-            onClick={showConflicts}
-          >
-            <span className={cn("shrink-0 leading-none", status.color)} aria-hidden>
-              ▲
-            </span>
-            <span className="truncate">{status.text}</span>
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="-ml-1.5 min-w-0 gap-2 px-1.5 font-normal"
+                  aria-label={`${status.text} — show them`}
+                  onClick={showConflicts}
+                />
+              }
+            >
+              <span className={cn("shrink-0 leading-none", status.color)} aria-hidden>
+                ▲
+              </span>
+              <span className="truncate">{status.text}</span>
+            </TooltipTrigger>
+            <TooltipContent>{`${status.text} — show them`}</TooltipContent>
+          </Tooltip>
         ) : status.glyph === "held" ? (
           <Tooltip>
             <TooltipTrigger
@@ -328,19 +337,26 @@ export function Footer() {
         ) : status.glyph === "spin" ? (
           <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />
         ) : status.glyph === "error" ? (
-          <Button
-            variant="ghost"
-            size="xs"
-            className="-ml-1.5 min-w-0 gap-2.5 px-1.5 font-normal"
-            aria-label={`${status.text} — show details`}
-            onClick={showErrors}
-          >
-            <span
-              className={cn("size-2.5 shrink-0 rounded-full", status.color)}
-              aria-hidden
-            />
-            <span className="truncate">{status.text}</span>
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="-ml-1.5 min-w-0 gap-2.5 px-1.5 font-normal"
+                  aria-label={`${status.text} — show details`}
+                  onClick={showErrors}
+                />
+              }
+            >
+              <span
+                className={cn("size-2.5 shrink-0 rounded-full", status.color)}
+                aria-hidden
+              />
+              <span className="truncate">{status.text}</span>
+            </TooltipTrigger>
+            <TooltipContent>{`${status.text} — show details`}</TooltipContent>
+          </Tooltip>
         ) : (
           <span
             className={cn("size-2.5 shrink-0 rounded-full", status.color)}
@@ -383,35 +399,49 @@ export function Footer() {
       </div>
       {resolvingRel && selectedSlug ? (
         <div className="flex shrink-0 items-center gap-2 tabular-nums">
-          <Button
-            variant="ghost"
-            size="xs"
-            className="text-muted-foreground"
-            disabled={!canStep}
-            aria-label="Previous conflict"
-            onClick={() => stepConflict(-1)}
-          >
-            ←
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="text-muted-foreground"
+                  disabled={!canStep}
+                  aria-label={PREV_FILE_LABEL}
+                  onClick={() => stepConflict(-1)}
+                />
+              }
+            >
+              ←
+            </TooltipTrigger>
+            <TooltipContent>{PREV_FILE_LABEL}</TooltipContent>
+          </Tooltip>
           <span>
             {resolverI} of {resolverN} conflicts
           </span>
-          <Button
-            variant="ghost"
-            size="xs"
-            className="text-muted-foreground"
-            disabled={!canStep}
-            aria-label="Next conflict"
-            onClick={() => stepConflict(1)}
-          >
-            →
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="text-muted-foreground"
+                  disabled={!canStep}
+                  aria-label={NEXT_FILE_LABEL}
+                  onClick={() => stepConflict(1)}
+                />
+              }
+            >
+              →
+            </TooltipTrigger>
+            <TooltipContent>{NEXT_FILE_LABEL}</TooltipContent>
+          </Tooltip>
         </div>
       ) : (
         <div className="shrink-0 tabular-nums">
           {roots.length === allRoots.length
-            ? `${roots.length} roots`
-            : `${roots.length} of ${allRoots.length} roots linked`}{" "}
+            ? `${roots.length} ${roots.length === 1 ? "project" : "projects"}`
+            : `${roots.length} of ${allRoots.length} ${allRoots.length === 1 ? "project" : "projects"} linked`}{" "}
           · {filesTracked} files tracked ·{" "}
           {formatBytes(bytesTracked)} · {conflicts} conflicts
         </div>

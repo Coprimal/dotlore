@@ -530,7 +530,7 @@ describe("SettingsSensitive", () => {
     expect(html).toContain('id="sensitive-patterns"');
     expect(html).toContain('placeholder="e.g. *.pem"');
     expect(html).toContain(
-      "Files matching these names are marked sensitive and need confirmation before tracking. Lines starting with ! are exceptions.",
+      "Files matching these names are marked sensitive and need confirmation before tracking. A line starting with ! makes an exception to your custom lines only; built-in lines always apply.",
     );
     for (const line of loaded) expect(html).toContain(`Remove ${line}`);
   });
@@ -553,6 +553,9 @@ describe("SettingsSensitive", () => {
     expect(html).not.toContain("Remove *.pem");
     expect(html).not.toContain("Remove !credentials*.md");
     expect(html).toContain('aria-label="Built in: always sensitive"');
+    expect(html).toContain(
+      'aria-label="Built in exception: not sensitive unless a custom line matches"',
+    );
     expect(html).toContain("Remove id_rsa");
   });
 

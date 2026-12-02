@@ -613,7 +613,7 @@ export function SettingsSensitive() {
       )}
       <SettingsSeedList
         id="sensitive-patterns"
-        hint="Files matching these names are marked sensitive and need confirmation before tracking. Lines starting with ! are exceptions."
+        hint="Files matching these names are marked sensitive and need confirmation before tracking. A line starting with ! makes an exception to your custom lines only; built-in lines always apply."
         lines={lines}
         fixedLines={builtins}
         disabled={locked}

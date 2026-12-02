@@ -1,3 +1,5 @@
+import { useRef, useState } from "react";
+
 import {
   AlertDialog,
   AlertDialogAction,
@@ -16,6 +18,10 @@ type RemoveRootAlertProps = {
   name: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** `unlink` asks before `onUnlink`; the default removes from Dotlore. */
+  variant?: "remove" | "unlink";
+  /** Runs the unlink; the dialog stays open, pending, until it settles. */
+  onUnlink?: (slug: string) => Promise<void>;
 };
 
 export function RemoveRootAlert({
@@ -23,8 +29,58 @@ export function RemoveRootAlert({
   name,
   open,
   onOpenChange,
+  variant = "remove",
+  onUnlink,
 }: RemoveRootAlertProps) {
   const { refreshRoots, locked } = useRoots();
+  // The slug being unlinked. One alert serves every row, so a dialog reopened
+  // on another row is not closed when an earlier unlink settles.
+  const [unlinking, setUnlinking] = useState<string | null>(null);
+  const slugRef = useRef(slug);
+  slugRef.current = slug;
+
+  /** Not awaited by the click: Cancel and Escape still close the dialog. */
+  async function confirmUnlink() {
+    if (slug === null || locked || unlinking !== null || !onUnlink) return;
+    const target = slug;
+    setUnlinking(target);
+    try {
+      await onUnlink(target);
+    } finally {
+      setUnlinking(null);
+      if (slugRef.current === target) onOpenChange(false);
+    }
+  }
+
+  if (variant === "unlink") {
+    return (
+      <AlertDialog open={open} onOpenChange={onOpenChange}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Unlink {name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Stop syncing this folder on this Mac. Your files stay; link it
+              again by choosing the folder.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={locked || slug === null || unlinking !== null}
+              onClick={(event) => {
+                event.preventDefault();
+                void confirmUnlink();
+              }}
+            >
+              {unlinking !== null && unlinking === slug
+                ? "Unlinking…"
+                : "Unlink"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    );
+  }
 
   /** Closes first: the remove runs as a footer task, the window stays usable. */
   async function confirm() {

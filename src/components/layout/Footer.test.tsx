@@ -93,7 +93,7 @@ describe("conflict entry point", () => {
     expect(html).toContain("2 conflicts");
     const open = clicks.get("2 conflicts — show them");
     expect(open).toBeTypeOf("function");
-    open?.();
+    open?.({ nativeEvent: new Event("click") });
     expect(showConflicts).toHaveBeenCalledOnce();
   });
 
@@ -106,7 +106,7 @@ describe("conflict entry point", () => {
     expect(html).toContain("2 errors");
     const open = clicks.get("2 errors — show details");
     expect(open).toBeTypeOf("function");
-    open?.();
+    open?.({ nativeEvent: new Event("click") });
     expect(showErrors).toHaveBeenCalledOnce();
   });
 
@@ -121,7 +121,7 @@ describe("conflict entry point", () => {
     expect(html).not.toContain(">Synced<");
     const open = clicks.get("1 error — show details");
     expect(open).toBeTypeOf("function");
-    open?.();
+    open?.({ nativeEvent: new Event("click") });
     expect(showErrors).toHaveBeenCalledOnce();
   });
 
@@ -134,7 +134,7 @@ describe("conflict entry point", () => {
     });
     expect(html).toContain("1 error");
     expect(html).not.toContain("Nothing tracked");
-    clicks.get("1 error — show details")?.();
+    clicks.get("1 error — show details")?.({ nativeEvent: new Event("click") });
     expect(showErrors).toHaveBeenCalledOnce();
   });
 
@@ -147,7 +147,7 @@ describe("conflict entry point", () => {
     });
     expect(html).toContain("1 error");
     expect(html).not.toContain("No cloud folder set");
-    clicks.get("1 error — show details")?.();
+    clicks.get("1 error — show details")?.({ nativeEvent: new Event("click") });
     expect(showErrors).toHaveBeenCalledOnce();
   });
 
@@ -162,12 +162,12 @@ describe("conflict entry point", () => {
     const html = wrap(<Footer />, { roots: [row("a", { kind: "Synced" }), unlinked] });
     expect(html).toContain("Synced");
     expect(html).not.toContain("Pending");
-    expect(html).toContain("1 of 2 roots linked");
+    expect(html).toContain("1 of 2 projects linked");
   });
 
   it("shows a plain root count when every root is linked", () => {
     const html = wrap(<Footer />, { roots: [row("a", { kind: "Synced" }), row("b", { kind: "Synced" })] });
-    expect(html).toContain("2 roots ·");
+    expect(html).toContain("2 projects ·");
     expect(html).not.toContain("linked");
   });
 

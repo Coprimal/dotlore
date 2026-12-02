@@ -7,6 +7,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { compareAlpha } from "@/lib/order";
 
 const FIXED_LABEL = "Built in: always sensitive";
+const FIXED_EXCEPTION_LABEL = "Built in exception: not sensitive unless a custom line matches";
+
+function fixedLabel(line: string): string {
+  return line.startsWith("!") ? FIXED_EXCEPTION_LABEL : FIXED_LABEL;
+}
 
 export function SettingsSeedList({
   id,
@@ -75,26 +80,33 @@ export function SettingsSeedList({
                   render={
                     <span
                       className="inline-flex size-6 shrink-0 items-center justify-center text-muted-foreground"
-                      aria-label={FIXED_LABEL}
+                      aria-label={fixedLabel(line)}
                     />
                   }
                 >
                   <Lock aria-hidden className="size-3" />
                 </TooltipTrigger>
-                <TooltipContent>{FIXED_LABEL}</TooltipContent>
+                <TooltipContent>{fixedLabel(line)}</TooltipContent>
               </Tooltip>
             ) : (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                className="text-muted-foreground"
-                aria-label={`Remove ${line}`}
-                disabled={disabled}
-                onClick={() => removeLine(line)}
-              >
-                <X aria-hidden />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="text-muted-foreground"
+                      aria-label={`Remove ${line}`}
+                      disabled={disabled}
+                      onClick={() => removeLine(line)}
+                    />
+                  }
+                >
+                  <X aria-hidden />
+                </TooltipTrigger>
+                <TooltipContent>{`Remove ${line}`}</TooltipContent>
+              </Tooltip>
             )}
           </div>
         ))}
@@ -128,16 +140,24 @@ export function SettingsSeedList({
           commitAdd();
         }}
       />
-      <Button
-        type="button"
-        variant="secondary"
-        size="sm"
-        className="shrink-0 text-xs"
-        disabled={disabled}
-        onClick={commitAdd}
-      >
-        Add
-      </Button>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              className="shrink-0 text-xs"
+              aria-label="Add"
+              disabled={disabled}
+              onClick={commitAdd}
+            />
+          }
+        >
+          Add
+        </TooltipTrigger>
+        <TooltipContent>Add</TooltipContent>
+      </Tooltip>
       {action}
     </div>
   );

@@ -44,7 +44,7 @@ function icon(paths: string[]): SVGSVGElement {
 }
 
 function toggleLabel(side: Side, picked: boolean): string {
-  const what = side === "a" ? "this machine's lines" : "cloud lines";
+  const what = side === "a" ? "this Mac's lines" : "cloud lines";
   return `${picked ? "Remove" : "Add"} ${what}`;
 }
 

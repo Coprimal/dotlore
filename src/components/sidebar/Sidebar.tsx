@@ -288,6 +288,7 @@ export function Sidebar() {
     slug: string;
   } | null>(null);
   const [removeTarget, setRemoveTarget] = useState<RootRow | null>(null);
+  const [unlinkTarget, setUnlinkTarget] = useState<RootRow | null>(null);
   const [linkingSlug, setLinkingSlug] = useState<string | null>(null);
   const [unlinkingSlug, setUnlinkingSlug] = useState<string | null>(null);
   const [menuSession, setMenuSession] = useState<RootMenuSession | null>(null);
@@ -485,7 +486,7 @@ export function Sidebar() {
         onToggleStar={() => toggleStar(row.slug)}
         onLink={() => void handleLink(row.slug)}
         onRemove={() => setRemoveTarget(row)}
-        onUnlink={row.linked ? () => void handleUnlink(row.slug) : undefined}
+        onUnlink={row.linked ? () => setUnlinkTarget(row) : undefined}
         onReveal={
           row.linked && row.path
             ? () => {
@@ -527,7 +528,7 @@ export function Sidebar() {
   }
 
   return (
-    <nav aria-label="Roots" className="flex h-full min-h-0 flex-col">
+    <nav aria-label="Projects" className="flex h-full min-h-0 flex-col">
       <div data-tour="search" className="flex items-center gap-2 px-3 pt-3 pb-2">
         <SearchBar value={query} onChange={setQuery} />
       </div>
@@ -684,11 +685,21 @@ export function Sidebar() {
       />
       <RemoveRootAlert
         slug={removeTarget?.slug ?? null}
-        name={removeTarget?.name ?? "this root"}
+        name={removeTarget?.name ?? "this project"}
         open={removeTarget !== null}
         onOpenChange={(open) => {
           if (!open) setRemoveTarget(null);
         }}
+      />
+      <RemoveRootAlert
+        variant="unlink"
+        slug={unlinkTarget?.slug ?? null}
+        name={unlinkTarget?.name ?? "this project"}
+        open={unlinkTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setUnlinkTarget(null);
+        }}
+        onUnlink={handleUnlink}
       />
       <QuickResolveDialog
         slug={keepSelection?.slug ?? ""}

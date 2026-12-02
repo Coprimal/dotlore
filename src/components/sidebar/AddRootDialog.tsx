@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useRoots } from "@/lib/roots";
+import { isValidSlug } from "@/lib/slug";
 
 type AddRootDialogProps = {
   path: string;
@@ -35,9 +36,11 @@ export function AddRootDialog({
     setClosing(false);
   }, [open, defaultSlug]);
 
+  const trimmed = slug.trim();
+  const valid = isValidSlug(trimmed);
+
   function submit() {
-    const trimmed = slug.trim();
-    if (trimmed.length === 0 || closing) return;
+    if (!valid || closing) return;
     setClosing(true);
     onOpenChange(false);
     void addProject(path, trimmed);
@@ -55,20 +58,36 @@ export function AddRootDialog({
         >
           <DialogHeader>
             <DialogTitle>Add to Dotlore</DialogTitle>
-            <DialogDescription id="add-root-slug-label">
-              Slug for{" "}
-              <span className="font-mono break-all text-foreground">{path}</span>
+            <DialogDescription>
+              Syncs{" "}
+              <span className="font-mono break-all text-foreground">{path}</span>{" "}
+              between your Macs.
             </DialogDescription>
           </DialogHeader>
-          <Input
-            id="add-root-slug"
-            aria-labelledby="add-root-slug-label"
-            value={slug}
-            onChange={(event) => setSlug(event.target.value)}
-            autoComplete="off"
-            spellCheck={false}
-            disabled={locked || closing}
-          />
+          <div className="flex flex-col gap-2">
+            <label id="add-root-slug-label" htmlFor="add-root-slug" className="text-sm">
+              Cloud name
+            </label>
+            <Input
+              id="add-root-slug"
+              aria-describedby={valid ? "add-root-slug-hint" : "add-root-slug-hint add-root-slug-error"}
+              aria-invalid={!valid}
+              value={slug}
+              onChange={(event) => setSlug(event.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              disabled={locked || closing}
+            />
+            <p id="add-root-slug-hint" className="text-xs text-muted-foreground">
+              The same name on every Mac links the same project.
+            </p>
+            {valid ? null : (
+              <p id="add-root-slug-error" className="text-xs text-destructive">
+                Use lowercase letters, digits and single hyphens, with no hyphen at the
+                start or end.
+              </p>
+            )}
+          </div>
           <DialogFooter>
             <Button
               type="button"
@@ -78,7 +97,7 @@ export function AddRootDialog({
             >
               Cancel
             </Button>
-            <Button type="submit" disabled={closing || slug.trim().length === 0}>
+            <Button type="submit" disabled={closing || !valid}>
               Add
             </Button>
           </DialogFooter>
