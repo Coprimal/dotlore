@@ -186,6 +186,8 @@ pub struct OnboardingStateDto {
 pub struct WipeReportDto {
     pub readded: Vec<String>,
     pub failed: Vec<WipeFailureDto>,
+    /// False only when enabling encryption could not publish the key wrap.
+    pub key_wrap_published: bool,
 }
 
 /// One slug [`wipe_cloud_data`] could not re-add.
@@ -1807,6 +1809,7 @@ fn wipe_report_dto(report: WipeReport) -> WipeReportDto {
             .into_iter()
             .map(|(slug, error)| WipeFailureDto { slug, error })
             .collect(),
+        key_wrap_published: report.key_wrap_published,
     }
 }
 

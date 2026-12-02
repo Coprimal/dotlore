@@ -1,3 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
 /** Mirrors `engine::RootStatus` (`#[serde(tag = "kind", content = "detail")]`). */
 export type RootStatus =
   | { kind: "Synced" }
@@ -229,3 +232,95 @@ export type RestoreResult =
       /** Adding the copies to the include-list failed after the files were written. */
       track_error: string | null;
     };
+
+/** Mirrors `config::LockPolicy` (`tag = "kind"`, snake_case). */
+export type LockPolicy =
+  | { kind: "until_quit" }
+  | { kind: "on_screen_lock" }
+  | { kind: "idle_minutes"; /** 1..=1440 */ minutes: number };
+
+/** The synced `encryption_choice`; `null` = not asked yet on this cloud. */
+export type EncryptionChoice = "plain" | "encrypted";
+
+/** Mirrors `commands::EncryptionStatusDto` (snake_case fields). */
+export type EncryptionStatus = {
+  /** The joined epoch is encrypted (format 2). */
+  enabled: boolean;
+  unlocked: boolean;
+  policy: LockPolicy;
+  /** Names of other Macs that may not join an encrypted epoch. */
+  outdated_devices: string[];
+  /** The re-key / downgrade notice until it is dismissed. */
+  notice: string | null;
+  choice: EncryptionChoice | null;
+  joining: boolean;
+  /** The cloud's settings are fully merged and the write gate is open. */
+  settings_merged: boolean;
+  cloud_has_peer_data: boolean;
+  epoch_id: string | null;
+  enabled_by: string | null;
+  key_cached: boolean;
+};
+
+/** Mirrors `engine::Seen`: the cloud state a choice dialog showed. */
+export type WipeSeen = {
+  epoch_id: string | null;
+  choice: EncryptionChoice | null;
+};
+
+/** Mirrors `state::SessionPayload` (`dotlore://session`). */
+export type SessionPayload = {
+  encryption_on: boolean;
+  unlocked: boolean;
+  notice: string | null;
+};
+
+/** Mirrors `commands::OnboardingStateDto`. */
+export type OnboardingState = { pending: boolean };
+
+/** Mirrors `commands::LOCKED_ERROR`: a Secret read or write refused while locked. */
+export const LOCKED_ERROR = "locked: unlock Dotlore to continue";
+
+/** The backend's locked refusal, bare or after a caller's label prefix. */
+export function isLockedError(message: string): boolean {
+  return message.endsWith(LOCKED_ERROR);
+}
+
+/** Not decided yet (README design rule 11): `encrypted` on a plain cloud counts. */
+export function undecided(status: EncryptionStatus): boolean {
+  return !status.enabled && status.choice !== "plain";
+}
+
+/**
+ * True once when the tray's "Unlock…" row built this window. Kept out of
+ * `@/lib/ipc`, whose closed test mock factories would throw on a new export.
+ */
+export function takeOpenUnlock(): Promise<boolean> {
+  return invoke("take_open_unlock");
+}
+
+const unlockRequests = new Set<() => void>();
+
+/**
+ * Ask the hosted unlock dialog to open: every Unlock button, and a write that
+ * met a locked refusal (`run` / `runTask`). Kept out of `@/lib/ipc` for the
+ * same reason as `takeOpenUnlock`.
+ */
+export function requestUnlockDialog(): void {
+  for (const listener of unlockRequests) listener();
+}
+
+/** The hosted `UnlockDialog` subscribes; returns the unsubscribe. */
+export function onUnlockRequest(listener: () => void): () => void {
+  unlockRequests.add(listener);
+  return () => {
+    unlockRequests.delete(listener);
+  };
+}
+
+/** `dotlore://open-unlock`, from the tray's "Unlock…" row. */
+export function listenOpenUnlock(handler: () => void): Promise<UnlistenFn> {
+  return listen("dotlore://open-unlock", () => {
+    handler();
+  });
+}

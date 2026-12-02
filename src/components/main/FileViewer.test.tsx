@@ -7,9 +7,9 @@ import {
   RootsContext,
   type RootsContextValue,
 } from "@/lib/roots";
-import type { FileContent, RootRow } from "@/lib/types";
+import type { FileContent, RootRow, SessionPayload } from "@/lib/types";
 
-import { FilePane, FileViewer } from "./FileViewer";
+import { FilePane, FileViewer, sessionAction } from "./FileViewer";
 
 const row: RootRow = {
   slug: "dotlore",
@@ -79,13 +79,16 @@ describe("FileViewer word wrap", () => {
   });
 });
 
-function renderPane(content: FileContent | null): string {
+function renderPane(
+  content: FileContent | null,
+  error: string | null = null,
+): string {
   return renderToStaticMarkup(
     <TooltipProvider>
       <FilePane
         rel="CLAUDE.md"
         content={content}
-        error={null}
+        error={error}
         actions={<button type="button" aria-label="Restore" />}
       />
     </TooltipProvider>,
@@ -109,5 +112,43 @@ describe("FilePane", () => {
     expect(renderPane({ ...base, binary: true })).toContain(
       "Binary file — 42 bytes",
     );
+  });
+
+  it("shows the locked placeholder with an Unlock button, no content", () => {
+    // The backend's `LOCKED_ERROR` literal (mirrored in `src/lib/types.ts`).
+    const html = renderPane(null, "locked: unlock Dotlore to continue");
+    expect(html).toMatch(/<button[^>]*aria-label="[^"]*Unlock[^"]*"/);
+    expect(html).not.toContain('aria-label="Loading file"');
+  });
+});
+
+describe("sessionAction", () => {
+  const lockedPayload: SessionPayload = {
+    encryption_on: true,
+    unlocked: false,
+    notice: null,
+  };
+  const unlockedPayload: SessionPayload = { ...lockedPayload, unlocked: true };
+  const plainPayload: SessionPayload = {
+    ...lockedPayload,
+    encryption_on: false,
+  };
+
+  it("re-reads a shown or loading pane when the session locks", () => {
+    expect(sessionAction(lockedPayload, false)).toBe("reread");
+  });
+
+  it("re-reads a locked pane when the session unlocks", () => {
+    expect(sessionAction(unlockedPayload, true)).toBe("reread");
+  });
+
+  it("re-reads a locked pane when encryption turns off", () => {
+    expect(sessionAction(plainPayload, true)).toBe("reread");
+  });
+
+  it("does nothing otherwise", () => {
+    expect(sessionAction(lockedPayload, true)).toBe("none");
+    expect(sessionAction(unlockedPayload, false)).toBe("none");
+    expect(sessionAction(plainPayload, false)).toBe("none");
   });
 });

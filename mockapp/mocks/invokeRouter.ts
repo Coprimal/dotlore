@@ -1,15 +1,18 @@
 import { defaultSlug } from "@/lib/slug";
-import type {
-  EntryKind,
-  EntryView,
-  FileContent,
-  InspectedEntryDto,
-  PickerRow,
-  RestoreResult,
-  RootRow,
-  TrashFile,
-  TrashPass,
-  TrashProject,
+import {
+  LOCKED_ERROR,
+  type EncryptionStatus,
+  type EntryKind,
+  type EntryView,
+  type FileContent,
+  type InspectedEntryDto,
+  type LockPolicy,
+  type PickerRow,
+  type RestoreResult,
+  type RootRow,
+  type TrashFile,
+  type TrashPass,
+  type TrashProject,
 } from "@/lib/types";
 
 import {
@@ -21,6 +24,7 @@ import {
 import { __emit } from "./event";
 import { MOCK_FILE_PATHS } from "./plugin-dialog";
 import {
+  clearHeld,
   fileRecord,
   gdriveMounts,
   historyKey,
@@ -49,6 +53,96 @@ function argString(args: Record<string, unknown>, key: string): string {
 
 function emitStatus(error: string | null = null): void {
   __emit("dotlore://status", { roots: store.roots, error });
+}
+
+function emitSession(): void {
+  const { enabled, unlocked, notice } = store.encryption;
+  __emit("dotlore://session", { encryption_on: enabled, unlocked, notice });
+}
+
+/** Mirrors `engine::MIN_PASSWORD_CHARS`. */
+const MIN_PASSWORD_CHARS = 10;
+/** The Mac a wipe from this window names as the one that enabled encryption. */
+const THIS_MAC = "MacBook Pro";
+
+function encryptionView(): EncryptionStatus {
+  const enc = store.encryption;
+  return {
+    enabled: enc.enabled,
+    unlocked: enc.unlocked,
+    policy: { ...enc.policy },
+    outdated_devices: [...enc.outdated_devices],
+    notice: enc.notice,
+    choice: enc.choice,
+    joining: enc.joining,
+    settings_merged: enc.settings_merged,
+    cloud_has_peer_data: enc.cloud_has_peer_data,
+    epoch_id: enc.epoch_id,
+    enabled_by: enc.enabled_by,
+    key_cached: enc.key_cached,
+  };
+}
+
+/** A Secret file's content is refused while the mock is encrypted and locked. */
+function refuseWhileLocked(rel: string): void {
+  const { enabled, unlocked } = store.encryption;
+  if (enabled && !unlocked && mockSensitivity(rel, store.sensitivePatterns) === "secret") {
+    throw new Error(LOCKED_ERROR);
+  }
+}
+
+function requirePassword(password: unknown): string {
+  if (typeof password !== "string" || [...password].length < MIN_PASSWORD_CHARS) {
+    throw new Error(`the password must have at least ${MIN_PASSWORD_CHARS} characters`);
+  }
+  return password;
+}
+
+function lockPolicy(value: unknown): LockPolicy {
+  const policy = value as Partial<LockPolicy> | null;
+  if (policy?.kind === "until_quit" || policy?.kind === "on_screen_lock") {
+    return { kind: policy.kind };
+  }
+  if (policy?.kind === "idle_minutes") {
+    const minutes = (policy as { minutes?: unknown }).minutes;
+    if (typeof minutes === "number" && Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440) {
+      return { kind: "idle_minutes", minutes };
+    }
+    throw new Error("idle minutes must be between 1 and 1440");
+  }
+  throw new Error(`mockapp: unknown lock policy ${JSON.stringify(value)}`);
+}
+
+let nextEpoch = 2;
+
+function wipeCloudData(args: Record<string, unknown>) {
+  const enc = store.encryption;
+  const seen = args.seen as { epoch_id?: unknown; choice?: unknown } | null | undefined;
+  if (seen && (seen.epoch_id !== enc.epoch_id || seen.choice !== enc.choice)) {
+    throw new Error("the cloud folder changed since this dialog opened; review it and try again");
+  }
+  if (args.encrypt === true) {
+    if (args.password == null) throw new Error("encrypting needs a password");
+    enc.password = requirePassword(args.password);
+    enc.enabled = true;
+    enc.unlocked = true;
+    enc.choice = "encrypted";
+    enc.enabled_by = THIS_MAC;
+    enc.key_cached = true;
+  } else {
+    enc.enabled = false;
+    enc.unlocked = false;
+    enc.choice = "plain";
+    enc.enabled_by = null;
+    enc.key_cached = false;
+  }
+  enc.notice = null;
+  enc.epoch_id = `epoch-${nextEpoch++}`;
+  clearHeld();
+  const readded = store.roots.map((row) => row.slug);
+  emitSession();
+  emitStatus();
+  return { readded, failed: [], key_wrap_published: true };
 }
 
 function nameFromPath(path: string): string {
@@ -530,11 +624,15 @@ const handlers: Record<
     const rel = argString(args, "rel");
     const record = fileRecord(slug, rel);
     if (!record) throw new Error(`No such file: ${slug}/${rel}`);
+    refuseWhileLocked(rel);
     return toFileContent(record);
   },
   conflicts: (args) => store.conflicts[argString(args, "slug")] ?? [],
-  open_resolution: (args) =>
-    resolutionFor(argString(args, "slug"), argString(args, "rel")),
+  open_resolution: (args) => {
+    const rel = argString(args, "rel");
+    refuseWhileLocked(rel);
+    return resolutionFor(argString(args, "slug"), rel);
+  },
   close_resolution: () => undefined,
   resolve_conflict: (args) => {
     const slug = argString(args, "slug");
@@ -642,11 +740,50 @@ const handlers: Record<
     delete store.pickerExtra[slug];
     emitStatus();
   },
-  wipe_cloud_data: () => {
-    const readded = store.roots.map((row) => row.slug);
+  wipe_cloud_data: wipeCloudData,
+  encryption_status: () => encryptionView(),
+  unlock: (args) => {
+    const password = requirePassword(args.password);
+    const enc = store.encryption;
+    if (!enc.enabled) throw new Error("encryption is off");
+    if (password !== enc.password) throw new Error("wrong password");
+    enc.unlocked = true;
+    clearHeld();
+    emitSession();
     emitStatus();
-    return { readded, failed: [] };
   },
+  lock: () => {
+    if (!store.encryption.enabled) return;
+    store.encryption.unlocked = false;
+    emitSession();
+  },
+  change_password: (args) => {
+    const enc = store.encryption;
+    if (!enc.enabled) throw new Error("encryption is off");
+    if (args.old !== enc.password) throw new Error("wrong password");
+    enc.password = requirePassword(args.new);
+  },
+  set_lock_policy: (args) => {
+    store.encryption.policy = lockPolicy(args.policy);
+  },
+  set_encryption_choice: (args) => {
+    const choice = args.choice;
+    if (choice !== "plain" && choice !== "encrypted") {
+      throw new Error(`mockapp: unknown encryption choice ${String(choice)}`);
+    }
+    if (store.encryption.enabled) {
+      throw new Error("encryption is on; wipe the cloud copy to turn it off");
+    }
+    store.encryption.choice = choice;
+    emitStatus();
+  },
+  dismiss_encryption_notice: () => {
+    store.encryption.notice = null;
+    emitSession();
+  },
+  onboarding_state: () => ({ pending: false }),
+  finish_onboarding: () => undefined,
+  take_open_unlock: () => false,
   recover_root: (args) => {
     const row = requireRoot(argString(args, "slug"));
     row.status = { kind: "Synced" };
@@ -791,6 +928,7 @@ const handlers: Record<
     const { entry } = requireTrashPass(target);
     const file = entry.files.find((item) => item.rel === rel);
     if (!file) throw new Error(`No such trash file: ${target.slug}/${rel}`);
+    refuseWhileLocked(rel);
     const stored = store.trashContents[trashKey(target.slug, target.day, target.pass, rel)];
     if (stored) return { ...stored };
     const text = `Trash copy of ${rel}\n`;
@@ -808,7 +946,12 @@ const handlers: Record<
     requireRoot(slug);
     return structuredClone(store.deletedFiles[slug] ?? []);
   },
-  read_history_file: (args) => ({ ...requireHistoryContent(historyArgs(args)) }),
+  read_history_file: (args) => {
+    const target = historyArgs(args);
+    const content = requireHistoryContent(target);
+    refuseWhileLocked(target.rel);
+    return { ...content };
+  },
   restore_history: restoreHistory,
   delete_trash: deleteTrash,
   delete_trash_older_than: deleteTrashOlderThan,

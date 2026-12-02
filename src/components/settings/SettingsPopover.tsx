@@ -10,8 +10,15 @@ import { useEffect, useRef, useState } from "react";
 
 import { CloudFolderButton } from "@/components/layout/CloudFolderButton";
 import { ChangeCloudFolderDialog } from "@/components/settings/ChangeCloudFolderDialog";
+import {
+  EncryptionSettings,
+  useEncryptionStatus,
+} from "@/components/settings/EncryptionSettings";
 import { SettingsSeedList } from "@/components/settings/SettingsSeedList";
-import { WipeCloudDataAlert } from "@/components/settings/WipeCloudDataAlert";
+import {
+  defaultEncrypt,
+  WipeCloudDataAlert,
+} from "@/components/settings/WipeCloudDataAlert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -74,6 +81,7 @@ const SETTINGS_TABS = [
   { id: "patterns", label: "Patterns" },
   { id: "never", label: "Never-list" },
   { id: "sensitive", label: "Sensitive" },
+  { id: "encryption", label: "Encryption" },
 ] as const;
 
 type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];
@@ -531,6 +539,9 @@ export function SettingsNeverList() {
 export function SettingsSensitive() {
   const { locked } = useRoots();
   const [lines, setLines] = useState<string[]>([]);
+  const [status] = useEncryptionStatus();
+  const [addedWhileOn, setAddedWhileOn] = useState(false);
+  const [wipeOpen, setWipeOpen] = useState(false);
 
   useEffect(() => {
     void sensitivePatterns()
@@ -542,9 +553,13 @@ export function SettingsSensitive() {
 
   async function commit(next: string[]) {
     if (locked) return;
+    const added = next.some(
+      (line) => !line.startsWith("!") && !lines.includes(line),
+    );
     try {
       await setSensitivePatterns(next);
       setLines(next);
+      if (added && status?.enabled === true) setAddedWhileOn(true);
     } catch {
       void sensitivePatterns()
         .then(setLines)
@@ -553,16 +568,50 @@ export function SettingsSensitive() {
   }
 
   return (
-    <SettingsSeedList
-      id="sensitive-patterns"
-      hint="Files matching these names are marked sensitive and need confirmation before tracking. Lines starting with ! are exceptions."
-      lines={lines}
-      disabled={locked}
-      addPlaceholder="e.g. *.pem"
-      onCommit={(next) => {
-        void commit(next);
-      }}
-    />
+    <>
+      {addedWhileOn && (
+        <div className="mb-3 flex shrink-0 items-center justify-between gap-3 rounded-2xl bg-muted/40 p-3 ring-1 ring-foreground/5">
+          <p className="text-xs text-muted-foreground">
+            New pattern: earlier versions stay in cloud history until the next
+            wipe.
+          </p>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  className="shrink-0 text-destructive hover:text-destructive"
+                  disabled={locked || status === null}
+                  aria-label="Wipe cloud data"
+                  onClick={() => setWipeOpen(true)}
+                />
+              }
+            >
+              Wipe…
+            </TooltipTrigger>
+            <TooltipContent>Wipe cloud data</TooltipContent>
+          </Tooltip>
+        </div>
+      )}
+      <SettingsSeedList
+        id="sensitive-patterns"
+        hint="Files matching these names are marked sensitive and need confirmation before tracking. Lines starting with ! are exceptions."
+        lines={lines}
+        disabled={locked}
+        addPlaceholder="e.g. *.pem"
+        onCommit={(next) => {
+          void commit(next);
+        }}
+      />
+      <WipeCloudDataAlert
+        open={wipeOpen}
+        onOpenChange={setWipeOpen}
+        initialEncrypt={status === null || defaultEncrypt(status)}
+        compareAndSet
+      />
+    </>
   );
 }
 
@@ -576,6 +625,7 @@ export function SettingsSync({
   const taskLabel = useTaskLabel();
   const wiping = taskLabel === WIPE_LABEL;
   const [wipeOpen, setWipeOpen] = useState(false);
+  const [status] = useEncryptionStatus();
 
   const folder = providerDir === null ? "No folder" : tildePath(providerDir);
 
@@ -604,7 +654,7 @@ export function SettingsSync({
                         variant="ghost"
                         size="icon-xs"
                         className="text-destructive hover:text-destructive"
-                        disabled={locked}
+                        disabled={locked || status === null}
                         aria-label="Wipe cloud data"
                         onClick={() => setWipeOpen(true)}
                       />
@@ -655,7 +705,12 @@ export function SettingsSync({
             </TooltipContent>
           </Tooltip>
         </div>
-        <WipeCloudDataAlert open={wipeOpen} onOpenChange={setWipeOpen} />
+        <WipeCloudDataAlert
+          open={wipeOpen}
+          onOpenChange={setWipeOpen}
+          initialEncrypt={status === null || defaultEncrypt(status)}
+          compareAndSet
+        />
       </section>
       <SettingsDevices />
       <SettingsLimits />
@@ -826,7 +881,7 @@ export function SettingsPanel({
         <div
           role="tablist"
           aria-label="Settings sections"
-          className="grid grid-cols-5 rounded-4xl border border-border p-0.5"
+          className="grid grid-cols-6 rounded-4xl border border-border p-0.5"
         >
           {SETTINGS_TABS.map(({ id, label }) => (
             <Button
@@ -848,7 +903,7 @@ export function SettingsPanel({
       </DialogHeader>
       <div
         className={
-          tab === "general" || tab === "sync"
+          tab === "general" || tab === "sync" || tab === "encryption"
             ? "h-[28rem] min-h-0 shrink overflow-y-auto px-6 pt-5 pb-7"
             : "flex h-[28rem] min-h-0 shrink flex-col overflow-hidden px-6 pt-5 pb-7"
         }
@@ -886,6 +941,14 @@ export function SettingsPanel({
             className="flex min-h-0 flex-1 flex-col"
           >
             <SettingsSensitive />
+          </div>
+        ) : tab === "encryption" ? (
+          <div
+            role="tabpanel"
+            id="settings-panel-encryption"
+            aria-labelledby="settings-tab-encryption"
+          >
+            <EncryptionSettings />
           </div>
         ) : (
           <div

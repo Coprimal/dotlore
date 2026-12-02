@@ -2,27 +2,34 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { errorMessage } from "./errors";
+import { isLockedError, requestUnlockDialog } from "./types";
 import type {
   ConflictView,
   DeletedFile,
   DeviceRow,
+  EncryptionChoice,
+  EncryptionStatus,
   EntryView,
   FileContent,
   HistoryVersion,
   ImportAgentsDto,
   InspectedEntryDto,
   LinkableRow,
+  LockPolicy,
+  OnboardingState,
   PickerRow,
   ResolutionDto,
   ResolveResultDto,
   RestoreChoice,
   RestoreResult,
   RootRow,
+  SessionPayload,
   StatusPayload,
   TrackedFile,
   TrackResultDto,
   TrashProject,
   UploadState,
+  WipeSeen,
 } from "./types";
 
 /** A pending question before a track batch can continue. */
@@ -129,12 +136,22 @@ export function setBanner(message: string | null): void {
   emit();
 }
 
-/** Log a command failure and show it in the banner. */
+/**
+ * Log a command failure and show it in the banner. A locked refusal is not
+ * a failure: the view that met it offers Unlock instead.
+ */
 export function reportError(message: string): void {
+  if (isLockedError(message)) return;
   const entry = { id: nextErrorId++, message, at: Date.now() };
   errorLog = [entry, ...errorLog].slice(0, ERROR_LOG_CAP);
   banner = message;
   emit();
+}
+
+/** A write's failure: a locked refusal opens the unlock dialog instead. */
+function reportWriteError(message: string): void {
+  if (isLockedError(message)) requestUnlockDialog();
+  else reportError(message);
 }
 
 export function dismissError(id: number): void {
@@ -157,7 +174,7 @@ async function run<T>(op: () => Promise<T>): Promise<T> {
   try {
     return await op();
   } catch (err) {
-    reportError(errorMessage(err, "Something went wrong"));
+    reportWriteError(errorMessage(err, "Something went wrong"));
     throw err;
   } finally {
     inflight = Math.max(0, inflight - 1);
@@ -191,7 +208,7 @@ export async function runTask<T>(
   try {
     return await op();
   } catch (err) {
-    reportError(errorMessage(err, "Something went wrong"));
+    reportWriteError(errorMessage(err, "Something went wrong"));
     throw err;
   } finally {
     setTaskLabel(null);
@@ -420,14 +437,73 @@ export function forgetRoot(slug: string): Promise<void | typeof BLOCKED> {
 export type WipeReport = {
   readded: string[];
   failed: { slug: string; error: string }[];
+  /** False only when enabling could not publish the key wrap: no other Mac can unlock yet. */
+  key_wrap_published: boolean;
 };
 
 export const WIPE_LABEL = "Wiping cloud data…";
 
-export function wipeCloudData(): Promise<WipeReport | typeof BLOCKED> {
+export type WipeOptions = {
+  /** Turn encryption on (or set a new password); false = a plain epoch. */
+  encrypt: boolean;
+  /** Required when `encrypt`. */
+  password?: string | null;
+  /** What a choice dialog showed; refused when the cloud has moved on. */
+  seen?: WipeSeen | null;
+};
+
+export function wipeCloudData({
+  encrypt,
+  password,
+  seen,
+}: WipeOptions): Promise<WipeReport | typeof BLOCKED> {
   return runTask(WIPE_LABEL, () =>
-    invoke<WipeReport>("wipe_cloud_data"),
+    invoke<WipeReport>("wipe_cloud_data", {
+      encrypt,
+      password: password ?? null,
+      seen: seen ?? null,
+    }),
   );
+}
+
+export function encryptionStatus(): Promise<EncryptionStatus> {
+  return invoke("encryption_status");
+}
+
+/** Rejects with the reason (e.g. a wrong password); the dialog shows it. */
+export function unlock(password: string): Promise<void> {
+  return invoke("unlock", { password });
+}
+
+/** Forget the key now. */
+export function lock(): Promise<void> {
+  return invoke("lock");
+}
+
+/** Rejects with the reason (e.g. a wrong old password); the dialog shows it. */
+export function changePassword(old: string, next: string): Promise<void> {
+  return invoke("change_password", { old, new: next });
+}
+
+export function setLockPolicy(policy: LockPolicy): Promise<void> {
+  return run(() => invoke("set_lock_policy", { policy }));
+}
+
+/** Record the choice without a wipe; refused while encryption is on. */
+export function setEncryptionChoice(choice: EncryptionChoice): Promise<void> {
+  return run(() => invoke("set_encryption_choice", { choice }));
+}
+
+export function dismissEncryptionNotice(): Promise<void> {
+  return run(() => invoke("dismiss_encryption_notice"));
+}
+
+export function onboardingState(): Promise<OnboardingState> {
+  return invoke("onboarding_state");
+}
+
+export function finishOnboarding(): Promise<void> {
+  return run(() => invoke("finish_onboarding"));
 }
 
 export function recoverRoot(slug: string): Promise<void | typeof BLOCKED> {
@@ -605,7 +681,7 @@ export async function applyTrackBatch(
     if (cancelled) {
       setBanner("Nothing was changed");
     } else if (firstError !== null) {
-      reportError(firstError);
+      reportWriteError(firstError);
     } else if (declined.length > 0 || stillOver.length > 0) {
       const parts: string[] = [];
       if (declined.length === 1) parts.push(`${declined[0]} was not tracked`);
@@ -754,6 +830,15 @@ export function listenStatus(
   handler: (payload: StatusPayload) => void,
 ): Promise<UnlistenFn> {
   return listen<StatusPayload>("dotlore://status", (event) => {
+    handler(event.payload);
+  });
+}
+
+/** `dotlore://session`: encryption on/off, lock state and the notice. */
+export function listenSession(
+  handler: (payload: SessionPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<SessionPayload>("dotlore://session", (event) => {
     handler(event.payload);
   });
 }

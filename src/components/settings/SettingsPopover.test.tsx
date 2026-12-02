@@ -15,11 +15,22 @@ import {
   SettingsGeneral,
   SettingsSync,
 } from "./SettingsPopover";
-import { WipeCloudDataAlert } from "./WipeCloudDataAlert";
+import { choiceAction, selectedOption } from "./EncryptionSettings";
+import {
+  CLOUD_CHANGED,
+  defaultEncrypt,
+  passwordGate,
+  seenFor,
+  WipeCloudDataAlert,
+  wipeRequest,
+  type PasswordForm,
+} from "./WipeCloudDataAlert";
+import type { EncryptionStatus } from "@/lib/types";
 
 const {
   BLOCKED,
   wipeCloudData,
+  encryptionStatus,
   reportError,
   clicks,
   seedLists,
@@ -64,10 +75,18 @@ const {
     async (_patterns: string[]): Promise<void> => {},
   ),
   wipeCloudData: vi.fn(
-    async (): Promise<{
+    async (_options: {
+      encrypt: boolean;
+      password?: string | null;
+      seen?: { epoch_id: string | null; choice: string | null } | null;
+    }): Promise<{
       readded: string[];
       failed: { slug: string; error: string }[];
-    }> => ({ readded: [], failed: [] }),
+      key_wrap_published: boolean;
+    }> => ({ readded: [], failed: [], key_wrap_published: true }),
+  ),
+  encryptionStatus: vi.fn(
+    (): Promise<unknown> => new Promise(() => {}),
   ),
   reportError: vi.fn(),
   clicks: new Map<
@@ -172,6 +191,14 @@ vi.mock("@/components/ui/alert-dialog", async () => {
 vi.mock("@/lib/ipc", () => ({
   BLOCKED,
   wipeCloudData,
+  encryptionStatus,
+  lock: () => Promise.resolve(),
+  setLockPolicy: () => Promise.resolve(),
+  changePassword: () => Promise.resolve(),
+  setEncryptionChoice: () => Promise.resolve(),
+  dismissEncryptionNotice: () => Promise.resolve(),
+  listenStatus: () => Promise.resolve(() => {}),
+  listenSession: () => Promise.resolve(() => {}),
   reportError,
   WIPE_LABEL: "Wiping cloud data…",
   subscribeWork: () => () => {},
@@ -598,11 +625,45 @@ describe("SettingsSeedList", () => {
   });
 });
 
+/** A merged, plain cloud: what the plain-wipe tests' dialog showed. */
+const PLAIN_STATUS: EncryptionStatus = {
+  enabled: false,
+  unlocked: false,
+  policy: { kind: "until_quit" },
+  outdated_devices: [],
+  notice: null,
+  choice: "plain",
+  joining: false,
+  settings_merged: true,
+  cloud_has_peer_data: true,
+  epoch_id: "e1",
+  enabled_by: null,
+  key_cached: false,
+};
+
+const PLAIN_WIPE = {
+  encrypt: false,
+  seen: { epoch_id: "e1", choice: "plain" },
+};
+
+/** 10 code points, 20 UTF-16 units. */
+const GOOD_PASSWORD = "🔑".repeat(10);
+
+const GOOD_FORM: PasswordForm = {
+  password: GOOD_PASSWORD,
+  confirm: GOOD_PASSWORD,
+  understood: true,
+};
+
 describe("Wipe cloud data", () => {
   beforeEach(() => {
     clicks.clear();
     wipeCloudData.mockReset();
-    wipeCloudData.mockResolvedValue({ readded: [], failed: [] });
+    wipeCloudData.mockResolvedValue({
+      readded: [],
+      failed: [],
+      key_wrap_published: true,
+    });
     reportError.mockReset();
   });
 
@@ -612,10 +673,20 @@ describe("Wipe cloud data", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 
-  function renderAlert(overrides: Partial<RootsContextValue> = {}) {
+  function renderAlert(
+    overrides: Partial<RootsContextValue> = {},
+    props: Partial<ComponentProps<typeof WipeCloudDataAlert>> = {},
+  ) {
     const onOpenChange = vi.fn();
     const html = wrap(
-      <WipeCloudDataAlert open onOpenChange={onOpenChange} />,
+      <WipeCloudDataAlert
+        open
+        onOpenChange={onOpenChange}
+        initialEncrypt={false}
+        compareAndSet
+        initialStatus={PLAIN_STATUS}
+        {...props}
+      />,
       overrides,
     );
     return { html, onOpenChange };
@@ -643,6 +714,20 @@ describe("Wipe cloud data", () => {
     expect(wipeCloudData).not.toHaveBeenCalled();
   });
 
+  it("starts the Encrypt sensitive files box from defaultEncrypt", () => {
+    const base: EncryptionStatus = { ...PLAIN_STATUS, choice: null, epoch_id: null };
+    const cases: [string, Partial<EncryptionStatus>, boolean][] = [
+      ["enabled", { enabled: true, choice: "encrypted" }, true],
+      ["enabled with a racing plain choice", { enabled: true, choice: "plain" }, true],
+      ["plain", { choice: "plain" }, false],
+      ["undecided", { choice: null }, true],
+      ["undecided after a race", { choice: "encrypted" }, true],
+    ];
+    for (const [name, patch, want] of cases) {
+      expect(defaultEncrypt({ ...base, ...patch }), name).toBe(want);
+    }
+  });
+
   it("invokes wipe_cloud_data once on Wipe, then refreshes and closes", async () => {
     const refreshRoots = vi.fn(async () => {});
     const { onOpenChange } = renderAlert({ refreshRoots });
@@ -650,13 +735,18 @@ describe("Wipe cloud data", () => {
     await clickWipe();
 
     expect(wipeCloudData).toHaveBeenCalledOnce();
+    expect(wipeCloudData).toHaveBeenCalledWith(PLAIN_WIPE);
     expect(refreshRoots).toHaveBeenCalledOnce();
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(reportError).not.toHaveBeenCalled();
   });
 
   it("closes before the wipe finishes, so the window stays usable", async () => {
-    let finish = (_: { readded: string[]; failed: { slug: string; error: string }[] }) => {};
+    let finish = (_: {
+      readded: string[];
+      failed: { slug: string; error: string }[];
+      key_wrap_published: boolean;
+    }) => {};
     wipeCloudData.mockReturnValueOnce(
       new Promise((resolve) => {
         finish = resolve;
@@ -668,7 +758,8 @@ describe("Wipe cloud data", () => {
 
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(wipeCloudData).toHaveBeenCalledOnce();
-    finish({ readded: [], failed: [] });
+    expect(wipeCloudData).toHaveBeenCalledWith(PLAIN_WIPE);
+    finish({ readded: [], failed: [], key_wrap_published: true });
   });
 
   it("does not refresh when the task slot is taken", async () => {
@@ -676,6 +767,7 @@ describe("Wipe cloud data", () => {
       BLOCKED as unknown as {
         readded: string[];
         failed: { slug: string; error: string }[];
+        key_wrap_published: boolean;
       },
     );
     const refreshRoots = vi.fn(async () => {});
@@ -683,6 +775,7 @@ describe("Wipe cloud data", () => {
 
     await clickWipe();
 
+    expect(wipeCloudData).toHaveBeenCalledWith(PLAIN_WIPE);
     expect(refreshRoots).not.toHaveBeenCalled();
     expect(reportError).not.toHaveBeenCalled();
   });
@@ -694,11 +787,13 @@ describe("Wipe cloud data", () => {
         { slug: "beta", error: "x" },
         { slug: "gamma", error: "y" },
       ],
+      key_wrap_published: true,
     });
     renderAlert();
 
     await clickWipe();
 
+    expect(wipeCloudData).toHaveBeenCalledWith(PLAIN_WIPE);
     expect(reportError).toHaveBeenCalledWith(
       "Could not rebuild: beta, gamma. Add them again from the sidebar.",
     );
@@ -711,7 +806,90 @@ describe("Wipe cloud data", () => {
 
     await clickWipe();
 
+    expect(wipeCloudData).toHaveBeenCalledWith(PLAIN_WIPE);
     expect(refreshRoots).not.toHaveBeenCalled();
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("gates a new password on 10 code points, a matching confirm and I understand", () => {
+    const fivePairs = "🔑".repeat(5); // 10 UTF-16 units, 5 code points
+    const cases: [string, PasswordForm, boolean][] = [
+      ["valid", GOOD_FORM, true],
+      ["5 code points", { password: fivePairs, confirm: fivePairs, understood: true }, false],
+      ["9 characters", { password: "123456789", confirm: "123456789", understood: true }, false],
+      ["confirm differs", { ...GOOD_FORM, confirm: `${GOOD_PASSWORD}x` }, false],
+      ["not understood", { ...GOOD_FORM, understood: false }, false],
+    ];
+    for (const [name, form, ok] of cases) {
+      expect(passwordGate(form).ok, name).toBe(ok);
+      expect(passwordGate(form).hint === null, name).toBe(ok);
+    }
+  });
+
+  it("sends seen unless a forgot-password wipe encrypts, and waits for a merged status", () => {
+    const empty: PasswordForm = { password: "", confirm: "", understood: false };
+    const seenPlain = { epoch_id: "e1", choice: "plain" };
+    const ENCRYPTED: EncryptionStatus = {
+      ...PLAIN_STATUS,
+      enabled: true,
+      choice: "encrypted",
+      epoch_id: "e2",
+    };
+    const UNMERGED = { ...PLAIN_STATUS, settings_merged: false };
+    const cases: [string, boolean, PasswordForm, EncryptionStatus | null, boolean, unknown][] = [
+      ["forgot password", true, GOOD_FORM, null, false, { encrypt: true, password: GOOD_PASSWORD }],
+      ["forgot password, unmerged", true, GOOD_FORM, UNMERGED, false, { encrypt: true, password: GOOD_PASSWORD }],
+      ["encrypt, compare-and-set", true, GOOD_FORM, PLAIN_STATUS, true, { encrypt: true, password: GOOD_PASSWORD, seen: seenPlain }],
+      ["encrypt, compare-and-set, no status", true, GOOD_FORM, null, true, null],
+      ["encrypt, compare-and-set, unmerged", true, GOOD_FORM, UNMERGED, true, null],
+      ["encrypt, gate closed", true, empty, PLAIN_STATUS, true, null],
+      ["encrypt, gate closed, forgot password", true, empty, PLAIN_STATUS, false, null],
+      ["plain", false, empty, PLAIN_STATUS, true, PLAIN_WIPE],
+      ["plain from the forgot-password dialog", false, empty, PLAIN_STATUS, false, PLAIN_WIPE],
+      ["plain on an encrypted cloud", false, empty, ENCRYPTED, true, { encrypt: false, seen: { epoch_id: "e2", choice: "encrypted" } }],
+      ["plain, no status", false, empty, null, true, null],
+      ["plain, unmerged", false, empty, UNMERGED, false, null],
+    ];
+    for (const [name, encrypt, form, status, compareAndSet, want] of cases) {
+      expect(wipeRequest(encrypt, form, status, compareAndSet), name).toEqual(want);
+    }
+  });
+
+  it("acts on the first merged status since open, and blocks once the cloud moved on", () => {
+    const later = { ...PLAIN_STATUS, cloud_has_peer_data: false };
+    const cases: [string, EncryptionStatus | null, EncryptionStatus | null, unknown][] = [
+      ["nothing pinned yet", null, null, null],
+      ["unmerged, nothing pinned", null, { ...PLAIN_STATUS, settings_merged: false }, null],
+      ["pinned, no newer read", PLAIN_STATUS, null, PLAIN_STATUS],
+      ["same cloud state", PLAIN_STATUS, later, PLAIN_STATUS],
+      ["same cloud state, re-merging", PLAIN_STATUS, { ...PLAIN_STATUS, settings_merged: false }, null],
+      ["new epoch", PLAIN_STATUS, { ...PLAIN_STATUS, epoch_id: "e2" }, CLOUD_CHANGED],
+      ["new choice", PLAIN_STATUS, { ...PLAIN_STATUS, choice: "encrypted" }, CLOUD_CHANGED],
+      ["encryption turned on", PLAIN_STATUS, { ...PLAIN_STATUS, enabled: true }, CLOUD_CHANGED],
+    ];
+    for (const [name, pinned, latest, want] of cases) {
+      expect(seenFor(pinned, latest), name).toBe(want);
+    }
+  });
+
+  it("wipes into encryption with the gated password, without seen, from the forgot-password dialog", async () => {
+    const { onOpenChange } = renderAlert(
+      {},
+      {
+        initialEncrypt: true,
+        compareAndSet: false,
+        initialStatus: null,
+        initialForm: GOOD_FORM,
+      },
+    );
+
+    await clickWipe();
+
+    expect(wipeCloudData).toHaveBeenCalledOnce();
+    expect(wipeCloudData).toHaveBeenCalledWith({
+      encrypt: true,
+      password: GOOD_PASSWORD,
+    });
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
@@ -729,6 +907,37 @@ describe("Wipe cloud data", () => {
     expect(html.indexOf('aria-label="Change cloud folder"')).toBeGreaterThan(
       html.indexOf('aria-label="Go to cloud folder"'),
     );
+  });
+});
+
+describe("Encryption choice", () => {
+  const ENCRYPTED: EncryptionStatus = {
+    ...PLAIN_STATUS,
+    enabled: true,
+    choice: "encrypted",
+  };
+  const UNDECIDED: EncryptionStatus = { ...PLAIN_STATUS, choice: null };
+
+  it("selects by the epoch format first, then the choice, null while undecided", () => {
+    const cases: [string, EncryptionStatus, "encrypt" | "plain" | null][] = [
+      ["encrypted", ENCRYPTED, "encrypt"],
+      ["encrypted with a racing plain choice", { ...ENCRYPTED, choice: "plain" }, "encrypt"],
+      ["plain", PLAIN_STATUS, "plain"],
+      ["undecided", UNDECIDED, null],
+      ["encrypted choice on a plain cloud", { ...PLAIN_STATUS, choice: "encrypted" }, null],
+    ];
+    for (const [name, status, want] of cases) {
+      expect(selectedOption(status), name).toBe(want);
+    }
+  });
+
+  it("opens a checked wipe, an unchecked wipe, or only records plain", () => {
+    expect(choiceAction(PLAIN_STATUS, "encrypt")).toBe("wipe-encrypt");
+    expect(choiceAction(UNDECIDED, "encrypt")).toBe("wipe-encrypt");
+    expect(choiceAction(ENCRYPTED, "plain")).toBe("wipe-plain");
+    expect(choiceAction(UNDECIDED, "plain")).toBe("set-plain");
+    expect(choiceAction(PLAIN_STATUS, "plain")).toBe("none");
+    expect(choiceAction(ENCRYPTED, "encrypt")).toBe("none");
   });
 });
 

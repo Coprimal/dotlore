@@ -2,9 +2,13 @@ import { Info } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import { FileViewer } from "@/components/main/FileViewer";
+import { requestUnlock } from "@/components/security/UnlockDialog";
+import { useEncryptionStatus } from "@/components/settings/EncryptionSettings";
 import { UntrackEntryDialog } from "@/components/tree/EntryPickerDialog";
 import { untrackTarget } from "@/components/tree/entries";
+import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { errorMessage } from "@/lib/errors";
 import { listEntries, reportError } from "@/lib/ipc";
 import { useRoots } from "@/lib/roots";
@@ -14,6 +18,7 @@ import { loadSensitiveFiles, type SensitiveProject } from "./sensitive-files";
 import { SensitiveTree, type SensitiveSelection } from "./SensitiveTree";
 
 const NOTICE = "Files that match your sensitive patterns, in every project.";
+const UNLOCK_APPLY = "Unlock & apply";
 
 function exists(projects: SensitiveProject[], selection: SensitiveSelection | null): boolean {
   return (
@@ -33,6 +38,8 @@ function Centered({ children }: { children: ReactNode }) {
 
 export function SensitivePanel() {
   const { locked, cycleGen } = useRoots();
+  const [status] = useEncryptionStatus();
+  const unlocked = status?.unlocked === true;
   const [projects, setProjects] = useState<SensitiveProject[] | null>(null);
   /** Each listed project's include entries, for Untrack. */
   const [entries, setEntries] = useState<Record<string, EntryView[]>>({});
@@ -53,16 +60,18 @@ export function SensitivePanel() {
     }
   }, []);
 
-  // A cycle can add or change tracked files; `reload` keeps a selection that still exists.
+  // A cycle or an unlock can change tracked files; `reload` keeps a selection that still exists.
   useEffect(() => {
     void reload();
-  }, [reload, cycleGen]);
+  }, [reload, cycleGen, unlocked]);
 
   function targetOf(slug: string, rel: string): EntryView | null {
     return untrackTarget(rel, "file", entries[slug] ?? []);
   }
 
   const empty = projects !== null && projects.length === 0;
+  const anyHeld =
+    projects?.some((project) => project.files.some((file) => file.state === "Held")) ?? false;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -74,6 +83,24 @@ export function SensitivePanel() {
             <span>{NOTICE}</span>
           </p>
         </div>
+        {anyHeld && !unlocked ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  size="sm"
+                  className="shrink-0"
+                  aria-label={UNLOCK_APPLY}
+                  onClick={requestUnlock}
+                />
+              }
+            >
+              {UNLOCK_APPLY}
+            </TooltipTrigger>
+            <TooltipContent>{UNLOCK_APPLY}</TooltipContent>
+          </Tooltip>
+        ) : null}
       </header>
       {projects === null ? null : empty ? (
         <Centered>
@@ -91,6 +118,7 @@ export function SensitivePanel() {
               <div className="w-max min-w-full p-2">
                 <SensitiveTree
                   projects={projects}
+                  encrypted={status?.enabled === true}
                   selection={selection}
                   onSelect={setSelection}
                   canUntrack={(slug, rel) => targetOf(slug, rel) !== null}

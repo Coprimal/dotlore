@@ -29,6 +29,7 @@ import {
   restoreHistory,
   runTask,
   sensitivePatterns,
+  setBanner,
   setProjectIgnore,
   setSensitivePatterns,
   subscribeWork,
@@ -36,7 +37,12 @@ import {
   trackedFiles,
   type TrackConfirm,
 } from "./ipc";
-import type { InspectedEntryDto, TrackResultDto } from "./types";
+import {
+  LOCKED_ERROR,
+  onUnlockRequest,
+  type InspectedEntryDto,
+  type TrackResultDto,
+} from "./types";
 
 const invokeMock = vi.mocked(invoke);
 
@@ -185,6 +191,30 @@ describe("error log", () => {
       runTask("Linking x…", () => Promise.reject(new Error("boom"))),
     ).rejects.toThrow("boom");
     expect(getWorkSnapshot().errors.map((e) => e.message)).toEqual(["boom"]);
+  });
+
+  it("opens the unlock dialog for a locked write instead of logging it", async () => {
+    setBanner(null);
+    const unlockRequested = vi.fn();
+    const unsubscribe = onUnlockRequest(unlockRequested);
+    try {
+      await expect(
+        runTask("Restoring…", () => Promise.reject(LOCKED_ERROR)),
+      ).rejects.toBe(LOCKED_ERROR);
+      expect(unlockRequested).toHaveBeenCalledOnce();
+      expect(getWorkSnapshot().errors).toEqual([]);
+      expect(getWorkSnapshot().banner).toBeNull();
+
+      await expect(
+        runTask("Restoring…", () => Promise.reject(new Error("disk full"))),
+      ).rejects.toThrow("disk full");
+      expect(unlockRequested).toHaveBeenCalledOnce();
+      expect(getWorkSnapshot().errors.map((e) => e.message)).toEqual([
+        "disk full",
+      ]);
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("keeps the newest 50 and drops the oldest", () => {

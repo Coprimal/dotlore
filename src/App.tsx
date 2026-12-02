@@ -23,6 +23,7 @@ import { EmptyState } from "@/components/main/EmptyState";
 import { ErrorsPanel } from "@/components/main/ErrorsPanel";
 import { FileViewer } from "@/components/main/FileViewer";
 import { NoticeToasts } from "@/components/notices/NoticeToasts";
+import { UnlockDialog } from "@/components/security/UnlockDialog";
 import { Sidebar } from "@/components/sidebar/Sidebar";
 import { SensitivePanel } from "@/components/sensitive/SensitivePanel";
 import { ProviderSetup } from "@/components/setup/ProviderSetup";
@@ -654,6 +655,7 @@ export function App() {
         <SidebarQueryProvider query={sidebarQuery} setQuery={setSidebarQuery}>
           <RootsContext.Provider value={value}>
             <TrackConfirmDialog />
+            <UnlockDialog />
             <DiscardChangesAlert
               open={pendingLeave !== null}
               fileName={leaveNameRef.current}

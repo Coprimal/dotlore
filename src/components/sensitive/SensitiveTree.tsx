@@ -3,6 +3,7 @@ import { useState, type ReactNode } from "react";
 
 import { Row } from "@/components/trash/TrashTree";
 import { SensitivityMark, sensitiveNameClass } from "@/components/tree/SensitivityMark";
+import { Badge } from "@/components/ui/badge";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -20,6 +21,8 @@ export type SensitiveSelection = { slug: string; rel: string };
 
 type SensitiveTreeProps = {
   projects: SensitiveProject[];
+  /** Encryption is on: every file gets the "Encrypted" badge. */
+  encrypted: boolean;
   selection: SensitiveSelection | null;
   onSelect: (selection: SensitiveSelection) => void;
   /** `false` hides Untrack for that file. */
@@ -30,6 +33,7 @@ type SensitiveTreeProps = {
 
 export function SensitiveTree({
   projects,
+  encrypted,
   selection,
   onSelect,
   canUntrack,
@@ -52,6 +56,9 @@ export function SensitiveTree({
     return nodes.map((node) => {
       if (node.kind === "file") {
         const selected = selection?.slug === project.slug && selection.rel === node.path;
+        const held = project.files.some(
+          (file) => file.rel === node.path && file.state === "Held",
+        );
         return (
           <li key={node.path}>
             <ContextMenu>
@@ -65,6 +72,16 @@ export function SensitiveTree({
                     {node.name}
                   </span>
                   <SensitivityMark sensitivity="secret" />
+                  {encrypted ? (
+                    <Badge variant="secondary" className="shrink-0 font-normal">
+                      Encrypted
+                    </Badge>
+                  ) : null}
+                  {held ? (
+                    <Badge variant="outline" className="shrink-0 font-normal">
+                      Waiting for unlock
+                    </Badge>
+                  ) : null}
                 </Row>
               </ContextMenuTrigger>
               <ContextMenuContent className="min-w-40">

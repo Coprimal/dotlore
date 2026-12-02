@@ -4,6 +4,7 @@ import { WrapText } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { FileHeaderActions } from "@/components/layout/RootActions";
+import { LockedPlaceholder } from "@/components/security/UnlockDialog";
 import { Button } from "@/components/ui/button";
 import {
   Tooltip,
@@ -11,10 +12,14 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { viewerExtensions } from "@/lib/cm";
-import { readFile } from "@/lib/ipc";
+import { encryptionStatus, listenSession, readFile } from "@/lib/ipc";
 import { composeLivePath } from "@/lib/path";
 import { useRoots } from "@/lib/roots";
-import type { FileContent } from "@/lib/types";
+import {
+  isLockedError,
+  type FileContent,
+  type SessionPayload,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const WORD_WRAP_KEY = "dotlore.wordWrap";
@@ -146,7 +151,9 @@ export function FilePane({ rel, content, error, actions }: FilePaneProps) {
   const [wrap, setWrap] = useState(readWordWrap);
 
   let body: ReactNode;
-  if (error) {
+  if (error && isLockedError(error)) {
+    body = <LockedPlaceholder />;
+  } else if (error) {
     body = <Message>{error}</Message>;
   } else if (!content) {
     body = <FileContentSkeleton />;
@@ -191,12 +198,34 @@ export function FilePane({ rel, content, error, actions }: FilePaneProps) {
   );
 }
 
+/**
+ * What a `dotlore://session` event does to a viewer: an unlock, or
+ * encryption turning off, re-reads a pane that shows the locked
+ * placeholder; a lock re-reads any other pane
+ * (shown or still loading), so plaintext already on screen is dropped and
+ * a Secret file comes back as the locked placeholder.
+ */
+export function sessionAction(
+  payload: SessionPayload,
+  paneLocked: boolean,
+): "reread" | "none" {
+  if (paneLocked) {
+    return payload.unlocked || !payload.encryption_on ? "reread" : "none";
+  }
+  return payload.encryption_on && !payload.unlocked ? "reread" : "none";
+}
+
 export function FileViewer({ slug, rel }: FileViewerProps) {
   const { roots } = useRoots();
   const root = roots.find((row) => row.slug === slug) ?? null;
 
   const [content, setContent] = useState<FileContent | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Bumped to read again once the session locks or unlocks. */
+  const [readGen, setReadGen] = useState(0);
+  const locked = error !== null && isLockedError(error);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
 
   useEffect(() => {
     let cancelled = false;
@@ -212,7 +241,53 @@ export function FileViewer({ slug, rel }: FileViewerProps) {
     return () => {
       cancelled = true;
     };
-  }, [slug, rel]);
+  }, [slug, rel, readGen]);
+
+  // One subscription for the viewer's life: a lock drops what is shown at
+  // once and reads again; an unlock reads a locked pane again. A lock that
+  // landed before the listener registered is caught by one status check.
+  useEffect(() => {
+    let live = true;
+    const apply = (payload: SessionPayload) => {
+      if (!live || sessionAction(payload, lockedRef.current) === "none") return;
+      setContent(null);
+      setError(null);
+      setReadGen((n) => n + 1);
+    };
+    const unlisten = listenSession(apply);
+    void unlisten
+      .then(() => encryptionStatus())
+      .then((status) =>
+        apply({
+          encryption_on: status.enabled,
+          unlocked: status.unlocked,
+          notice: null,
+        }),
+      )
+      .catch(() => {});
+    return () => {
+      live = false;
+      void unlisten.then((stop) => stop());
+    };
+  }, []);
+
+  // An unlock (or encryption turning off) may land while the read that
+  // returned locked was in flight: check once each time the pane turns
+  // locked.
+  useEffect(() => {
+    if (!locked) return;
+    let live = true;
+    void encryptionStatus()
+      .then((status) => {
+        if (live && (status.unlocked || !status.enabled)) {
+          setReadGen((n) => n + 1);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [locked]);
 
   const livePath = root ? composeLivePath(root.path, rel) : null;
 

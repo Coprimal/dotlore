@@ -17,6 +17,7 @@ import {
 import type {
   ConflictView,
   DeletedFile,
+  EncryptionStatus,
   EntryView,
   FileContent,
   HistoryVersion,
@@ -53,6 +54,31 @@ export const DEFAULT_IGNORE = `\
 node_modules/
 `;
 
+/** The password the mock accepts until a wipe or Change password sets another. */
+export const MOCK_PASSWORD = "correct horse";
+
+/** `encryption_status` plus the password the mock checks. */
+export type MockEncryption = EncryptionStatus & { password: string };
+
+/** Unencrypted and undecided, like a Mac that just updated (today's behaviour). */
+export function plainEncryption(): MockEncryption {
+  return {
+    enabled: false,
+    unlocked: false,
+    policy: { kind: "until_quit" },
+    outdated_devices: [],
+    notice: null,
+    choice: null,
+    joining: false,
+    settings_merged: true,
+    cloud_has_peer_data: true,
+    epoch_id: "epoch-1",
+    enabled_by: null,
+    key_cached: false,
+    password: MOCK_PASSWORD,
+  };
+}
+
 export type MockState = {
   providerDir: string | null;
   gitMissing: boolean;
@@ -81,6 +107,7 @@ export type MockState = {
   /** History previews keyed by `historyKey(slug, rel, commit)`; a deleting version has none. */
   historyContents: Record<string, FileContent>;
   deletedFiles: Record<string, DeletedFile[]>;
+  encryption: MockEncryption;
 };
 
 /** The mock state dir; the trash lives under `<APP_HOME>/trash`. */
@@ -434,6 +461,7 @@ export function emptyPopulated(): MockState {
     trashMaxMb: DEFAULT_TRASH_MAX_MB,
     ...demoTrash(),
     ...demoHistory(files),
+    encryption: plainEncryption(),
   };
 }
 
@@ -497,6 +525,58 @@ export function resetStore(next?: Partial<MockState>): void {
     ? clone(next.historyContents)
     : seed.historyContents;
   store.deletedFiles = next?.deletedFiles ? clone(next.deletedFiles) : seed.deletedFiles;
+  store.encryption = next?.encryption ? clone(next.encryption) : seed.encryption;
+  if (lockedFromUrl()) applyLockedEncryption();
+}
+
+/** The Secret file (`*.pem`) the locked overlay holds for an unlock. */
+export const HELD_SECRET = "deploy.pem";
+
+/** `?encryption=locked` turns any scenario into the locked one. */
+function lockedFromUrl(): boolean {
+  if (typeof window === "undefined") return false;
+  return new URLSearchParams(window.location.search).get("encryption") === "locked";
+}
+
+/**
+ * Encrypted and locked, with one incoming Secret change held in the
+ * `dotlore` project until an unlock.
+ */
+export function applyLockedEncryption(): void {
+  store.encryption = {
+    ...store.encryption,
+    enabled: true,
+    unlocked: false,
+    choice: "encrypted",
+    enabled_by: MACBOOK,
+    key_cached: true,
+  };
+  const row = store.roots.find((item) => item.slug === "dotlore");
+  if (!row) return;
+  const files = store.files.dotlore ?? (store.files.dotlore = {});
+  files[HELD_SECRET] = {
+    text: "-----BEGIN CERTIFICATE-----\nexample-only\n-----END CERTIFICATE-----\n",
+    binary: false,
+    too_large: false,
+    state: "Held",
+  };
+  const entries = store.entries.dotlore ?? (store.entries.dotlore = []);
+  if (!entries.some((entry) => entry.key === HELD_SECRET)) {
+    entries.push({ key: HELD_SECRET, kind: "file", covering: [] });
+  }
+  row.held = 1;
+}
+
+/** An unlock (or a wipe) applies every held change. */
+export function clearHeld(): void {
+  for (const recs of Object.values(store.files)) {
+    for (const record of Object.values(recs)) {
+      if (record.state === "Held") record.state = "Synced";
+    }
+  }
+  for (const row of store.roots) {
+    if (row.held) row.held = 0;
+  }
 }
 
 export function icloudPath(): string {
