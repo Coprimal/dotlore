@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::cloud::{self, Cloud, CloudGate, CloudRefused, CloudTop, Epoch, EpochRead, Manifest};
@@ -46,8 +46,19 @@ use crate::trash;
 /// per file per poll.
 const BRCTL_RETRY: Duration = Duration::from_secs(600);
 
-/// The shortest password [`Engine::enable_encryption`] accepts.
-const MIN_PASSWORD_CHARS: usize = 10;
+/// The shortest password [`Engine::enable_encryption`] and unlock accept.
+pub const MIN_PASSWORD_CHARS: usize = 10;
+
+/// The synced setting that records the encryption choice.
+const CHOICE_KEY: &str = "encryption_choice";
+
+/// Why a choice dialog's wipe or record was refused: the cloud is no longer
+/// what the dialog showed.
+const ALREADY_DECIDED: &str =
+    "already decided on another Mac: the cloud folder changed since this dialog opened";
+
+/// The ChaCha20-Poly1305 tag at the end of every envelope.
+pub(crate) const POLY1305_TAG_LEN: usize = 16;
 
 /// The `_keys/` sequence number of an epoch's first wrap.
 const FIRST_WRAP_SEQ: u64 = 1;
@@ -270,6 +281,43 @@ pub struct WipeReport {
     /// wrap into the new epoch's `_keys/`: the key is then only on this Mac
     /// and no other device can unlock yet. True for every other wipe.
     pub key_wrap_published: bool,
+}
+
+/// The cloud state a choice dialog showed: the joined epoch id (`None` on a
+/// never-wiped cloud) and the synced `encryption_choice` (`None` =
+/// undecided). A wipe carrying it is refused when the cloud has moved on.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Seen {
+    pub epoch_id: Option<String>,
+    pub choice: Option<String>,
+}
+
+/// What [`Engine::encryption_status`] reads from `Config` and the cloud.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncryptionInfo {
+    /// The joined epoch is format 2 with a valid recipient.
+    pub enabled: bool,
+    /// The synced `encryption_choice`, `None` while undecided.
+    pub choice: Option<String>,
+    /// A rejoin is pending for this cloud folder.
+    pub joining: bool,
+    /// The cloud's settings were fully merged since the provider or the
+    /// joined epoch last changed, and the write gate is open.
+    pub settings_merged: bool,
+    /// The cloud root holds data another device published.
+    pub cloud_has_peer_data: bool,
+    /// The joined epoch id, `None` on a never-wiped cloud.
+    pub epoch_id: Option<String>,
+    /// The device name that created the joined format-2 epoch.
+    pub enabled_by: Option<String>,
+    /// `<home>/key-wrap.json` holds a wrap for the joined epoch.
+    pub key_cached: bool,
+    /// Names of the other devices whose build may not join an encrypted
+    /// epoch: no support marker in the cloud root, or, when joined to an
+    /// epoch, still writing the legacy layout after it was created.
+    pub outdated_devices: Vec<String>,
+    /// The re-key / downgrade notice, until dismissed (`Config`).
+    pub notice: Option<String>,
 }
 
 /// Preview of a path the user may add. `bytes` excludes ignored, unsafe,
@@ -613,6 +661,14 @@ pub struct Engine {
     /// reason (sealed to another key, evicted to iCloud, ...). In memory
     /// only; see [`Engine::held_reasons`].
     held_waiting: Mutex<std::collections::HashMap<String, Vec<(PathBuf, String)>>>,
+    /// Set by [`Engine::sync_settings_locked`] when it imported with the
+    /// gate open and no peer's newest settings file was an iCloud stub.
+    /// In memory only; reset by [`Engine::set_cloud_root`] when the cloud
+    /// folder or the joined epoch changes.
+    settings_merged: bool,
+    /// `(top provider key, joined epoch id)` the `cloud` field was last set
+    /// for, so [`Engine::set_cloud_root`] sees a change.
+    cloud_scope: Option<(String, Option<String>)>,
 }
 
 impl Engine {
@@ -643,9 +699,11 @@ impl Engine {
             recover_epoch: None,
             grace_wanted: AtomicBool::new(false),
             identity: IdentityHandle::default(),
-            supported_format: cloud::EPOCH_FORMAT,
+            supported_format: cloud::EPOCH_FORMAT_ENCRYPTED,
             kdf_params: KdfParams::DEFAULT,
             held_waiting: Mutex::new(std::collections::HashMap::new()),
+            settings_merged: false,
+            cloud_scope: None,
         };
         e.set_cloud_root()?;
         Ok(e)
@@ -1011,7 +1069,8 @@ impl Engine {
         if !cloud.gate().is_open() {
             return Ok(false);
         }
-        let changed = self.import_settings_locked(g, cloud)?;
+        let (changed, stubbed) = self.import_settings_locked(g, cloud)?;
+        self.settings_merged = !stubbed;
         match self.republish_settings(cloud) {
             Err(e) if !is_refused(&e) => Err(e),
             _ => Ok(changed),
@@ -1019,21 +1078,21 @@ impl Engine {
     }
 
     /// The import half of [`Engine::sync_settings_locked`]: apply every other
-    /// device's newest snapshot under `cloud`. Returns whether config changed.
-    fn import_settings_locked(&mut self, g: &HomeLock, cloud: &Cloud) -> Result<bool> {
+    /// device's newest snapshot under `cloud`. Returns whether config changed
+    /// and whether any peer's newest settings file is still an iCloud stub
+    /// (so what was merged may not be its newest word).
+    fn import_settings_locked(&mut self, g: &HomeLock, cloud: &Cloud) -> Result<(bool, bool)> {
         let trash_cap = self.trash_max_mb();
         let mut changed = false;
+        let mut stubbed = false;
         for dev in cloud.settings_devices() {
             if dev == self.cfg.device_id {
                 continue;
             }
             // `newest_settings` falls back past a stub or unparseable newest file.
-            let Some(snap) = cloud
-                .newest_settings(&dev)
-                .readable
-                .as_deref()
-                .and_then(settings::parse)
-            else {
+            let read = cloud.newest_settings(&dev);
+            stubbed |= read.newest_is_stub;
+            let Some(snap) = read.readable.as_deref().and_then(settings::parse) else {
                 continue;
             };
             changed |= settings::apply(&mut self.cfg, &snap);
@@ -1044,7 +1103,7 @@ impl Engine {
         if self.trash_max_mb() != trash_cap {
             self.prune_trash_locked(g);
         }
-        Ok(changed)
+        Ok((changed, stubbed))
     }
 
     /// Publish this device's settings snapshot under the next seq unless its
@@ -1130,16 +1189,17 @@ impl Engine {
     /// `config.json` and the lock files are kept. See
     /// [`Engine::wipe_cloud_data_with`].
     pub fn wipe_cloud_data(&mut self) -> Result<WipeReport> {
-        self.wipe_cloud_data_with(cloud::EPOCH_FORMAT, None, |_| Ok(()), |_| Ok(()))
+        self.wipe_cloud_data_with(cloud::EPOCH_FORMAT, None, None, |_| Ok(()), |_| Ok(()))
     }
 
     /// Turn encryption on: a wipe into a new format-2 epoch whose recipient
     /// is a fresh key, wrapped under `password`. The key is saved durably
     /// (`<home>/key-wrap.json`) before the recipient is published, its wrap
     /// is written to the epoch's `_keys/`, and it is installed only once the
-    /// new epoch is joined; every root then re-seeds sealed.
-    pub fn enable_encryption(&mut self, password: &str) -> Result<WipeReport> {
-        self.enable_encryption_with(password, Cloud::write_key_wrap)
+    /// new epoch is joined; every root then re-seeds sealed. `seen` is the
+    /// cloud state the dialog showed (see [`Engine::wipe_cloud_data_with`]).
+    pub fn enable_encryption(&mut self, password: &str, seen: Option<Seen>) -> Result<WipeReport> {
+        self.enable_encryption_with(password, seen, Cloud::write_key_wrap)
     }
 
     /// [`Engine::enable_encryption`], writing the wrap into `_keys/` with
@@ -1148,11 +1208,16 @@ impl Engine {
     fn enable_encryption_with(
         &mut self,
         password: &str,
+        seen: Option<Seen>,
         write_wrap: fn(&Cloud, &str, u64, &crypt::KeyWrap) -> Result<()>,
     ) -> Result<WipeReport> {
         if password.chars().count() < MIN_PASSWORD_CHARS {
             bail!("the password must have at least {MIN_PASSWORD_CHARS} characters");
         }
+        ensure!(
+            self.supported_format >= cloud::EPOCH_FORMAT_ENCRYPTED,
+            "this build cannot join an encrypted epoch"
+        );
         let identity = crypt::generate().map_err(|e| anyhow!("generating a key: {e}"))?;
         let recipient = identity.recipient();
         let fingerprint: String = crypt::fingerprint(&recipient)
@@ -1203,14 +1268,15 @@ impl Engine {
         let report = self.wipe_cloud_data_with(
             cloud::EPOCH_FORMAT_ENCRYPTED,
             Some(recipient.to_hex()),
+            seen,
             before_publish,
             before_readd,
         );
         // Only when the hook ran (so `self.cloud()` is the new epoch) and its
         // write failed: retry once with the same wrap. A still-failing write
         // is reported as `key_wrap_published: false`. Recovery: the cached
-        // wrap in `<home>/key-wrap.json` stays the durable copy, and the
-        // `ensure_epoch` repair (Phase 4.6) re-writes `_keys/` from it.
+        // wrap in `<home>/key-wrap.json` stays the durable copy, and
+        // `ensure_epoch`'s repair (`repair_key_wrap`) re-writes `_keys/` from it.
         let published = match written.into_inner() {
             Some(Ok(())) => true,
             Some(Err(e)) => {
@@ -1237,7 +1303,12 @@ impl Engine {
     }
 
     /// [`Engine::wipe_cloud_data`] with the new epoch's `format` and
-    /// `recipient`. `before_publish` runs with the fully built epoch right
+    /// `recipient`. A `seen` wipe (a choice dialog's) is refused with
+    /// "already decided on another Mac" unless the cloud still is what the
+    /// dialog showed (see [`Engine::check_seen_locked`]); the check runs
+    /// under the same home lock as the wipe, so the two are atomic. Once the
+    /// new epoch is joined, the same save records the synced choice:
+    /// `encrypted` for format 2, `plain` otherwise. `before_publish` runs with the fully built epoch right
     /// before its `epoch.json` is written, under the config lock and before
     /// anything is deleted: an `Err` there aborts the wipe with nothing
     /// published or deleted. `before_readd` runs on the new epoch directory
@@ -1257,12 +1328,16 @@ impl Engine {
         &mut self,
         format: u32,
         recipient: Option<String>,
+        seen: Option<Seen>,
         before_publish: impl FnOnce(&Epoch) -> Result<()>,
         before_readd: impl FnOnce(&Cloud) -> Result<()>,
     ) -> Result<WipeReport> {
         let g = config::lock(&self.home)?;
         // `reload` already refuses a config without a provider folder.
         self.reload(&g)?;
+        if let Some(seen) = &seen {
+            self.check_seen_locked(&g, seen)?;
+        }
         if !self.pending_adds.is_empty() {
             bail!("an add is in progress");
         }
@@ -1348,9 +1423,28 @@ impl Engine {
         self.cfg.rejoin_pending.remove(&key);
         self.cfg.epoch_timers.remove(&key);
         self.cfg.joined_epoch.insert(key, EpochRef::from(&epoch));
+        // Recorded with the join, never before: a wipe that failed earlier
+        // decided nothing, and one that joined keeps its choice even if a
+        // re-add below fails.
+        let choice = if format == cloud::EPOCH_FORMAT_ENCRYPTED {
+            "encrypted"
+        } else {
+            "plain"
+        };
+        let chose = self.cfg.encryption_choice.as_deref() != Some(choice);
+        if chose {
+            let before = settings::gen_of(&self.cfg, CHOICE_KEY);
+            self.cfg.encryption_choice = Some(choice.to_string());
+            settings::bump(&mut self.cfg, CHOICE_KEY, before);
+        }
         self.save(&g)?;
         self.set_cloud_root()?;
         self.cloud.gate().set_open(true);
+        if chose {
+            if let Err(e) = self.republish_settings(&self.cloud()) {
+                eprintln!("dotlore: settings publish: {e:#}");
+            }
+        }
         drop(g);
 
         let permit = Cloud::new(epoch_dir, CloudGate::default());
@@ -1388,6 +1482,205 @@ impl Engine {
             failed,
             key_wrap_published: true,
         })
+    }
+
+    /// Refuse a choice dialog's wipe unless the cloud still is what it
+    /// showed: the gate is open, the peers' settings are merged (imported
+    /// again here, so a choice that arrived since the dialog opened counts)
+    /// with none still an iCloud stub, no `e-*` directory other than the
+    /// joined one is a newer valid epoch or still in flight, and the joined
+    /// epoch id and the merged choice equal `seen`'s. Older valid epochs and
+    /// `ignored` directories never refuse. On a never-wiped cloud any valid
+    /// or in-flight `e-*` directory refuses (another Mac wipes or wiped).
+    /// Runs under the caller's home lock; never takes it again.
+    fn check_seen_locked(&mut self, g: &HomeLock, seen: &Seen) -> Result<()> {
+        let cloud = self.cloud();
+        if !cloud.gate().is_open() {
+            bail!(ALREADY_DECIDED);
+        }
+        let (_, stubbed) = self.import_settings_locked(g, &cloud)?;
+        if stubbed {
+            bail!(ALREADY_DECIDED);
+        }
+        let (_, top) = self.provider_top()?;
+        let key = top_key(&top.base);
+        let joined = self.cfg.joined_epoch.get(&key).cloned();
+        let ignored = self
+            .cfg
+            .epoch_timers
+            .get(&key)
+            .map(|t| t.ignored.clone())
+            .unwrap_or_default();
+        let now = unix_now();
+        for name in top.epoch_dirs() {
+            let Some(id) = cloud::epoch_dir_id(&name) else {
+                continue;
+            };
+            if joined.as_ref().is_some_and(|j| j.id == id) {
+                continue;
+            }
+            match top.read_epoch(id) {
+                EpochRead::Present(e) if !too_new(e.created_at, now) => {
+                    if joined.as_ref().is_none_or(|j| newer(&e, j)) {
+                        bail!(ALREADY_DECIDED);
+                    }
+                }
+                _ if ignored.contains(&name) => {}
+                _ => bail!(ALREADY_DECIDED),
+            }
+        }
+        if joined.map(|j| j.id) != seen.epoch_id || self.cfg.encryption_choice != seen.choice {
+            bail!(ALREADY_DECIDED);
+        }
+        Ok(())
+    }
+
+    /// Record the synced encryption choice, `plain` or `encrypted`, without
+    /// a wipe. Refused while the joined epoch is format 2: turning
+    /// encryption off is a wipe.
+    pub fn set_encryption_choice(&mut self, choice: &str) -> Result<()> {
+        if !matches!(choice, "plain" | "encrypted") {
+            bail!("the encryption choice must be plain or encrypted, not {choice:?}");
+        }
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let (_, top) = self.provider_top()?;
+        let format2 = self
+            .cfg
+            .joined_epoch
+            .get(&top_key(&top.base))
+            .is_some_and(|j| j.format == cloud::EPOCH_FORMAT_ENCRYPTED);
+        if format2 {
+            bail!("encryption is on for this cloud folder; turning it off needs a wipe");
+        }
+        let before = settings::gen_of(&self.cfg, CHOICE_KEY);
+        if self.cfg.encryption_choice.as_deref() == Some(choice) {
+            return Ok(());
+        }
+        self.cfg.encryption_choice = Some(choice.to_string());
+        self.save_setting(&g, CHOICE_KEY, before)
+    }
+
+    /// Change the password of the joined epoch's key: unwrap the newest wrap
+    /// with `old`, wrap the same key under `new` and write it as the next
+    /// seq into the epoch's `_keys/` (gate-checked), then cache it. The
+    /// Argon2 work runs before the home lock is taken. Old wraps stay in the
+    /// immutable cloud until the next wipe.
+    pub fn change_password(&mut self, old: &str, new: &str) -> Result<()> {
+        if new.chars().count() < MIN_PASSWORD_CHARS {
+            bail!("the password must have at least {MIN_PASSWORD_CHARS} characters");
+        }
+        let current = current_wrap(&self.home, &Config::load(&self.home)?)?;
+        let identity = current.open(old)?;
+        let wrap = crypt::wrap_with(&identity, new, &current.epoch_id, self.kdf_params)
+            .map_err(|e| anyhow!("wrapping the key: {e}"))?;
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let (_, top) = self.provider_top()?;
+        let joined = self.cfg.joined_epoch.get(&top_key(&top.base));
+        if joined.map(|j| &j.id) != Some(&current.epoch_id) {
+            bail!("the cloud folder changed while the password was being changed; try again");
+        }
+        let cloud = self.cloud();
+        let seq = cloud
+            .key_wrap_max_seq()
+            .max(current.seq)
+            .max(current.cached.as_ref().map_or(0, |c| c.seq))
+            .saturating_add(1);
+        cloud.write_key_wrap(&self.cfg.device_id, seq, &wrap)?;
+        let cached = config::CachedWrap {
+            seq,
+            fingerprint: current.fingerprint.clone(),
+            wrap,
+        };
+        let id = current.epoch_id.as_str();
+        config::save_cached_wrap(&self.home, id, &cached, Some(id))?;
+        drop(g);
+        Ok(())
+    }
+
+    /// The encryption facts the UI decides on, read under the home lock
+    /// after a reload (so the write gate is fresh).
+    pub fn encryption_status(&mut self) -> Result<EncryptionInfo> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let (_, top) = self.provider_top()?;
+        let key = top_key(&top.base);
+        let joined = self.cfg.joined_epoch.get(&key).cloned();
+        let own = self.cfg.device_id.clone();
+        let devices = self.cloud().devices();
+        let enabled_by = joined
+            .as_ref()
+            .filter(|j| j.format == cloud::EPOCH_FORMAT_ENCRYPTED)
+            .and_then(|j| {
+                if j.created_by == own {
+                    Some(self.cfg.device_name.clone())
+                } else {
+                    devices
+                        .iter()
+                        .find(|d| d.id == j.created_by)
+                        .map(|d| d.name.clone())
+                }
+            });
+        let key_cached = joined
+            .as_ref()
+            .is_some_and(|j| config::load_cached_wrap(&self.home).contains_key(&j.id));
+        let outdated_devices = self.outdated_devices(&top, joined.as_ref(), &devices);
+        let info = EncryptionInfo {
+            outdated_devices,
+            notice: self.cfg.encryption_notice.clone(),
+            enabled: encryption_on(&self.cfg),
+            choice: self.cfg.encryption_choice.clone(),
+            joining: self.cfg.rejoin_pending.contains_key(&key),
+            settings_merged: self.settings_merged && self.cloud.gate().is_open(),
+            cloud_has_peer_data: devices.iter().any(|d| d.id != own),
+            epoch_id: joined.map(|j| j.id),
+            enabled_by,
+            key_cached,
+        };
+        drop(g);
+        Ok(info)
+    }
+
+    /// Names of the other devices of the cloud root (`devices`, read from
+    /// `self.cloud()`) without a support marker there, plus, when joined to
+    /// an epoch, those that wrote into the legacy top-level layout after it
+    /// was created. Sorted by device id.
+    fn outdated_devices(
+        &self,
+        top: &CloudTop,
+        joined: Option<&EpochRef>,
+        devices: &[cloud::DeviceInfo],
+    ) -> Vec<String> {
+        let own = &self.cfg.device_id;
+        let cloud = self.cloud();
+        let mut out: BTreeMap<String, String> = devices
+            .iter()
+            .filter(|d| d.id != *own && !cloud.has_client_marker(&d.id))
+            .map(|d| (d.id.clone(), d.name.clone()))
+            .collect();
+        if let Some(j) = joined {
+            for d in Cloud::new_open(top.base.clone()).devices() {
+                if d.id != *own && d.last_seen.is_some_and(|t| t > j.created_at) {
+                    out.entry(d.id).or_insert(d.name);
+                }
+            }
+        }
+        out.into_values().collect()
+    }
+
+    /// Whether any of `blobs` (staged blob ids of `slug`) is an envelope.
+    pub fn staged_sealed(&mut self, slug: &str, blobs: &[&str]) -> Result<bool> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let repo = self.repo_for(&self.root_cfg(slug)?)?;
+        for oid in blobs {
+            if crypt::is_envelope(&blob_bytes(&repo.git, oid)?) {
+                return Ok(true);
+            }
+        }
+        drop(g);
+        Ok(false)
     }
 
     /// Rebuild a damaged staging repo from a verified backup plus the cloud.
@@ -2024,12 +2317,7 @@ impl Engine {
     /// Matcher for the effective sensitive list. A stored list that no longer
     /// builds falls back to the builtin one.
     pub(crate) fn sensitive_matcher(&self) -> SensitiveMatcher {
-        match &self.cfg.sensitive_patterns {
-            Some(p) => {
-                SensitiveMatcher::new(p).unwrap_or_else(|_| SensitiveMatcher::default_secret())
-            }
-            None => SensitiveMatcher::default_secret(),
-        }
+        sensitive_matcher_of(&self.cfg)
     }
 
     /// `slug`'s include-list and ignore text, the two inputs of the mirror walk.
@@ -2608,6 +2896,8 @@ impl Engine {
 
     /// The bytes of `rel` at `commit`, which must be on `main`. Over
     /// `max_bytes` only the size is read, so a huge blob is never loaded.
+    /// An envelope is opened and both size and bytes are its plaintext's;
+    /// one this Mac cannot open is a [`mirror::Locked`] error.
     pub fn read_history_file(
         &mut self,
         slug: &str,
@@ -2620,15 +2910,36 @@ impl Engine {
         let repo = self.repo_for(&self.root_cfg(slug)?)?;
         let (oid, _) = history_blob(&repo, Path::new(rel), commit)?;
         let size = repo.git.ok(&["cat-file", "-s", &oid])?;
-        let bytes_len: u64 = size
+        let mut bytes_len: u64 = size
             .parse()
             .with_context(|| format!("unexpected blob size {size:?}"))?;
-        let bytes = if bytes_len > max_bytes {
-            None
-        } else {
-            Some(blob_bytes(&repo.git, &oid)?)
-        };
-        Ok(HistoryFile { bytes_len, bytes })
+        // An envelope's plaintext is this much shorter, so one that may
+        // still fit is read whole.
+        let overhead = (crypt::HEADER_LEN + POLY1305_TAG_LEN) as u64;
+        if bytes_len > max_bytes.saturating_add(overhead) {
+            return Ok(HistoryFile {
+                bytes_len,
+                bytes: None,
+            });
+        }
+        let mut bytes = blob_bytes(&repo.git, &oid)?;
+        if crypt::is_envelope(&bytes) {
+            let rel = Path::new(rel);
+            bytes = match repo.codec() {
+                Some(codec) => codec.open(rel, &bytes)?,
+                None => None,
+            }
+            .ok_or_else(|| {
+                anyhow::Error::new(mirror::Locked {
+                    paths: vec![rel.to_path_buf()],
+                })
+            })?;
+            bytes_len = bytes.len() as u64;
+        }
+        Ok(HistoryFile {
+            bytes_len,
+            bytes: (bytes_len <= max_bytes).then_some(bytes),
+        })
     }
 
     /// Write the version of `rel` at `commit` into the live root, with the
@@ -3446,6 +3757,16 @@ impl Engine {
             .ok_or_else(|| anyhow!("no provider folder is configured"))?;
         let gate = self.cloud.gate().clone();
         self.cloud = Cloud::new(cloud_root(&self.cfg, &provider), gate);
+        let key = top_key(&cloud_folder(&provider));
+        let scope = (
+            key.clone(),
+            self.cfg.joined_epoch.get(&key).map(|j| j.id.clone()),
+        );
+        if self.cloud_scope.as_ref() != Some(&scope) {
+            // Merged settings belong to the cloud they were read from.
+            self.settings_merged = false;
+            self.cloud_scope = Some(scope);
+        }
         self.drop_foreign_identity();
         Ok(())
     }
@@ -3661,8 +3982,23 @@ impl Engine {
         };
         // A pending rejoin closes the gate, whatever rows 4-8 found.
         let open = open && !self.cfg.rejoin_pending.contains_key(&key);
+        // Switched here from an encrypted epoch and joined none here yet: a
+        // legacy-layout sync would publish Secret files in plaintext.
+        let carried = joined.is_none() && self.cfg.carried_from.contains_key(&key);
+        if open && carried {
+            self.epoch_error = Some(
+                "Encryption is on, but this cloud folder holds no readable epoch yet: \
+                 wait for it to finish downloading, and wipe cloud data to sync here \
+                 only if it never does"
+                    .to_string(),
+            );
+        }
+        let open = open && !carried;
 
         let mut changed = self.cfg.rejoin_pending.get(&key) != pending_before.as_ref();
+        if joined.is_some() && self.cfg.carried_from.remove(&key).is_some() {
+            changed = true;
+        }
         if timers != before {
             if timers == config::EpochTimers::default() {
                 self.cfg.epoch_timers.remove(&key);
@@ -3700,7 +4036,47 @@ impl Engine {
             self.rejoin_locked(&g, &top, &key)?;
             self.reload(&g)?;
         }
+        if self.cloud.gate().is_open() {
+            let cloud = self.cloud();
+            if let Err(e) = cloud.write_client_marker(&self.cfg.device_id) {
+                eprintln!("dotlore: support marker: {e:#}");
+            }
+            if let Err(e) = self.repair_key_wrap(&cloud) {
+                eprintln!("dotlore: key wrap repair: {e:#}");
+            }
+        }
         Ok(())
+    }
+
+    /// On a joined format-2 epoch whose `_keys/` holds no candidate wrap
+    /// (none at all: a stub is still downloading), write the cached wrap
+    /// back. Repairs a failed enable-time write and a lost `_keys/`. The seq
+    /// is past every name already there, so no `(seq, device)` is reused.
+    fn repair_key_wrap(&self, cloud: &Cloud) -> Result<()> {
+        let Some(joined) = self.cloud_top_dir().and_then(|t| {
+            self.cfg
+                .joined_epoch
+                .get(&top_key(&t))
+                .filter(|j| j.format == cloud::EPOCH_FORMAT_ENCRYPTED)
+                .cloned()
+        }) else {
+            return Ok(());
+        };
+        let Some(recipient) = self.joined_recipient()? else {
+            return Ok(());
+        };
+        if cloud.newest_key_wrap(&joined.id, &recipient) != cloud::KeyLookup::None {
+            return Ok(());
+        }
+        let fingerprint = fingerprint_hex(&recipient);
+        let Some(cached) = config::load_cached_wrap(&self.home)
+            .remove(&joined.id)
+            .filter(|c| c.fingerprint == fingerprint && c.wrap.epoch_id == joined.id)
+        else {
+            return Ok(());
+        };
+        let seq = cached.seq.max(cloud.key_wrap_max_seq().saturating_add(1));
+        cloud.write_key_wrap(&self.cfg.device_id, seq, &cached.wrap)
     }
 
     /// The README "Rejoin" steps 1-5 for the pending rejoin of `key`. Every
@@ -3740,13 +4116,27 @@ impl Engine {
             fs::remove_dir_all(&tmp).with_context(|| format!("deleting {}", tmp.display()))?;
         }
 
-        // Step 2.
+        // Step 2, with the re-key / downgrade notice in the same save.
+        let permit = Cloud::new(top.epoch_dir(&p.epoch.id)?, CloudGate::default());
+        // First join after a provider switch: the epoch this device left.
+        let before = self
+            .cfg
+            .joined_epoch
+            .get(key)
+            .or_else(|| self.cfg.carried_from.get(key))
+            .cloned();
+        if let Some(notice) = before
+            .filter(|b| *b != p.epoch)
+            .and_then(|b| epoch_notice(&self.cfg.device_id, &b, &p.epoch, &permit))
+        {
+            self.cfg.encryption_notice = Some(notice);
+        }
         self.cfg
             .joined_epoch
             .insert(key.to_string(), p.epoch.clone());
+        self.cfg.carried_from.remove(key);
         self.save(g)?;
         self.set_cloud_root()?;
-        let permit = Cloud::new(top.epoch_dir(&p.epoch.id)?, CloudGate::default());
 
         // Step 3: import only; the settings republish waits for a normal cycle.
         if let Err(e) = self.import_settings_locked(g, &permit) {
@@ -4241,6 +4631,23 @@ pub fn configure_provider_with(
         cfg = e.cfg;
     }
 
+    // Joined to an encrypted epoch: the new folder keeps it, so a root never
+    // syncs there with no recipient (see `carry_epoch`). A record left from
+    // an earlier visit to that folder no longer applies. Joined to none yet
+    // since an earlier switch, the epoch that switch carried goes on.
+    cfg.carried_from.remove(&top_key(&cloud_folder(&dest)));
+    let source = cfg.provider_dir.as_deref().and_then(|p| {
+        let key = top_key(&cloud_folder(p));
+        match cfg.joined_epoch.get(&key) {
+            Some(j) => Some((Some(cloud_root(&cfg, p)), j.clone())),
+            None => cfg.carried_from.get(&key).map(|c| (None, c.clone())),
+        }
+        .filter(|(_, j)| j.format == cloud::EPOCH_FORMAT_ENCRYPTED)
+    });
+    if let Some((src_dir, src)) = &source {
+        carry_epoch(home, &mut cfg, src_dir.as_deref(), src, &dest)?;
+    }
+
     cfg.provider_dir = Some(dest.clone());
     cfg.save(home)?;
 
@@ -4285,10 +4692,136 @@ pub fn configure_provider_with(
                 _ => {}
             }
         }
-        let status = e.sync_root_locked(&g, &dest_cloud, &root.slug, None)?;
+        // Never a sync with another key (or none) than the source's.
+        let status = if source
+            .as_ref()
+            .is_some_and(|(_, src)| e.joined_recipient_hex() != src.recipient)
+        {
+            RootStatus::Pending
+        } else {
+            e.sync_root_locked(&g, &dest_cloud, &root.slug, None)?
+        };
         out.push((root.slug, status));
     }
     Ok(out)
+}
+
+/// [`configure_provider`] while joined to encrypted epoch `src` (its
+/// directory `src_dir`; `None` when only carried there, so `src` itself and
+/// the cached wrap stand in): a destination with no `e-*` directory (empty,
+/// or legacy data, which is then ignored) gets the same `e-<id>/` (its
+/// `epoch.json` and newest key wrap) and joins it; one whose newest epoch is
+/// `src` joins it without a rejoin. Any other epoch is left to the rejoin
+/// the gate check records, with the re-key / downgrade notice when it is
+/// plain or has another key and another device made it. An epoch joined
+/// there on an earlier visit that is plain or has another key is forgotten
+/// first, so it is rejoined like that. Joining none here,
+/// `src` is kept in `carried_from`: the gate stays closed until a join (the
+/// target may vanish first) and the later rejoin's notice compares with it.
+/// Runs under the caller's home lock, before `cfg` is saved with the new
+/// folder.
+fn carry_epoch(
+    home: &Path,
+    cfg: &mut Config,
+    src_dir: Option<&Path>,
+    src: &EpochRef,
+    dest: &Path,
+) -> Result<()> {
+    let top = CloudTop {
+        base: cloud_folder(dest),
+    };
+    let key = top_key(&top.base);
+    // An epoch joined there on an earlier visit counts only with `src`'s
+    // key: plain or another key, it would let the gate open there with
+    // none, so the folder is joined afresh, as on a first visit.
+    if cfg
+        .joined_epoch
+        .get(&key)
+        .is_some_and(|j| j.format != cloud::EPOCH_FORMAT_ENCRYPTED || j.recipient != src.recipient)
+    {
+        cfg.joined_epoch.remove(&key);
+    }
+    let names = top.epoch_dirs();
+    if names.is_empty() {
+        let read = src_dir.map(|d| {
+            CloudTop {
+                base: d.parent().unwrap_or(d).to_path_buf(),
+            }
+            .read_epoch(&src.id)
+        });
+        let epoch = match read {
+            Some(EpochRead::Present(e)) if EpochRef::from(&e) == *src => e,
+            _ => src.to_epoch(),
+        };
+        top.write_epoch_once(&epoch)?;
+        let permit = Cloud::new(top.epoch_dir(&src.id)?, CloudGate::default());
+        if let Err(e) = copy_key_wrap(home, cfg, src_dir, src, &permit) {
+            // `ensure_epoch`'s repair writes the cached wrap later.
+            eprintln!("dotlore: copying the key wrap: {e:#}");
+        }
+        cfg.joined_epoch.insert(key, src.clone());
+        return Ok(());
+    }
+    let newest = names
+        .iter()
+        .filter_map(|n| cloud::epoch_dir_id(n))
+        .filter_map(|id| match top.read_epoch(id) {
+            EpochRead::Present(e) if !too_new(e.created_at, unix_now()) => Some(e),
+            _ => None,
+        })
+        .max_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    match newest {
+        Some(n) if n.id == src.id => {
+            cfg.joined_epoch.insert(key, src.clone());
+        }
+        Some(n) => {
+            let permit = Cloud::new_open(top.epoch_dir(&n.id)?);
+            if let Some(notice) = epoch_notice(&cfg.device_id, src, &EpochRef::from(&n), &permit) {
+                cfg.encryption_notice = Some(notice);
+            }
+            // Until the rejoin joins `n`: should it vanish first, the gate
+            // must not open on the legacy layout with no recipient.
+            cfg.carried_from.insert(key, src.clone());
+        }
+        // Every `e-*` directory unreadable yet (a stub, or invalid): keep
+        // `src` for the gate and for the notice of the later rejoin.
+        None => {
+            cfg.carried_from.insert(key, src.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Write `src`'s newest key wrap into `permit` (the new folder's copy of
+/// its directory) under its own name, or the cached wrap when the source
+/// has no readable one (or there is no source directory).
+fn copy_key_wrap(
+    home: &Path,
+    cfg: &Config,
+    src_dir: Option<&Path>,
+    src: &EpochRef,
+    permit: &Cloud,
+) -> Result<()> {
+    let recipient = src
+        .recipient
+        .as_deref()
+        .map(Recipient::parse)
+        .transpose()
+        .map_err(|e| anyhow!("the joined epoch's recipient: {e}"))?
+        .ok_or_else(|| anyhow!("the joined epoch names no recipient"))?;
+    if let Some(cloud::KeyLookup::Found { seq, device, wrap }) =
+        src_dir.map(|d| Cloud::new_open(d.to_path_buf()).newest_key_wrap(&src.id, &recipient))
+    {
+        return permit.write_key_wrap(&device, seq, &wrap);
+    }
+    let fingerprint = fingerprint_hex(&recipient);
+    match config::load_cached_wrap(home)
+        .remove(&src.id)
+        .filter(|c| c.fingerprint == fingerprint && c.wrap.epoch_id == src.id)
+    {
+        Some(c) => permit.write_key_wrap(&cfg.device_id, c.seq, &c.wrap),
+        None => bail!("no key wrap to copy"),
+    }
 }
 
 // --- free helpers ----------------------------------------------------------
@@ -4320,12 +4853,76 @@ pub fn cloud_root(cfg: &Config, provider_dir: &Path) -> PathBuf {
     }
 }
 
-/// Unlock: load `Config`, find the joined epoch's key wrap (its `_keys/`
-/// first, then the cached wrap), unwrap it with `password`, check it against
-/// the joined recipient and install it into `handle`. Never takes the
-/// engine mutex or the home lock.
-pub fn unlock_identity(home: &Path, handle: &IdentityHandle, password: &str) -> Result<()> {
-    let cfg = Config::load(home)?;
+/// Matcher for `cfg`'s effective sensitive list; see
+/// [`Engine::sensitive_matcher`].
+pub(crate) fn sensitive_matcher_of(cfg: &Config) -> SensitiveMatcher {
+    match &cfg.sensitive_patterns {
+        Some(p) => SensitiveMatcher::new(p).unwrap_or_else(|_| SensitiveMatcher::default_secret()),
+        None => SensitiveMatcher::default_secret(),
+    }
+}
+
+/// Whether encryption is on for `cfg`'s cloud folder: its joined epoch is
+/// format 2 with a recipient that parses.
+pub fn encryption_on(cfg: &Config) -> bool {
+    let Some(provider) = cfg.provider_dir.as_deref() else {
+        return false;
+    };
+    cfg.joined_epoch
+        .get(&top_key(&cloud_folder(provider)))
+        .is_some_and(|j| {
+            j.format == cloud::EPOCH_FORMAT_ENCRYPTED
+                && j.recipient
+                    .as_deref()
+                    .is_some_and(|hex| Recipient::parse(hex).is_ok())
+        })
+}
+
+/// Lowercase hex of `recipient`'s fingerprint, as key wraps name it.
+fn fingerprint_hex(recipient: &Recipient) -> String {
+    crypt::fingerprint(recipient)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The joined epoch's newest key wrap, as [`unlock_identity`] and
+/// [`Engine::change_password`] pick it.
+struct CurrentWrap {
+    epoch_id: String,
+    recipient: Recipient,
+    fingerprint: String,
+    seq: u64,
+    wrap: crypt::KeyWrap,
+    /// The cached wrap of this epoch and recipient, if any.
+    cached: Option<config::CachedWrap>,
+}
+
+impl CurrentWrap {
+    /// Unwrap with `password` and check the key against the recipient.
+    fn open(&self, password: &str) -> Result<crypt::Identity> {
+        crypt::unwrap(&self.wrap, password, &self.recipient).map_err(|e| match e {
+            crypt::CryptError::Decrypt => anyhow!("wrong password"),
+            e => anyhow!("unlocking: {e}"),
+        })
+    }
+
+    /// What `<home>/key-wrap.json` keeps for this wrap.
+    fn to_cached(&self) -> config::CachedWrap {
+        config::CachedWrap {
+            seq: self.seq,
+            fingerprint: self.fingerprint.clone(),
+            wrap: self.wrap.clone(),
+        }
+    }
+}
+
+/// Find the joined epoch's newest key wrap: its `_keys/` first, the cached
+/// wrap when that one is newer (a password changed here whose wrap never
+/// reached the cloud) or `_keys/` has no candidate (absent or still a stub).
+/// A stub with a higher seq than the cached wrap may be a password changed
+/// on another Mac: it is asked to download and "still downloading" returned.
+fn current_wrap(home: &Path, cfg: &Config) -> Result<CurrentWrap> {
     let provider = cfg
         .provider_dir
         .as_deref()
@@ -4340,31 +4937,89 @@ pub fn unlock_identity(home: &Path, handle: &IdentityHandle, password: &str) -> 
         .ok_or_else(|| anyhow!("encryption is not on for this cloud folder"))?;
     let recipient =
         Recipient::parse(hex).map_err(|e| anyhow!("the joined epoch's recipient: {e}"))?;
-    let fingerprint: String = crypt::fingerprint(&recipient)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let fingerprint = fingerprint_hex(&recipient);
     let cached = config::load_cached_wrap(home)
         .remove(&joined.id)
-        .filter(|c| c.fingerprint == fingerprint && c.wrap.epoch_id == joined.id)
-        .map(|c| c.wrap);
-    let dir = cloud_root(&cfg, provider);
-    let wrap = match Cloud::new_open(dir).newest_key_wrap(&joined.id, &recipient) {
-        cloud::KeyLookup::Found { wrap, .. } => wrap,
-        lookup => match cached {
-            Some(wrap) => wrap,
-            None if matches!(lookup, cloud::KeyLookup::Stub) => {
-                bail!("the key for this epoch is still downloading; try again shortly")
-            }
-            None => bail!("no key exists for this epoch — wipe again with a new password"),
+        .filter(|c| c.fingerprint == fingerprint && c.wrap.epoch_id == joined.id);
+    let cloud = Cloud::new_open(cloud_root(cfg, provider));
+    let (seq, wrap) = match cloud.newest_key_wrap(&joined.id, &recipient) {
+        cloud::KeyLookup::Found { seq, wrap, .. } => match &cached {
+            Some(c) if c.seq > seq => (c.seq, c.wrap.clone()),
+            _ => (seq, wrap),
         },
+        lookup => {
+            let stub_newer = lookup == cloud::KeyLookup::Stub
+                && cached
+                    .as_ref()
+                    .is_none_or(|c| cloud.key_wrap_max_seq() > c.seq);
+            match &cached {
+                _ if stub_newer => {
+                    bail!("the key for this epoch is still downloading; try again shortly")
+                }
+                Some(c) => (c.seq, c.wrap.clone()),
+                None => bail!("no key exists for this epoch — wipe again with a new password"),
+            }
+        }
     };
-    let identity = crypt::unwrap(&wrap, password, &recipient).map_err(|e| match e {
-        crypt::CryptError::Decrypt => anyhow!("wrong password"),
-        e => anyhow!("unlocking: {e}"),
-    })?;
+    Ok(CurrentWrap {
+        epoch_id: joined.id.clone(),
+        recipient,
+        fingerprint,
+        seq,
+        wrap,
+        cached,
+    })
+}
+
+/// Unlock: load `Config`, find the joined epoch's key wrap (see
+/// [`current_wrap`]), unwrap it with `password`, check it against the
+/// joined recipient and install it into `handle`. A wrap that differs from
+/// the cached one is cached (`<home>/key-wrap.json`, not `Config`). Never
+/// takes the engine mutex or the home lock.
+pub fn unlock_identity(home: &Path, handle: &IdentityHandle, password: &str) -> Result<()> {
+    let cfg = Config::load(home)?;
+    let current = current_wrap(home, &cfg)?;
+    let identity = current.open(password)?;
     *handle.write().unwrap_or_else(PoisonError::into_inner) = Some(identity);
+    let newest = current.to_cached();
+    if current.cached.as_ref() != Some(&newest) {
+        let id = current.epoch_id.as_str();
+        if let Err(e) = config::save_cached_wrap(home, id, &newest, Some(id)) {
+            eprintln!("dotlore: caching the key wrap: {e:#}");
+        }
+    }
     Ok(())
+}
+
+/// The notice for leaving encrypted epoch `from` for `to`: `to` is plain,
+/// or names another recipient, and a device other than `own` created it.
+/// The creator's name comes from `to`'s directory (`cloud`), else the
+/// start of its id.
+fn epoch_notice(own: &str, from: &EpochRef, to: &EpochRef, cloud: &Cloud) -> Option<String> {
+    let parse = |r: &EpochRef| {
+        r.recipient
+            .as_deref()
+            .and_then(|hex| Recipient::parse(hex).ok())
+    };
+    let had = parse(from).filter(|_| from.format == cloud::EPOCH_FORMAT_ENCRYPTED)?;
+    if to.created_by == own {
+        return None;
+    }
+    let encrypted = to.format == cloud::EPOCH_FORMAT_ENCRYPTED;
+    if encrypted && parse(to) == Some(had) {
+        return None;
+    }
+    let name = cloud
+        .devices()
+        .into_iter()
+        .find(|d| d.id == to.created_by)
+        .map(|d| d.name)
+        .unwrap_or_else(|| to.created_by.chars().take(8).collect());
+    Some(if encrypted {
+        format!("The encryption key was changed by {name}")
+    } else {
+        format!("Encryption was turned off by {name}")
+    })
 }
 
 /// The key epoch state is stored under: the provider key of the top
@@ -8432,7 +9087,7 @@ mod tests {
         let password = "fake test password";
         let report = a
             .engine
-            .enable_encryption_with(password, |_, _, _, _| bail!("no _keys/ write"))
+            .enable_encryption_with(password, None, |_, _, _, _| bail!("no _keys/ write"))
             .unwrap();
         assert_eq!(report.readded, vec!["proj-claude".to_string()]);
         assert!(report.failed.is_empty(), "{:?}", report.failed);

@@ -36,6 +36,10 @@ const SETTINGS_DIR: &str = "_settings";
 /// slug directories; like `_settings`, never a slug.
 const KEYS_DIR: &str = "_keys";
 
+/// Per-device support markers (`<device-id>-f2.json`: this build joins
+/// encrypted epochs) live here, beside the slug directories; never a slug.
+const CLIENTS_DIR: &str = "_clients";
+
 /// A key wrap is a few hundred bytes; anything past this is not one.
 pub const MAX_KEY_WRAP_BYTES: u64 = 4 * 1024;
 
@@ -771,6 +775,43 @@ impl Cloud {
         KeyLookup::None
     }
 
+    /// Highest seq in `_keys`, iCloud stubs and non-candidate files
+    /// included; 0 when none. A new wrap takes the next one, so it never
+    /// reuses a `(seq, device)` name.
+    pub fn key_wrap_max_seq(&self) -> u64 {
+        key_wrap_names(&self.base.join(KEYS_DIR))
+            .iter()
+            .map(|&(seq, _, _)| seq)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `_clients/<device_id>-f2.json`: says `device_id` runs a build that
+    /// joins encrypted epochs. Written once; an existing file or its iCloud
+    /// stub is kept as it is.
+    pub fn write_client_marker(&self, device_id: &str) -> Result<()> {
+        self.gate.check()?;
+        if !valid_device(device_id) {
+            bail!("invalid device id {device_id:?}");
+        }
+        if self.has_client_marker(device_id) {
+            return Ok(());
+        }
+        let path = checked(&self.base.join(CLIENTS_DIR), &client_marker_name(device_id))?;
+        write_once(&path, b"{\"format\":2}")
+    }
+
+    /// Whether `device_id` left its support marker here (a plain file or its
+    /// iCloud stub). Never downloads.
+    pub fn has_client_marker(&self, device_id: &str) -> bool {
+        if !valid_device(device_id) {
+            return false;
+        }
+        let dir = self.base.join(CLIENTS_DIR);
+        let name = client_marker_name(device_id);
+        dir.join(&name).exists() || dir.join(format!(".{name}.icloud")).exists()
+    }
+
     /// Records `name` for `device_id` under `slug`. The first name goes to
     /// `device.json`; a rename adds `name-<unix ms>.json` beside it, since no
     /// cloud file is ever rewritten. A no-op when the newest name already
@@ -1030,6 +1071,10 @@ fn settings_seqs(dir: &Path) -> Vec<(u64, bool)> {
             Some((digits.parse().ok()?, stub))
         })
         .collect()
+}
+
+fn client_marker_name(device_id: &str) -> String {
+    format!("{device_id}-f2.json")
 }
 
 /// Every `<seq:06>-<device>.json` in a `_keys` dir, with whether it is an

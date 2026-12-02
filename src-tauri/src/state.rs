@@ -8,16 +8,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use crate::config::{self, Config, Root};
+use crate::config::{self, Config, LockPolicy, Root};
+use crate::crypt::IdentityHandle;
 use crate::daemon::{self, Cmd, Event, SharedEngine};
-use crate::engine::{Engine, ResolutionSnapshot, RootStatus};
+use crate::engine::{self, Engine, ResolutionSnapshot, RootStatus};
 
 /// One daemon cycle, as it crosses into the webview.
 #[derive(Serialize, Clone, Debug)]
@@ -80,6 +82,193 @@ impl RootRow {
     }
 }
 
+/// What `dotlore://session` carries. `notice` is the re-key / downgrade
+/// notice (`Config::encryption_notice`) until it is dismissed.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPayload {
+    pub encryption_on: bool,
+    pub unlocked: bool,
+    pub notice: Option<String>,
+}
+
+/// How often the session checks its idle lock and the shared handle.
+const SESSION_TICK: Duration = Duration::from_secs(15);
+
+/// The unlocked identity and when it locks again. `identity` is the handle
+/// the engine shares ([`Engine::set_identity_handle`]), so unlock and lock
+/// never take the engine mutex: the daemon holds it for a whole pass.
+pub struct Session {
+    home: PathBuf,
+    pub identity: IdentityHandle,
+    /// The last user action that needed the unlock. The daemon's own
+    /// decrypt and apply never touch it. Wall-clock time, so the idle delay
+    /// also runs while the Mac sleeps (`Instant` stops then on macOS).
+    last_use: Mutex<SystemTime>,
+    policy: Mutex<LockPolicy>,
+    /// The payload the last `dotlore://session` event carried. The engine
+    /// also changes the handle (it drops a key that is not the joined
+    /// epoch's, and installs one when encryption is enabled), and a rejoin
+    /// may raise a notice, so every check compares against it and announces
+    /// any difference. Held across each emit so events leave in the order
+    /// the state changed.
+    announced: Mutex<SessionPayload>,
+    /// [`encryption_on`] as last computed off the main thread, so an emit
+    /// from the main thread (the screen-lock observer) reads no file.
+    encryption_on: AtomicBool,
+    /// The notice as last read off the main thread, for the same reason.
+    notice: Mutex<Option<String>>,
+}
+
+impl Session {
+    pub fn new(home: PathBuf) -> Self {
+        Self {
+            home,
+            identity: IdentityHandle::default(),
+            last_use: Mutex::new(SystemTime::now()),
+            policy: Mutex::new(LockPolicy::default()),
+            announced: Mutex::new(SessionPayload::default()),
+            encryption_on: AtomicBool::new(false),
+            notice: Mutex::new(None),
+        }
+    }
+
+    /// Install the joined epoch's key, unwrapped with `password`. Slow
+    /// (Argon2): run it off the main thread. Errors never carry the password.
+    pub fn unlock(&self, password: &str) -> Result<(), String> {
+        // Before and after: an idle tick between the install and the
+        // second touch must not see the old last use.
+        self.touch();
+        crate::commands::unlock_sync(&self.home, &self.identity, password)?;
+        self.touch();
+        Ok(())
+    }
+
+    /// Read whether encryption is on, and the notice, again. Reads `Config`
+    /// and resolves the cloud folder: never on the main thread.
+    pub fn refresh_encryption_on(&self) {
+        let (on, notice) = encryption_facts(&self.home);
+        self.encryption_on.store(on, Ordering::Relaxed);
+        *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = notice;
+    }
+
+    /// Whether encryption was on at the last refresh. Reads no file.
+    pub fn encryption_on(&self) -> bool {
+        self.encryption_on.load(Ordering::Relaxed)
+    }
+
+    /// Drop the identity; its secret is zeroized on drop.
+    pub fn lock(&self) {
+        *self
+            .identity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    pub fn unlocked(&self) -> bool {
+        self.identity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Record a user action that needed the unlock.
+    pub fn touch(&self) {
+        *self.last_use.lock().unwrap_or_else(PoisonError::into_inner) = SystemTime::now();
+    }
+
+    pub fn policy(&self) -> LockPolicy {
+        *self.policy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The in-memory policy; saving it to `Config` is the caller's job.
+    pub fn set_policy(&self, policy: LockPolicy) {
+        *self.policy.lock().unwrap_or_else(PoisonError::into_inner) = policy;
+    }
+
+    /// Whether the idle policy's delay has run out since the last use. A
+    /// clock set back past the last use counts as expired.
+    fn idle_expired(&self) -> bool {
+        let LockPolicy::IdleMinutes { minutes } = self.policy() else {
+            return false;
+        };
+        let last = *self.last_use.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = Duration::from_secs(u64::from(minutes) * 60);
+        !matches!(last.elapsed(), Ok(d) if d < limit)
+    }
+
+    /// Announce any change of the handle (which starts the idle clock of a
+    /// key the engine installed), then lock when the idle delay ran out.
+    fn tick(&self, app: &AppHandle) {
+        self.sync(app);
+        if self.unlocked() && self.idle_expired() {
+            self.lock();
+            self.emit(app);
+        }
+    }
+
+    /// Emit `dotlore://session` when the state differs from the last
+    /// event's. An unlock seen here (the engine installed a key) starts the
+    /// idle clock.
+    pub fn sync(&self, app: &AppHandle) {
+        self.refresh_encryption_on();
+        let mut announced = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = self.payload();
+        if *announced == now {
+            return;
+        }
+        if now.unlocked && !announced.unlocked {
+            self.touch();
+        }
+        self.emit_locked(app, &mut announced);
+    }
+
+    /// The current state, from the cached facts: reads no file.
+    fn payload(&self) -> SessionPayload {
+        SessionPayload {
+            encryption_on: self.encryption_on(),
+            unlocked: self.unlocked(),
+            notice: self
+                .notice
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        }
+    }
+
+    /// Emit `dotlore://session` with the current state.
+    pub fn emit(&self, app: &AppHandle) {
+        let mut announced = self
+            .announced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.emit_locked(app, &mut announced);
+    }
+
+    /// [`Session::emit`] under the `announced` guard.
+    fn emit_locked(&self, app: &AppHandle, announced: &mut SessionPayload) {
+        *announced = self.payload();
+        let _ = app.emit("dotlore://session", announced.clone());
+    }
+}
+
+/// Whether the joined epoch is format 2 with a valid recipient, and the
+/// re-key / downgrade notice. Reads `Config` without the home lock, like
+/// [`engine::unlock_identity`]: a session event must never wait on a
+/// provider switch.
+fn encryption_facts(home: &Path) -> (bool, Option<String>) {
+    // `Config::load` creates a config when there is none.
+    if !home.join("config.json").exists() {
+        return (false, None);
+    }
+    match Config::load(home) {
+        Ok(cfg) => (engine::encryption_on(&cfg), cfg.encryption_notice),
+        Err(_) => (false, None),
+    }
+}
+
 /// Process-wide handles the window and the daemon share.
 ///
 /// `engine` and `cmd_tx` are `None` until a provider folder exists —
@@ -95,11 +284,16 @@ pub struct AppState {
     /// The tray's Settings row built the window; its page opens Settings on
     /// mount, since the `dotlore://open-settings` event beat its listener.
     pub open_settings: AtomicBool,
+    /// The tray's "Unlock…" row built the window; its page opens the
+    /// unlock dialog on mount (same reason as `open_settings`).
+    pub open_unlock: AtomicBool,
     /// Published files the provider confirmed uploaded, keyed by path, inode
     /// and length. Bundles are immutable, so a confirmed key stays true; a
     /// re-created file has a new inode and is asked again. In an `Arc` so a
     /// clone moves into `cloud_upload`'s blocking task.
     pub uploaded: Arc<Mutex<HashSet<(PathBuf, u64, u64)>>>,
+    /// The unlocked identity, shared with the engine.
+    pub session: Arc<Session>,
 }
 
 /// Registry key for one open resolution. `\0` cannot appear in a slug.
@@ -110,12 +304,14 @@ pub(crate) fn resolution_key(slug: &str, rel: &str) -> String {
 impl AppState {
     pub fn new(home: PathBuf, home_dir: PathBuf) -> Self {
         Self {
+            session: Arc::new(Session::new(home.clone())),
             home,
             home_dir,
             engine: Mutex::new(None),
             cmd_tx: Mutex::new(None),
             snapshots: Mutex::new(HashMap::new()),
             open_settings: AtomicBool::new(false),
+            open_unlock: AtomicBool::new(false),
             uploaded: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -135,6 +331,7 @@ impl AppState {
                 return;
             }
         };
+        self.session.set_policy(cfg.lock_policy);
         if cfg.provider_dir.is_none() {
             return;
         }
@@ -146,6 +343,7 @@ impl AppState {
 
         let engine = match Engine::new(&self.home, &self.home_dir, cfg) {
             Ok(mut engine) => {
+                engine.set_identity_handle(self.session.identity.clone());
                 // Global overrides only; each root migrates in its own cycle.
                 if let Err(e) = engine.migrate_builtins() {
                     eprintln!("dotlore: migrate builtins: {e:#}");
@@ -165,6 +363,7 @@ impl AppState {
         let cycle_handle = app.clone();
         let root_handle = app.clone();
         let root_engine = engine.clone();
+        let session = self.session.clone();
         std::thread::spawn(move || {
             daemon::run(
                 daemon_engine.clone(),
@@ -172,6 +371,9 @@ impl AppState {
                 rx,
                 move |status| {
                     let _ = handle.emit("dotlore://status", payload_from(&daemon_engine, status));
+                    // A pass may have dropped the identity (the joined
+                    // epoch changed) or installed one (encryption enabled).
+                    session.sync(&handle);
                 },
                 move |running| {
                     let _ = cycle_handle.emit("dotlore://cycle", running);
@@ -187,8 +389,32 @@ impl AppState {
                 },
             );
         });
+        // Idle lock and handle checks, independent of a long daemon pass.
+        let tick_handle = app.clone();
+        let tick_session = self.session.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(SESSION_TICK);
+            tick_session.tick(&tick_handle);
+        });
         *engine_slot = Some(engine);
         *self.cmd_tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+    }
+
+    /// Unlock with `password` (slow: run it off the main thread), then run
+    /// the held unlock pass at once and tell the UI.
+    pub fn unlock(&self, app: &AppHandle, password: &str) -> Result<(), String> {
+        self.session.unlock(password)?;
+        self.session.refresh_encryption_on();
+        // The key is installed; a stopped daemon only delays the pass.
+        let _ = self.send(Cmd::SyncNow);
+        self.session.emit(app);
+        Ok(())
+    }
+
+    /// Forget the key now and tell the UI.
+    pub fn lock(&self, app: &AppHandle) {
+        self.session.lock();
+        self.session.emit(app);
     }
 
     /// Ask the daemon to do something. Returns a clear error when no runtime

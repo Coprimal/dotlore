@@ -3,9 +3,10 @@
 //! Synced keys: `patterns.<catalog>` for every builtin catalog id
 //! (`patterns.projects` is `Config::default_patterns`, every other id is
 //! `Config::agent_patterns[id]`), `default_ignore`, `sensitive_patterns`,
-//! `max_file_mb`, `max_seed_folder_mb` and `trash_max_mb`. Device fields stay
-//! local. A [`Snapshot`] maps each key to a [`Field`]: a generation plus the
-//! raw config value as JSON, where `null` means the builtin.
+//! `max_file_mb`, `max_seed_folder_mb`, `trash_max_mb` and
+//! `encryption_choice`. Device fields stay local. A [`Snapshot`] maps each
+//! key to a [`Field`]: a generation plus the raw config value as JSON, where
+//! `null` means the builtin.
 //!
 //! [`apply`] merges per key: the higher gen wins; an equal gen is broken by the
 //! greater canonical value bytes, `null` lowest, so every device converges
@@ -19,6 +20,8 @@
 //! value validated the way the engine setters validate before it is stored.
 //! The trash cap `trash_max_mb` has a floor of [`crate::trash::MIN_MAX_MB`]
 //! (100 MB): a lower value is dropped, so a peer cannot push a tiny cap.
+//! `encryption_choice` takes exactly `"plain"` or `"encrypted"` (`null` =
+//! undecided); any other value is dropped, so a peer cannot plant a third state.
 //!
 //! An older app does not know `trash_max_mb`: it drops the key on apply and
 //! never publishes it, but drops the field from its own config.json while
@@ -86,6 +89,7 @@ enum Slot<'a> {
     MaxFile,
     MaxSeedFolder,
     TrashMax,
+    EncryptionChoice,
 }
 
 /// Catalog ids in dropdown order, as `engine::catalog_ids` lists them.
@@ -107,6 +111,7 @@ pub fn keys() -> Vec<String> {
                 "max_file_mb",
                 "max_seed_folder_mb",
                 "trash_max_mb",
+                "encryption_choice",
             ]
             .map(str::to_string),
         )
@@ -123,6 +128,7 @@ fn slot(key: &str) -> Option<Slot<'_>> {
         "max_file_mb" => Some(Slot::MaxFile),
         "max_seed_folder_mb" => Some(Slot::MaxSeedFolder),
         "trash_max_mb" => Some(Slot::TrashMax),
+        "encryption_choice" => Some(Slot::EncryptionChoice),
         _ => None,
     }
 }
@@ -137,6 +143,7 @@ fn raw_value(cfg: &Config, slot: Slot) -> Value {
         Slot::MaxFile => serde_json::to_value(cfg.max_file_mb),
         Slot::MaxSeedFolder => serde_json::to_value(cfg.max_seed_folder_mb),
         Slot::TrashMax => serde_json::to_value(cfg.trash_max_mb),
+        Slot::EncryptionChoice => serde_json::to_value(&cfg.encryption_choice),
     };
     v.expect("config fields always serialize")
 }
@@ -291,6 +298,10 @@ fn normalized(slot: Slot, value: &Value) -> Option<Value> {
             let mb: u64 = serde_json::from_value(value.clone()).ok()?;
             serde_json::to_value((mb >= crate::trash::MIN_MAX_MB).then_some(mb)?)
         }
+        Slot::EncryptionChoice => match value.as_str()? {
+            c @ ("plain" | "encrypted") => serde_json::to_value(c),
+            _ => return None,
+        },
     };
     v.ok()
 }
@@ -317,6 +328,9 @@ fn store(cfg: &mut Config, slot: Slot, value: Value) {
             cfg.max_seed_folder_mb = serde_json::from_value(value).ok().flatten()
         }
         Slot::TrashMax => cfg.trash_max_mb = serde_json::from_value(value).ok().flatten(),
+        Slot::EncryptionChoice => {
+            cfg.encryption_choice = serde_json::from_value(value).ok().flatten()
+        }
     }
 }
 
@@ -613,6 +627,35 @@ mod tests {
         let big = format!(r#"{{"fields":{{"default_ignore":{{"gen":1,"value":"{pad}"}}}}}}"#);
         assert!(big.len() > MAX_SNAPSHOT_BYTES);
         assert_eq!(parse(big.as_bytes()), None);
+    }
+
+    /// The synced encryption choice (Phase 4.2) takes only `"plain"` or
+    /// `"encrypted"`; any other peer value is dropped like other invalid
+    /// peer values, so a peer cannot plant a third state.
+    #[test]
+    fn encryption_choice_accepts_only_plain_or_encrypted() {
+        let key = "encryption_choice";
+        assert!(keys().iter().any(|k| k == key), "not a synced key");
+        let mut cfg = Config::default();
+        for bad in [
+            json!("maybe"),
+            json!("PLAIN"),
+            json!(""),
+            json!(true),
+            json!(2),
+            json!(["plain"]),
+        ] {
+            let remote = snap(&[(key, field(3, bad.clone()))]);
+            assert!(!apply(&mut cfg, &remote), "{bad} was accepted");
+        }
+        assert!(!local(&cfg).fields.contains_key(key));
+        assert!(!cfg.settings_gens.contains_key(key));
+
+        for (gen, good) in [(3, "plain"), (4, "encrypted")] {
+            let remote = snap(&[(key, field(gen, json!(good)))]);
+            assert!(apply(&mut cfg, &remote), "{good} was rejected");
+            assert_eq!(local(&cfg).fields[key], field(gen, json!(good)));
+        }
     }
 
     #[test]

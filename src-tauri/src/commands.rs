@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::os::raw::c_char as libc_c_char;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -21,25 +21,27 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::cloud::{Cloud, UploadState};
-use crate::config;
+use crate::cloud::{self, Cloud, UploadState};
+use crate::config::{self, Config, LockPolicy};
+use crate::crypt::{self, IdentityHandle};
 use crate::daemon::{Cmd, SharedEngine};
 use crate::engine::{
     self, AddRootStart, ConflictView, DeletedFile, Engine, EntryKind, EntryView, HistoryVersion,
     ImportAgentsReport, InspectedEntry, ResolutionSnapshot, ResolveOutcome, RestoreChoice,
-    RestoreResult, RootStatus, SiblingView, TrackOutcome, TrackedFile, WipeReport,
+    RestoreResult, RootStatus, Seen, SiblingView, TrackOutcome, TrackedFile, WipeReport,
 };
 use crate::git;
+use crate::mirror;
 use crate::project;
 use crate::repo;
 use crate::trash::{self, TrashProject};
 
 use crate::login_item;
-use crate::state::{load_cfg, AppState, RootRow, StatusPayload};
+use crate::state::{load_cfg, AppState, RootRow, Session, StatusPayload};
 use crate::tray::one_line;
 use crate::updater;
 
@@ -51,6 +53,12 @@ const CLOUD_STORAGE: &str = "Library/CloudStorage";
 
 /// Files larger than this are not loaded into the webview.
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What a content command returns while encryption is on, Dotlore is
+/// locked and the content is Secret, sticky or sealed (README design rule
+/// 6). Returned as is, never through [`front_err`], so the webview can
+/// match it exactly (mirrored as `LOCKED_ERROR` in `src/lib/types.ts`).
+pub const LOCKED_ERROR: &str = "locked: unlock Dotlore to continue";
 
 /// Bytes of a tracked file, or a reason the webview should not render them.
 #[derive(Serialize, Clone, Debug)]
@@ -145,6 +153,32 @@ pub struct ImportAgentsDto {
 pub struct ImportAgentFailureDto {
     pub path: String,
     pub message: String,
+}
+
+/// What the UI needs to show and decide encryption (README design rule 11).
+/// `outdated_devices` are names of other Macs that may not join an
+/// encrypted epoch; `notice` is the re-key / downgrade notice until it is
+/// dismissed.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct EncryptionStatusDto {
+    pub enabled: bool,
+    pub unlocked: bool,
+    pub policy: LockPolicy,
+    pub outdated_devices: Vec<String>,
+    pub notice: Option<String>,
+    pub choice: Option<String>,
+    pub joining: bool,
+    pub settings_merged: bool,
+    pub cloud_has_peer_data: bool,
+    pub epoch_id: Option<String>,
+    pub enabled_by: Option<String>,
+    pub key_cached: bool,
+}
+
+/// Whether first-run onboarding still has to run.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OnboardingStateDto {
+    pub pending: bool,
 }
 
 /// What [`wipe_cloud_data`] re-added, and the slugs it could not.
@@ -242,9 +276,14 @@ pub async fn read_file(
     rel: String,
 ) -> Result<FileContent, String> {
     let home = state.home.clone();
-    tauri::async_runtime::spawn_blocking(move || read_tracked_file(&home, &slug, &rel))
-        .await
-        .map_err(|e| e.to_string())?
+    let session = state.session.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = read_tracked_file(&home, &session.identity, &slug, &rel)?;
+        note_use(&session, &home, &slug, &rel);
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -271,19 +310,17 @@ pub async fn open_resolution(
     rel: String,
 ) -> Result<ResolutionDto, String> {
     let engine = state.shared_engine().map_err(front_msg)?;
+    let session = state.session.clone();
     let slug_key = slug.clone();
     let rel_key = rel.clone();
-    let (snap, me) = tauri::async_runtime::spawn_blocking(move || {
+    let (snap, dto) = tauri::async_runtime::spawn_blocking(move || {
         let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
-        let snap = e
-            .open_resolution(&slug, Path::new(&rel))
-            .map_err(front_err)?;
-        let me = e.cfg.id8().to_string();
-        Ok::<_, String>((snap, me))
+        let out = open_resolution_sync(&mut e, &session.identity, &slug, &rel)?;
+        note_use(&session, &e.home, &slug, &rel);
+        Ok::<_, String>(out)
     })
     .await
     .map_err(front_msg)??;
-    let dto = resolution_dto(&snap, &me);
     state.open_snapshot(&slug_key, &rel_key, snap);
     Ok(dto)
 }
@@ -481,8 +518,11 @@ pub async fn read_trash_file(
     rel: String,
 ) -> Result<FileContent, String> {
     let home = state.home.clone();
+    let session = state.session.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        read_trash_file_sync(&home, &slug, &day, &pass, &rel)
+        let out = read_trash_file_sync(&home, &session.identity, &slug, &day, &pass, &rel)?;
+        note_use(&session, &home, &slug, &rel);
+        Ok(out)
     })
     .await
     .map_err(front_msg)?
@@ -501,15 +541,22 @@ pub async fn restore_trash(
     choice: RestoreChoice,
 ) -> Result<RestoreResult, String> {
     let engine = state.shared_engine().map_err(front_msg)?;
+    let session = state.session.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        restore_trash_sync(
-            &mut engine.lock().unwrap_or_else(PoisonError::into_inner),
+        let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = restore_trash_sync(
+            &mut e,
+            &session.identity,
             &slug,
             &day,
             &pass,
             rel.as_deref(),
             choice,
-        )
+        )?;
+        if let Some(rel) = &rel {
+            note_use(&session, &e.home, &slug, rel);
+        }
+        Ok::<_, String>(out)
     })
     .await
     .map_err(front_msg)??;
@@ -564,13 +611,12 @@ pub async fn read_history_file(
     commit: String,
 ) -> Result<FileContent, String> {
     let engine = state.shared_engine().map_err(front_msg)?;
+    let session = state.session.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        read_history_file_sync(
-            &mut engine.lock().unwrap_or_else(PoisonError::into_inner),
-            &slug,
-            &rel,
-            &commit,
-        )
+        let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = read_history_file_sync(&mut e, &session.identity, &slug, &rel, &commit)?;
+        note_use(&session, &e.home, &slug, &rel);
+        Ok(out)
     })
     .await
     .map_err(front_msg)?
@@ -588,14 +634,12 @@ pub async fn restore_history(
     choice: RestoreChoice,
 ) -> Result<RestoreResult, String> {
     let engine = state.shared_engine().map_err(front_msg)?;
+    let session = state.session.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        restore_history_sync(
-            &mut engine.lock().unwrap_or_else(PoisonError::into_inner),
-            &slug,
-            &rel,
-            &commit,
-            choice,
-        )
+        let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = restore_history_sync(&mut e, &session.identity, &slug, &rel, &commit, choice)?;
+        note_use(&session, &e.home, &slug, &rel);
+        Ok::<_, String>(out)
     })
     .await
     .map_err(front_msg)??;
@@ -688,6 +732,8 @@ pub async fn set_provider(
 ) -> Result<(), String> {
     let home = state.home.clone();
     let home_dir = state.home_dir.clone();
+    // The session's handle, so the engines built here keep or drop its key.
+    let identity = state.session.identity.clone();
     // Engine mutex first when a runtime exists, then the home lock inside
     // `configure_provider` — the order a daemon cycle takes them in.
     let existing = state
@@ -699,7 +745,8 @@ pub async fn set_provider(
         let _serialized = existing
             .as_ref()
             .map(|e| e.lock().unwrap_or_else(PoisonError::into_inner));
-        engine::configure_provider(&home, &home_dir, Path::new(&dir)).map_err(front_err)
+        engine::configure_provider_with(&home, &home_dir, Path::new(&dir), identity)
+            .map_err(front_err)
     })
     .await;
     // Even on error: a failed move may have changed the provider already.
@@ -813,17 +860,13 @@ pub async fn import_installed_agents(
     state: State<'_, AppState>,
 ) -> Result<ImportAgentsDto, String> {
     let engine = state.shared_engine().map_err(front_msg)?;
-    let report = tauri::async_runtime::spawn_blocking(move || {
-        engine
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .import_installed_agents()
-            .map_err(front_err)
-    })
-    .await
-    .map_err(front_msg)??;
+    let home = state.home.clone();
+    let report =
+        tauri::async_runtime::spawn_blocking(move || import_installed_agents_sync(&home, &engine))
+            .await
+            .map_err(front_msg)??;
     notify(&app, &state)?;
-    Ok(import_agents_dto(report))
+    Ok(report)
 }
 
 #[tauri::command]
@@ -884,25 +927,160 @@ pub async fn forget_root(
     notify(&app, &state)
 }
 
+/// Wipe the cloud copy. `encrypt` turns encryption on (or sets a new
+/// password) with `password`; otherwise the new epoch is plain. `seen` is
+/// what a choice dialog showed (compare-and-set, see
+/// [`Engine::wipe_cloud_data_with`]).
 #[tauri::command]
 pub async fn wipe_cloud_data(
     app: AppHandle,
     state: State<'_, AppState>,
+    encrypt: bool,
+    password: Option<String>,
+    seen: Option<Seen>,
 ) -> Result<WipeReportDto, String> {
     let engine = state.shared_engine().map_err(front_msg)?;
     let report = tauri::async_runtime::spawn_blocking(move || {
-        engine
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .wipe_cloud_data()
-            .map_err(front_err)
+        let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
+        let res = if encrypt {
+            match password.as_deref() {
+                Some(password) => e.enable_encryption(password, seen),
+                None => Err(anyhow!("encrypting needs a password")),
+            }
+        } else {
+            e.wipe_cloud_data_with(cloud::EPOCH_FORMAT, None, seen, |_| Ok(()), |_| Ok(()))
+        };
+        res.map_err(front_err)
     })
     .await;
     // Even on error: a wipe that failed partway has still deleted files.
     clear_upload_cache(&state);
     let report = report.map_err(front_msg)??;
+    // Enabling installed a key; a plain wipe dropped it.
+    state.session.sync(&app);
     notify(&app, &state)?;
     Ok(wipe_report_dto(report))
+}
+
+/// Encryption state for the UI; see [`EncryptionStatusDto`].
+#[tauri::command]
+pub async fn encryption_status(state: State<'_, AppState>) -> Result<EncryptionStatusDto, String> {
+    let engine = state.shared_engine().map_err(front_msg)?;
+    let identity = state.session.identity.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        encryption_status_sync(
+            &mut engine.lock().unwrap_or_else(PoisonError::into_inner),
+            &identity,
+        )
+    })
+    .await
+    .map_err(front_msg)?
+}
+
+/// Unlock with `password`. Slow (Argon2), so off the main thread; never
+/// takes the engine mutex. The password is never logged.
+#[tauri::command]
+pub async fn unlock(app: AppHandle, password: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().unlock(&app, &password))
+        .await
+        .map_err(front_msg)?
+}
+
+/// Forget the key now.
+#[tauri::command]
+pub fn lock(app: AppHandle, state: State<'_, AppState>) {
+    state.lock(&app);
+}
+
+/// Wrap the joined epoch's key under `new`, checked with `old`. Slow
+/// (Argon2), so off the main thread. Passwords are never logged.
+#[tauri::command]
+pub async fn change_password(
+    state: State<'_, AppState>,
+    old: String,
+    new: String,
+) -> Result<(), String> {
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .change_password(&old, &new)
+            .map_err(front_err)
+    })
+    .await
+    .map_err(front_msg)?
+}
+
+/// Clear the re-key / downgrade notice. Engine-free.
+#[tauri::command]
+pub async fn dismiss_encryption_notice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let home = state.home.clone();
+    tauri::async_runtime::spawn_blocking(move || dismiss_encryption_notice_sync(&home))
+        .await
+        .map_err(front_msg)??;
+    state.session.sync(&app);
+    Ok(())
+}
+
+/// Save this Mac's lock policy and apply it to the session. A changed
+/// policy restarts the idle clock, so switching to an idle delay never
+/// locks at once.
+#[tauri::command]
+pub async fn set_lock_policy(state: State<'_, AppState>, policy: LockPolicy) -> Result<(), String> {
+    let policy = policy.validated().map_err(front_err)?;
+    let home = state.home.clone();
+    tauri::async_runtime::spawn_blocking(move || set_lock_policy_sync(&home, policy))
+        .await
+        .map_err(front_msg)??;
+    if state.session.policy() != policy {
+        state.session.touch();
+        state.session.set_policy(policy);
+    }
+    Ok(())
+}
+
+/// Record the synced encryption choice without a wipe (`plain` on a plain
+/// cloud). Refused while encryption is on: turning it off is a wipe.
+#[tauri::command]
+pub async fn set_encryption_choice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    choice: String,
+) -> Result<(), String> {
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_encryption_choice(&choice)
+            .map_err(front_err)
+    })
+    .await
+    .map_err(front_msg)??;
+    notify(&app, &state)
+}
+
+/// Whether onboarding still has to run. Engine-free: it runs at first
+/// launch, before any provider exists.
+#[tauri::command]
+pub async fn onboarding_state(state: State<'_, AppState>) -> Result<OnboardingStateDto, String> {
+    let home = state.home.clone();
+    tauri::async_runtime::spawn_blocking(move || onboarding_state_sync(&home))
+        .await
+        .map_err(front_msg)?
+}
+
+/// Mark onboarding as finished (or skipped). Engine-free.
+#[tauri::command]
+pub async fn finish_onboarding(state: State<'_, AppState>) -> Result<(), String> {
+    let home = state.home.clone();
+    tauri::async_runtime::spawn_blocking(move || finish_onboarding_sync(&home))
+        .await
+        .map_err(front_msg)?
 }
 
 #[tauri::command]
@@ -1456,6 +1634,12 @@ pub fn take_open_settings(state: State<'_, AppState>) -> bool {
     state.open_settings.swap(false, Ordering::SeqCst)
 }
 
+/// True once after the tray's "Unlock…" row built the window.
+#[tauri::command]
+pub fn take_open_unlock(state: State<'_, AppState>) -> bool {
+    state.open_unlock.swap(false, Ordering::SeqCst)
+}
+
 /// The version the last update check found, if any.
 #[tauri::command]
 pub fn update_available(app: AppHandle) -> Option<String> {
@@ -1480,32 +1664,36 @@ async fn apply_resolution(
     content: Vec<u8>,
 ) -> Result<ResolveResultDto, String> {
     let engine = state.shared_engine().map_err(front_msg)?;
+    let session = state.session.clone();
     let slug_key = slug.clone();
     let rel_key = rel.clone();
-    let (outcome, me) = tauri::async_runtime::spawn_blocking(move || {
+    let (result, fresh) = tauri::async_runtime::spawn_blocking(move || {
         let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
-        let me = e.cfg.id8().to_string();
-        let outcome = e
-            .resolve_conflict(&slug, &snap, &discard_siblings, &content)
-            .map_err(front_err)?;
-        Ok::<_, String>((outcome, me))
+        let identity = &session.identity;
+        let outcome =
+            apply_resolution_sync(&mut e, identity, &slug, &snap, &discard_siblings, &content)?;
+        note_use(&session, &e.home, &slug, &rel);
+        Ok::<_, String>(match outcome {
+            ResolveOutcome::Applied(_) => (ResolveResultDto::Applied, None),
+            ResolveOutcome::Stale(fresh) => {
+                let gate = Gate::load(&e.home, identity, &slug)?;
+                let refreshed = resolution_dto(&fresh, e.cfg.id8(), &gate)?;
+                (ResolveResultDto::Stale { refreshed }, Some(*fresh))
+            }
+            ResolveOutcome::Pending => (ResolveResultDto::Pending, None),
+        })
     })
     .await
     .map_err(front_msg)??;
 
-    match outcome {
-        ResolveOutcome::Applied(_) => {
-            state.close_snapshot(&slug_key, &rel_key);
-            notify(app, state)?;
-            Ok(ResolveResultDto::Applied)
-        }
-        ResolveOutcome::Stale(fresh) => {
-            let refreshed = resolution_dto(&fresh, &me);
-            state.replace_snapshot(&slug_key, &rel_key, *fresh);
-            Ok(ResolveResultDto::Stale { refreshed })
-        }
-        ResolveOutcome::Pending => Ok(ResolveResultDto::Pending),
+    if let Some(fresh) = fresh {
+        state.replace_snapshot(&slug_key, &rel_key, fresh);
     }
+    if let ResolveResultDto::Applied = result {
+        state.close_snapshot(&slug_key, &rel_key);
+        notify(app, state)?;
+    }
+    Ok(result)
 }
 
 /// Bytes of the chosen side, taken from the held snapshot.
@@ -1677,9 +1865,20 @@ fn sibling_dto(view: &SiblingView, me: &str, binary: bool) -> SiblingDto {
     }
 }
 
-pub(crate) fn resolution_dto(snap: &ResolutionSnapshot, me: &str) -> ResolutionDto {
+/// The webview's view of a resolution. A side that is still an envelope
+/// (this Mac could not open it) is never shown: [`Gate::sealed_error`].
+pub(crate) fn resolution_dto(
+    snap: &ResolutionSnapshot,
+    me: &str,
+    gate: &Gate,
+) -> Result<ResolutionDto, String> {
+    let sealed = crypt::is_envelope(&snap.live_bytes)
+        || snap.siblings.iter().any(|s| crypt::is_envelope(&s.bytes));
+    if sealed {
+        return Err(gate.sealed_error(&snap.live));
+    }
     let binary = binary_mode(snap);
-    ResolutionDto {
+    Ok(ResolutionDto {
         slug: snap.slug.clone(),
         live: snap.live.to_string_lossy().into_owned(),
         live_text: utf8_text(&snap.live_bytes, binary),
@@ -1690,7 +1889,7 @@ pub(crate) fn resolution_dto(snap: &ResolutionSnapshot, me: &str) -> ResolutionD
             .iter()
             .map(|s| sibling_dto(s, me, binary))
             .collect(),
-    }
+    })
 }
 
 fn require_plain_rel(rel: &str) -> Result<(), String> {
@@ -1794,6 +1993,7 @@ fn list_trash_sync(home: &Path, roots: &[config::Root]) -> Result<Vec<TrashProje
 
 fn read_trash_file_sync(
     home: &Path,
+    identity: &IdentityHandle,
     slug: &str,
     day: &str,
     pass: &str,
@@ -1804,20 +2004,47 @@ fn read_trash_file_sync(
     if !meta.is_file() {
         return Err(front_msg(format!("not a file: {rel}")));
     }
-    preview(&path)
+    let gate = Gate::load(home, identity, slug)?;
+    let sealed = starts_sealed(&path);
+    gate.check(Path::new(rel), sealed)?;
+    if !sealed {
+        return preview(&path);
+    }
+    // A copy kept sealed (Dotlore was locked then): its plaintext.
+    if meta.len() > MAX_PREVIEW_BYTES.saturating_add(ENVELOPE_OVERHEAD) {
+        return Ok(preview_bytes(meta.len(), None));
+    }
+    let bytes = std::fs::read(&path).map_err(front_msg)?;
+    let plain = gate.open(Path::new(rel), bytes)?;
+    let len = plain.len() as u64;
+    Ok(preview_bytes(
+        len,
+        (len <= MAX_PREVIEW_BYTES).then_some(plain),
+    ))
 }
 
 fn restore_trash_sync(
     engine: &mut Engine,
+    identity: &IdentityHandle,
     slug: &str,
     day: &str,
     pass: &str,
     rel: Option<&str>,
     choice: RestoreChoice,
 ) -> Result<RestoreResult, String> {
+    let gate = Gate::load(&engine.home, identity, slug)?;
+    if gate.locked() {
+        let pass_dir = trash::pass_dir(&engine.home, slug, day, pass).map_err(front_err)?;
+        if let Some(rel) = rel {
+            trash::item_path(&engine.home, slug, day, pass, rel).map_err(front_err)?;
+        }
+        for file in trash::files_under(&pass_dir, rel).map_err(front_err)? {
+            gate.check(Path::new(&file), starts_sealed(&pass_dir.join(&file)))?;
+        }
+    }
     engine
         .restore_from_trash(slug, day, pass, rel, choice)
-        .map_err(front_err)
+        .map_err(|e| gate.content_err(e))
 }
 
 /// Webview ids for the history commands, checked before the engine sees
@@ -1849,30 +2076,177 @@ fn deleted_files_sync(engine: &mut Engine, slug: &str) -> Result<Vec<DeletedFile
     engine.deleted_files(slug).map_err(front_err)
 }
 
+/// Unlocked, a sealed version reads as its plaintext (the engine opens it).
 fn read_history_file_sync(
     engine: &mut Engine,
+    identity: &IdentityHandle,
     slug: &str,
     rel: &str,
     commit: &str,
 ) -> Result<FileContent, String> {
     require_history_ids(slug, rel, Some(commit))?;
+    let gate = Gate::load(&engine.home, identity, slug)?;
+    gate.check(Path::new(rel), false)?;
     let file = engine
         .read_history_file(slug, rel, commit, MAX_PREVIEW_BYTES)
-        .map_err(front_err)?;
+        .map_err(|e| gate.content_err(e))?;
     Ok(preview_bytes(file.bytes_len, file.bytes))
 }
 
 fn restore_history_sync(
     engine: &mut Engine,
+    identity: &IdentityHandle,
     slug: &str,
     rel: &str,
     commit: &str,
     choice: RestoreChoice,
 ) -> Result<RestoreResult, String> {
     require_history_ids(slug, rel, Some(commit))?;
+    let gate = Gate::load(&engine.home, identity, slug)?;
+    gate.check(Path::new(rel), false)?;
     engine
         .restore_from_history(slug, rel, commit, choice)
-        .map_err(front_err)
+        .map_err(|e| gate.content_err(e))
+}
+
+/// Open the resolution of `rel` and its webview view. Locked, a Secret
+/// path or a side this Mac cannot open is refused.
+fn open_resolution_sync(
+    engine: &mut Engine,
+    identity: &IdentityHandle,
+    slug: &str,
+    rel: &str,
+) -> Result<(ResolutionSnapshot, ResolutionDto), String> {
+    let gate = Gate::load(&engine.home, identity, slug)?;
+    gate.check(Path::new(rel), false)?;
+    let snap = engine
+        .open_resolution(slug, Path::new(rel))
+        .map_err(front_err)?;
+    let dto = resolution_dto(&snap, engine.cfg.id8(), &gate)?;
+    Ok((snap, dto))
+}
+
+/// Save a resolution (`resolve_conflict` and `resolve_binary`). Locked, it
+/// is refused when a side's staged blob is an envelope: the check reads the
+/// staged blobs, never the snapshot's bytes, which were opened if the
+/// resolution was opened while unlocked.
+fn apply_resolution_sync(
+    engine: &mut Engine,
+    identity: &IdentityHandle,
+    slug: &str,
+    snap: &ResolutionSnapshot,
+    discard_siblings: &[PathBuf],
+    content: &[u8],
+) -> Result<ResolveOutcome, String> {
+    let gate = Gate::load(&engine.home, identity, slug)?;
+    if gate.locked() {
+        let blobs: Vec<&str> = std::iter::once(snap.live_blob.as_str())
+            .chain(snap.siblings.iter().map(|s| s.blob.as_str()))
+            .collect();
+        if engine.staged_sealed(slug, &blobs).map_err(front_err)? {
+            return Err(LOCKED_ERROR.to_string());
+        }
+    }
+    engine
+        .resolve_conflict(slug, snap, discard_siblings, content)
+        .map_err(|e| gate.content_err(e))
+}
+
+/// Install the joined epoch's key into `identity`. Slow (Argon2). A
+/// password under [`engine::MIN_PASSWORD_CHARS`] is refused before it.
+pub(crate) fn unlock_sync(
+    home: &Path,
+    identity: &IdentityHandle,
+    password: &str,
+) -> Result<(), String> {
+    if password.chars().count() < engine::MIN_PASSWORD_CHARS {
+        return Err(front_msg(format!(
+            "the password has at least {} characters",
+            engine::MIN_PASSWORD_CHARS
+        )));
+    }
+    engine::unlock_identity(home, identity, password).map_err(front_err)
+}
+
+fn encryption_status_sync(
+    engine: &mut Engine,
+    identity: &IdentityHandle,
+) -> Result<EncryptionStatusDto, String> {
+    let info = engine.encryption_status().map_err(front_err)?;
+    let unlocked = identity
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some();
+    Ok(EncryptionStatusDto {
+        enabled: info.enabled,
+        unlocked,
+        policy: engine.cfg.lock_policy,
+        outdated_devices: info.outdated_devices,
+        notice: info.notice,
+        choice: info.choice,
+        joining: info.joining,
+        settings_merged: info.settings_merged,
+        cloud_has_peer_data: info.cloud_has_peer_data,
+        epoch_id: info.epoch_id,
+        enabled_by: info.enabled_by,
+        key_cached: info.key_cached,
+    })
+}
+
+fn set_lock_policy_sync(home: &Path, policy: LockPolicy) -> Result<(), String> {
+    let _guard = config::lock(home).map_err(front_err)?;
+    let mut cfg = Config::load(home).map_err(front_err)?;
+    if cfg.lock_policy != policy {
+        cfg.lock_policy = policy;
+        cfg.save(home).map_err(front_err)?;
+    }
+    Ok(())
+}
+
+fn dismiss_encryption_notice_sync(home: &Path) -> Result<(), String> {
+    let _guard = config::lock(home).map_err(front_err)?;
+    let mut cfg = Config::load(home).map_err(front_err)?;
+    if cfg.encryption_notice.take().is_some() {
+        cfg.save(home).map_err(front_err)?;
+    }
+    Ok(())
+}
+
+fn onboarding_state_sync(home: &Path) -> Result<OnboardingStateDto, String> {
+    Ok(OnboardingStateDto {
+        pending: load_cfg(home)?.onboarding_pending(),
+    })
+}
+
+fn finish_onboarding_sync(home: &Path) -> Result<(), String> {
+    let _guard = config::lock(home).map_err(front_err)?;
+    let mut cfg = Config::load(home).map_err(front_err)?;
+    if cfg.onboarding_done != Some(true) {
+        cfg.onboarding_done = Some(true);
+        cfg.save(home).map_err(front_err)?;
+    }
+    Ok(())
+}
+
+/// [`Engine::import_installed_agents`], except while onboarding is pending:
+/// then nothing is added, so no agent folder is published before the
+/// encryption choice (README design rule 11).
+fn import_installed_agents_sync(
+    home: &Path,
+    engine: &SharedEngine,
+) -> Result<ImportAgentsDto, String> {
+    if load_cfg(home)?.onboarding_pending() {
+        return Ok(ImportAgentsDto {
+            added: Vec::new(),
+            failed: Vec::new(),
+        });
+    }
+    let report = engine
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .import_installed_agents()
+        .map_err(front_err)?;
+    Ok(import_agents_dto(report))
 }
 
 fn delete_trash_sync(
@@ -2193,7 +2567,13 @@ fn with_listing_replace<T>(hook: impl Fn(&Path) + 'static, f: impl FnOnce() -> T
     out
 }
 
-fn read_tracked_file(home: &Path, slug: &str, rel: &str) -> Result<FileContent, String> {
+/// A live file is plaintext; locked, a Secret or sticky one is refused.
+fn read_tracked_file(
+    home: &Path,
+    identity: &IdentityHandle,
+    slug: &str,
+    rel: &str,
+) -> Result<FileContent, String> {
     let cfg = load_cfg(home)?;
     let root = cfg
         .roots
@@ -2201,7 +2581,130 @@ fn read_tracked_file(home: &Path, slug: &str, rel: &str) -> Result<FileContent, 
         .find(|r| r.slug == slug)
         .ok_or_else(|| format!("unknown root {slug}"))?;
     let path = resolve_in_root(root, rel).map_err(|e| format!("{e:#}"))?;
+    let base = std::fs::canonicalize(&root.path).map_err(front_msg)?;
+    let inner = path.strip_prefix(&base).map_err(front_msg)?;
+    let gate = Gate::new(&cfg, home, identity, slug);
+    let staged = home.join("repos").join(slug).join(inner);
+    gate.check(inner, starts_sealed(&staged))?;
     preview(&path)
+}
+
+/// The envelope header and tag: how much longer a sealed file is than its
+/// plaintext.
+const ENVELOPE_OVERHEAD: u64 = (crypt::HEADER_LEN + engine::POLY1305_TAG_LEN) as u64;
+
+/// Whether the regular file at `path` starts with the envelope magic.
+/// Reads only the magic's length; never follows a symlink.
+fn starts_sealed(path: &Path) -> bool {
+    let mut head = [0u8; crypt::MAGIC.len()];
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok_and(|()| crypt::is_envelope(&head))
+}
+
+/// The unlock gate of one project (README design rule 6): only while
+/// encryption is on, and only for a Secret path (by the user's sensitive
+/// patterns, `.restored` copies included) or sealed content.
+pub(crate) struct Gate {
+    on: bool,
+    codec: mirror::Codec,
+}
+
+impl Gate {
+    /// From a fresh config, read under the home lock.
+    fn load(home: &Path, identity: &IdentityHandle, slug: &str) -> Result<Gate, String> {
+        if !repo::valid_slug(slug) {
+            return Err(front_msg(format!("invalid slug {slug:?}")));
+        }
+        Ok(Gate::new(&load_cfg(home)?, home, identity, slug))
+    }
+
+    fn new(cfg: &Config, home: &Path, identity: &IdentityHandle, slug: &str) -> Gate {
+        Gate {
+            on: engine::encryption_on(cfg),
+            // Only `is_secret` and `open` are used: no recipient, and the
+            // staging path's codec cache is never read.
+            codec: mirror::Codec::new(
+                None,
+                identity.clone(),
+                engine::sensitive_matcher_of(cfg),
+                &home.join("repos").join(slug),
+            ),
+        }
+    }
+
+    fn unlocked(&self) -> bool {
+        self.codec
+            .identity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Encryption is on and no key is loaded.
+    fn locked(&self) -> bool {
+        self.on && !self.unlocked()
+    }
+
+    /// [`LOCKED_ERROR`] when locked and `rel` is Secret or `sealed`.
+    fn check(&self, rel: &Path, sealed: bool) -> Result<(), String> {
+        if self.locked() && (sealed || self.codec.is_secret(rel)) {
+            return Err(LOCKED_ERROR.to_string());
+        }
+        Ok(())
+    }
+
+    /// `bytes` as plaintext: an envelope is opened, or refused.
+    fn open(&self, rel: &Path, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+        if !crypt::is_envelope(&bytes) {
+            return Ok(bytes);
+        }
+        match self.codec.open(rel, &bytes).map_err(front_err)? {
+            Some(plain) => Ok(plain),
+            None => Err(self.sealed_error(rel)),
+        }
+    }
+
+    /// Why an envelope at `rel` cannot be shown: [`LOCKED_ERROR`] while
+    /// encryption is on and locked, else it is sealed to a key this Mac
+    /// does not hold.
+    fn sealed_error(&self, rel: &Path) -> String {
+        if self.locked() {
+            return LOCKED_ERROR.to_string();
+        }
+        front_msg(format!(
+            "{} is encrypted with a key this Mac does not hold",
+            rel.display()
+        ))
+    }
+
+    /// An engine error: one about envelopes this Mac cannot open
+    /// ([`mirror::Locked`]) becomes [`Gate::sealed_error`].
+    fn content_err(&self, e: anyhow::Error) -> String {
+        match e.downcast_ref::<mirror::Locked>() {
+            Some(locked) => {
+                let rel = locked.paths.first().cloned().unwrap_or_default();
+                self.sealed_error(&rel)
+            }
+            None => front_err(e),
+        }
+    }
+}
+
+/// Record a user action that needed the unlock (for the idle lock): one on
+/// a Secret path while encryption is on and the key is loaded.
+fn note_use(session: &Session, home: &Path, slug: &str, rel: &str) {
+    if !session.unlocked() {
+        return;
+    }
+    if let Ok(gate) = Gate::load(home, &session.identity, slug) {
+        if gate.on && gate.codec.is_secret(Path::new(rel)) {
+            session.touch();
+        }
+    }
 }
 
 /// The webview's view of a file: at most [`MAX_PREVIEW_BYTES`], text only
@@ -2249,9 +2752,13 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    use crate::cloud::Manifest;
+    use std::sync::Arc;
+
+    use crate::cloud::{CloudTop, Epoch, EpochRead, Manifest};
     use crate::config::Config;
-    use crate::engine::Engine;
+    use crate::crypt::{IdentityHandle, KdfParams};
+    use crate::engine::{Engine, Seen};
+    use crate::settings;
     use crate::trash::TrashStatus;
     use tempfile::TempDir;
 
@@ -2910,12 +3417,14 @@ mod tests {
     #[test]
     fn read_trash_file_previews_text_binary_and_too_large() {
         let fx = fixture();
+        let off = IdentityHandle::default();
         let big = MAX_PREVIEW_BYTES as usize + 1;
         trash_item(&fx, "120000", "a.md", b"hello\n");
         trash_item(&fx, "120000", "bin", b"\x00\xff\x01");
         trash_item(&fx, "120000", "big", &vec![b'x'; big]);
         let read = |rel: &str| {
-            read_trash_file_sync(&fx.engine.home, &fx.slug, "2026-10-13", "120000", rel).unwrap()
+            read_trash_file_sync(&fx.engine.home, &off, &fx.slug, "2026-10-13", "120000", rel)
+                .unwrap()
         };
 
         let text = read("a.md");
@@ -2940,7 +3449,15 @@ mod tests {
         )
         .unwrap();
         assert!(
-            read_trash_file_sync(&fx.engine.home, &fx.slug, "2026-10-13", "120000", "dir").is_err(),
+            read_trash_file_sync(
+                &fx.engine.home,
+                &off,
+                &fx.slug,
+                "2026-10-13",
+                "120000",
+                "dir"
+            )
+            .is_err(),
             "a folder is not previewed"
         );
     }
@@ -2961,9 +3478,10 @@ mod tests {
     #[test]
     fn read_history_file_previews_text_binary_and_too_large() {
         let mut fx = fixture();
+        let off = IdentityHandle::default();
         let commits = history_versions(&mut fx);
         let mut read = |commit: &str| {
-            read_history_file_sync(&mut fx.engine, &fx.slug, "CLAUDE.md", commit).unwrap()
+            read_history_file_sync(&mut fx.engine, &off, &fx.slug, "CLAUDE.md", commit).unwrap()
         };
 
         let text = read(&commits[2]);
@@ -2983,6 +3501,7 @@ mod tests {
     #[test]
     fn history_commands_reject_unsafe_ids() {
         let mut fx = fixture();
+        let off = IdentityHandle::default();
         let commits = history_versions(&mut fx);
         let slug = fx.slug.clone();
         let ok = commits[2].as_str();
@@ -3004,8 +3523,10 @@ mod tests {
             if commit_ok {
                 assert!(file_history_sync(&mut fx.engine, slug, rel).is_err());
             }
-            assert!(read_history_file_sync(&mut fx.engine, slug, rel, commit).is_err());
-            assert!(restore_history_sync(&mut fx.engine, slug, rel, commit, replace).is_err());
+            assert!(read_history_file_sync(&mut fx.engine, &off, slug, rel, commit).is_err());
+            assert!(
+                restore_history_sync(&mut fx.engine, &off, slug, rel, commit, replace).is_err()
+            );
         }
         assert!(deleted_files_sync(&mut fx.engine, "..").is_err());
 
@@ -3017,6 +3538,7 @@ mod tests {
     #[test]
     fn trash_commands_reject_unsafe_ids() {
         let mut fx = fixture();
+        let off = IdentityHandle::default();
         let home = fx.engine.home.clone();
         let slug = fx.slug.clone();
         let item = trash_item(&fx, "120000", "a.md", b"keep");
@@ -3030,9 +3552,11 @@ mod tests {
             (slug.as_str(), "2026-1-3", "120000", "a.md"),
             (slug.as_str(), "2026-10-13", "14250", "a.md"),
         ] {
-            assert!(read_trash_file_sync(&home, slug, day, pass, rel).is_err());
+            assert!(read_trash_file_sync(&home, &off, slug, day, pass, rel).is_err());
             assert!(delete_trash_sync(&home, slug, day, pass, Some(rel)).is_err());
-            assert!(restore_trash_sync(&mut fx.engine, slug, day, pass, Some(rel), ask).is_err());
+            assert!(
+                restore_trash_sync(&mut fx.engine, &off, slug, day, pass, Some(rel), ask).is_err()
+            );
         }
         for (slug, day, pass) in [
             ("..", "2026-10-13", "120000"),
@@ -3040,7 +3564,7 @@ mod tests {
             (slug.as_str(), "2026-10-13", "14250"),
         ] {
             assert!(delete_trash_sync(&home, slug, day, pass, None).is_err());
-            assert!(restore_trash_sync(&mut fx.engine, slug, day, pass, None, ask).is_err());
+            assert!(restore_trash_sync(&mut fx.engine, &off, slug, day, pass, None, ask).is_err());
         }
         for before in ["undated", "..", "2026-1-3", ""] {
             assert!(delete_trash_older_than_sync(&home, before).is_err());
@@ -3126,5 +3650,595 @@ mod tests {
         assert_eq!(cached_upload_probe(&cache, &bundle, probe), Some(false));
         assert_eq!(calls.get(), 2);
         assert!(cache.lock().unwrap().is_empty());
+    }
+
+    // --- Phase 4.1: session, unlock and content gates ------------------------
+    //
+    // Gated helpers take the identity handle explicitly: no Tauri `State`.
+    //
+    // The synced choice is read through `settings::local`, the snapshot this
+    // Mac publishes, so it is checked as the synced `encryption_choice` key.
+
+    const LOCKED: &str = "locked: unlock Dotlore to continue";
+    const PASSWORD: &str = "fake test password one";
+    const NEW_PASSWORD: &str = "fake test password two";
+    /// Secret by the builtin sensitive patterns, under the tracked `sub/` so
+    /// a wipe's re-seed from the patterns keeps it.
+    const SECRET: &str = "sub/auth.json";
+    const TRASH_DAY: &str = "2026-10-13";
+    const TRASH_PASS: &str = "120000";
+
+    fn fake_text(tag: &str) -> String {
+        format!("{{\"token\": \"fake-test-token-{tag}\"}}\n")
+    }
+
+    /// [`fixture`] plus a tracked Secret file, synced in plaintext; this Mac
+    /// may join a format-2 epoch, wraps with a cheap Argon2 cost and has an
+    /// identity handle of its own (`None` in it means locked).
+    fn secret_fixture() -> (Fx, IdentityHandle) {
+        let mut fx = fixture();
+        fx.engine
+            .set_default_patterns(vec!["CLAUDE.md".into(), "sub/".into()])
+            .unwrap();
+        write(&fx, SECRET, fake_text("v1").as_bytes());
+        assert_eq!(
+            track_entry_sync(&mut fx.engine, &fx.slug, "sub", None, true).unwrap(),
+            TrackResultDto::Done
+        );
+        fx.engine.sync_root(&fx.slug).unwrap();
+        fx.engine.set_supported_format(2);
+        fx.engine.set_kdf_params(KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        });
+        let key = IdentityHandle::default();
+        fx.engine.set_identity_handle(key.clone());
+        (fx, key)
+    }
+
+    /// [`secret_fixture`] with encryption turned on (unlocked), then a second
+    /// version of both files, since the wipe restarted the history.
+    fn encrypted_fixture() -> (Fx, IdentityHandle) {
+        let (mut fx, key) = secret_fixture();
+        fx.engine.enable_encryption(PASSWORD, None).unwrap();
+        assert!(
+            key.read().unwrap().is_some(),
+            "enabling left the Mac locked"
+        );
+        write(&fx, SECRET, fake_text("v2").as_bytes());
+        write(&fx, "CLAUDE.md", b"two\n");
+        fx.engine.sync_root(&fx.slug).unwrap();
+        (fx, key)
+    }
+
+    fn staging_git(fx: &Fx) -> git::Git {
+        git::Git::new(
+            fx.engine.home.join("repos").join(&fx.slug),
+            "Mac A Pro",
+            &"a".repeat(32),
+        )
+    }
+
+    /// The staged bytes of `rel` at `commit`.
+    fn staged_at(fx: &Fx, commit: &str, rel: &str) -> Vec<u8> {
+        let out = staging_git(fx)
+            .run(&["show", &format!("{commit}:{rel}")])
+            .unwrap();
+        assert!(out.status.success(), "{rel} at {commit}");
+        out.stdout
+    }
+
+    /// A conflict sibling of `CLAUDE.md` committed straight into staging.
+    fn plant_sibling(fx: &Fx) {
+        let git = staging_git(fx);
+        let sibling = "CLAUDE.conflict-bbbbbbbb-abc1234.md";
+        fs::write(
+            fx.engine.home.join("repos").join(&fx.slug).join(sibling),
+            b"theirs\n",
+        )
+        .unwrap();
+        git.ok(&["add", "-A"]).unwrap();
+        git.ok(&["commit", "-m", "conflict"]).unwrap();
+    }
+
+    /// Every gated command on `rel`, `(command, result)`, in an order where
+    /// none disturbs the next. `snap` is a resolution of `rel` opened earlier;
+    /// a resolve counts as fine only when it is applied.
+    fn gated(
+        fx: &mut Fx,
+        key: &IdentityHandle,
+        rel: &str,
+        snap: &ResolutionSnapshot,
+    ) -> Vec<(&'static str, Result<(), String>)> {
+        let (home, slug) = (fx.engine.home.clone(), fx.slug.clone());
+        let commit = file_history_sync(&mut fx.engine, &slug, rel).unwrap()[0]
+            .commit
+            .clone();
+        trash_item(fx, TRASH_PASS, rel, b"a trashed copy\n");
+        let discard: Vec<PathBuf> = snap.siblings.iter().map(|s| s.path.clone()).collect();
+        let replace = RestoreChoice::Replace;
+        vec![
+            (
+                "read_file",
+                read_tracked_file(&home, key, &slug, rel).map(drop),
+            ),
+            (
+                "open_resolution",
+                open_resolution_sync(&mut fx.engine, key, &slug, rel).map(drop),
+            ),
+            (
+                "resolve_conflict / resolve_binary",
+                apply_resolution_sync(&mut fx.engine, key, &slug, snap, &discard, b"resolved\n")
+                    .and_then(|out| match out {
+                        ResolveOutcome::Applied(_) => Ok(()),
+                        other => Err(format!("not applied: {other:?}")),
+                    }),
+            ),
+            (
+                "read_history_file",
+                read_history_file_sync(&mut fx.engine, key, &slug, rel, &commit).map(drop),
+            ),
+            (
+                "restore_history",
+                restore_history_sync(&mut fx.engine, key, &slug, rel, &commit, replace).map(drop),
+            ),
+            (
+                "read_trash_file",
+                read_trash_file_sync(&home, key, &slug, TRASH_DAY, TRASH_PASS, rel).map(drop),
+            ),
+            (
+                "restore_trash",
+                restore_trash_sync(
+                    &mut fx.engine,
+                    key,
+                    &slug,
+                    TRASH_DAY,
+                    TRASH_PASS,
+                    Some(rel),
+                    replace,
+                )
+                .map(drop),
+            ),
+        ]
+    }
+
+    /// With encryption off nothing asks for a password, Secret paths
+    /// included (`docs/later/2026-09-25-resolve-refuses-without-any-password.md`).
+    #[test]
+    fn with_encryption_off_secret_content_needs_no_password() {
+        let (mut fx, key) = secret_fixture();
+        let (home, slug) = (fx.engine.home.clone(), fx.slug.clone());
+        assert!(key.read().unwrap().is_none());
+
+        let live = read_tracked_file(&home, &key, &slug, SECRET).unwrap();
+        assert_eq!(live.text, Some(fake_text("v1")));
+        let commit = file_history_sync(&mut fx.engine, &slug, SECRET).unwrap()[0]
+            .commit
+            .clone();
+        let old = read_history_file_sync(&mut fx.engine, &key, &slug, SECRET, &commit).unwrap();
+        assert_eq!(old.text, Some(fake_text("v1")));
+
+        let (snap, _) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
+        for (cmd, res) in gated(&mut fx, &key, SECRET, &snap) {
+            assert_eq!(res, Ok(()), "{cmd} on a Secret file with encryption off");
+        }
+    }
+
+    /// Encryption on and locked: every content command on a Secret file
+    /// returns the exact locked error and writes nothing; an ordinary file
+    /// reads, restores and resolves as before.
+    #[test]
+    fn locked_gates_only_secret_content() {
+        assert_eq!(LOCKED_ERROR, LOCKED);
+        let (mut fx, key) = encrypted_fixture();
+        let slug = fx.slug.clone();
+        plant_sibling(&fx);
+        // Opened while unlocked; resolving it after the lock is still gated.
+        let (secret_snap, _) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
+        fx.engine.lock();
+        assert!(key.read().unwrap().is_none());
+
+        for (cmd, res) in gated(&mut fx, &key, SECRET, &secret_snap) {
+            assert_eq!(res, Err(LOCKED.to_string()), "{cmd} on a Secret file");
+        }
+        assert_eq!(
+            fs::read_to_string(fx.root.path().join(SECRET)).unwrap(),
+            fake_text("v2"),
+            "a locked command wrote the Secret file"
+        );
+
+        let (snap, _) = open_resolution_sync(&mut fx.engine, &key, &slug, "CLAUDE.md").unwrap();
+        assert_eq!(snap.siblings.len(), 1);
+        for (cmd, res) in gated(&mut fx, &key, "CLAUDE.md", &snap) {
+            assert_eq!(res, Ok(()), "{cmd} on an ordinary file while locked");
+        }
+        assert!(fx.engine.conflicts(&slug).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_wrong_password_does_not_unlock() {
+        let (fx, key) = encrypted_fixture();
+        let (home, slug) = (fx.engine.home.clone(), fx.slug.clone());
+        fx.engine.lock();
+
+        assert!(unlock_sync(&home, &key, NEW_PASSWORD).is_err());
+        assert!(key.read().unwrap().is_none(), "a wrong password unlocked");
+        assert_eq!(
+            read_tracked_file(&home, &key, &slug, SECRET).map(drop),
+            Err(LOCKED.to_string())
+        );
+
+        unlock_sync(&home, &key, PASSWORD).unwrap();
+        assert!(key.read().unwrap().is_some());
+        let live = read_tracked_file(&home, &key, &slug, SECRET).unwrap();
+        assert_eq!(live.text, Some(fake_text("v2")));
+    }
+
+    #[test]
+    fn unlocked_history_of_a_secret_file_reads_as_plaintext() {
+        let (mut fx, key) = encrypted_fixture();
+        let (home, slug) = (fx.engine.home.clone(), fx.slug.clone());
+        fx.engine.lock();
+        unlock_sync(&home, &key, PASSWORD).unwrap();
+
+        let versions = file_history_sync(&mut fx.engine, &slug, SECRET).unwrap();
+        assert_eq!(versions.len(), 2, "{versions:?}");
+        for (version, tag) in versions.iter().zip(["v2", "v1"]) {
+            assert!(
+                staged_at(&fx, &version.commit, SECRET).starts_with(crate::crypt::MAGIC),
+                "{tag} is not sealed in staging"
+            );
+            let file = read_history_file_sync(&mut fx.engine, &key, &slug, SECRET, &version.commit)
+                .unwrap();
+            assert_eq!(file.text, Some(fake_text(tag)), "{tag}");
+            assert!(!file.binary && !file.too_large, "{tag}");
+            assert_eq!(file.bytes_len, fake_text(tag).len(), "{tag}");
+        }
+    }
+
+    fn seen(epoch_id: Option<&str>, choice: Option<&str>) -> Option<Seen> {
+        Some(Seen {
+            epoch_id: epoch_id.map(str::to_string),
+            choice: choice.map(str::to_string),
+        })
+    }
+
+    /// The synced `encryption_choice` this Mac publishes, if any.
+    fn choice_of(fx: &Fx) -> Option<String> {
+        let cfg = Config::load(&fx.engine.home).unwrap();
+        settings::local(&cfg)
+            .fields
+            .get("encryption_choice")
+            .and_then(|f| f.value.as_str().map(str::to_string))
+    }
+
+    fn joined_of(fx: &Fx) -> Option<config::EpochRef> {
+        let cfg = Config::load(&fx.engine.home).unwrap();
+        cfg.joined_epoch.values().next().cloned()
+    }
+
+    fn top_of(fx: &Fx) -> CloudTop {
+        CloudTop {
+            base: engine::cloud_folder(fx._provider.path()),
+        }
+    }
+
+    fn assert_decided(res: Result<WipeReport>, what: &str) {
+        match res {
+            Ok(_) => panic!("{what}: the wipe was not refused"),
+            Err(e) => {
+                let e = format!("{e:#}");
+                assert!(e.contains("already decided"), "{what}: {e}");
+            }
+        }
+    }
+
+    /// The choice is recorded only after a wipe joined its epoch, the
+    /// Encrypt path compares the epoch and choice the user saw with the
+    /// cloud (`seen`), and "Don't encrypt" on a plain cloud wipes nothing.
+    #[test]
+    fn the_encryption_choice_follows_the_wipe() {
+        // A never-wiped cloud: "Don't encrypt" only records the choice.
+        let (mut fx, _key) = secret_fixture();
+        let top = top_of(&fx);
+        fx.engine.set_encryption_choice("plain").unwrap();
+        assert_eq!(choice_of(&fx).as_deref(), Some("plain"));
+        assert!(top.epoch_dirs().is_empty(), "recording plain wiped");
+        assert!(top.base.join(&fx.slug).join("manifest.json").is_file());
+        assert_decided(
+            fx.engine.enable_encryption(PASSWORD, seen(None, None)),
+            "the choice changed since the dialog opened",
+        );
+        // An `e-*` candidate (still downloading) appeared: another Mac wipes.
+        let inflight = top.base.join("e-0123456789abcdef");
+        fs::create_dir_all(&inflight).unwrap();
+        fs::write(inflight.join(".epoch.json.icloud"), b"").unwrap();
+        assert_decided(
+            fx.engine
+                .enable_encryption(PASSWORD, seen(None, Some("plain"))),
+            "an epoch candidate on a never-wiped cloud",
+        );
+        assert!(inflight.is_dir());
+        assert_eq!(joined_of(&fx), None);
+        assert_eq!(choice_of(&fx).as_deref(), Some("plain"));
+
+        let (mut fx, _key) = secret_fixture();
+        let top = top_of(&fx);
+        assert!(fx
+            .engine
+            .enable_encryption("short pw", seen(None, None))
+            .is_err());
+        assert!(top.epoch_dirs().is_empty(), "a short password wiped");
+        // A wipe that fails before joining records nothing.
+        let recovery = fx.engine.home.join("recovery");
+        let _ = fs::remove_dir_all(&recovery);
+        fs::write(&recovery, b"not a directory").unwrap();
+        assert!(fx
+            .engine
+            .enable_encryption(PASSWORD, seen(None, None))
+            .is_err());
+        fs::remove_file(&recovery).unwrap();
+        assert_eq!(joined_of(&fx), None);
+        assert_eq!(choice_of(&fx), None);
+
+        // Never-wiped cloud, nothing decided: `epoch_id: null` passes.
+        fx.engine
+            .enable_encryption(PASSWORD, seen(None, None))
+            .unwrap();
+        let e1 = joined_of(&fx).expect("the enable joined no epoch");
+        assert_eq!(e1.format, 2);
+        assert_eq!(choice_of(&fx).as_deref(), Some("encrypted"));
+        assert!(fx.engine.set_encryption_choice("plain").is_err());
+        assert_eq!(choice_of(&fx).as_deref(), Some("encrypted"));
+
+        let other = "0000000000000000";
+        assert_decided(
+            fx.engine
+                .enable_encryption(PASSWORD, seen(Some(other), Some("encrypted"))),
+            "another epoch than the one seen",
+        );
+        assert_decided(
+            fx.engine
+                .enable_encryption(PASSWORD, seen(Some(&e1.id), None)),
+            "another choice than the one seen",
+        );
+        assert_eq!(joined_of(&fx).map(|j| j.id), Some(e1.id.clone()));
+
+        // An older valid epoch (an offline Mac recreated it) never refuses.
+        top.write_epoch_once(&Epoch {
+            id: "0000000000000001".into(),
+            format: 1,
+            created_at: e1.created_at - 3600,
+            created_by: "b".repeat(32),
+            recipient: None,
+            slugs: Vec::new(),
+        })
+        .unwrap();
+        assert!(matches!(
+            top.read_epoch("0000000000000001"),
+            EpochRead::Present(_)
+        ));
+        fx.engine
+            .enable_encryption(NEW_PASSWORD, seen(Some(&e1.id), Some("encrypted")))
+            .unwrap();
+        let e2 = joined_of(&fx).unwrap();
+        assert_ne!(e2.id, e1.id);
+        assert_eq!(e2.format, 2);
+
+        // A plain wipe turns encryption off and records it.
+        fx.engine.wipe_cloud_data().unwrap();
+        assert_eq!(joined_of(&fx).map(|j| j.format), Some(1));
+        assert_eq!(choice_of(&fx).as_deref(), Some("plain"));
+    }
+
+    /// Onboarding is pending only for a config this build created, or an
+    /// older one that never chose a cloud folder; while it is pending the
+    /// installed-agent import publishes nothing (README design rule 11).
+    #[test]
+    fn onboarding_is_pending_only_for_a_fresh_config() {
+        let fresh = TempDir::new().unwrap();
+        assert_eq!(
+            Config::load(fresh.path()).unwrap().onboarding_done,
+            Some(false)
+        );
+        assert!(onboarding_state_sync(fresh.path()).unwrap().pending);
+
+        let elsewhere = TempDir::new().unwrap();
+        for (provider, pending) in [(Some(elsewhere.path()), false), (None, true)] {
+            let home = TempDir::new().unwrap();
+            let older = serde_json::json!({
+                "device_id": "a".repeat(32),
+                "device_name": "Mac A Pro",
+                "provider_dir": provider,
+                "roots": [],
+            });
+            fs::write(
+                home.path().join("config.json"),
+                serde_json::to_vec(&older).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                onboarding_state_sync(home.path()).unwrap().pending,
+                pending,
+                "an older config with provider {provider:?}"
+            );
+        }
+
+        let user = TempDir::new().unwrap();
+        fs::create_dir(user.path().join(".claude")).unwrap();
+        let home = TempDir::new().unwrap();
+        let provider = TempDir::new().unwrap();
+        let cfg = Config {
+            device_id: "a".repeat(32),
+            device_name: "Mac A Pro".into(),
+            provider_dir: Some(provider.path().to_path_buf()),
+            onboarding_done: Some(false),
+            ..Default::default()
+        };
+        cfg.save(home.path()).unwrap();
+        let user_home = user.path().canonicalize().unwrap();
+        let shared: SharedEngine = Arc::new(Mutex::new(
+            Engine::new(home.path(), &user_home, cfg).unwrap(),
+        ));
+
+        let report = import_installed_agents_sync(home.path(), &shared).unwrap();
+        assert!(report.added.is_empty(), "{:?}", report.added);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(Config::load(home.path()).unwrap().roots.is_empty());
+
+        finish_onboarding_sync(home.path()).unwrap();
+        assert_eq!(
+            Config::load(home.path()).unwrap().onboarding_done,
+            Some(true)
+        );
+        assert!(!onboarding_state_sync(home.path()).unwrap().pending);
+        let report = import_installed_agents_sync(home.path(), &shared).unwrap();
+        assert_eq!(report.added, vec!["home-claude".to_string()]);
+    }
+
+    /// The joined epoch's `_keys/` directory of `fx`'s cloud.
+    fn keys_dir(fx: &Fx) -> PathBuf {
+        let id = joined_of(fx).expect("joined").id;
+        top_of(fx).epoch_dir(&id).unwrap().join("_keys")
+    }
+
+    fn key_names(fx: &Fx) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(keys_dir(fx))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A new password wraps the same key as the next seq in `_keys/` and in
+    /// the cache; afterwards only it unlocks.
+    #[test]
+    fn a_changed_password_unlocks_and_the_old_one_does_not() {
+        let (mut fx, key) = encrypted_fixture();
+        let home = fx.engine.home.clone();
+        let a = "a".repeat(32);
+        assert!(fx.engine.change_password(PASSWORD, "too short").is_err());
+        assert!(
+            fx.engine
+                .change_password(NEW_PASSWORD, NEW_PASSWORD)
+                .is_err(),
+            "a wrong old password changed it"
+        );
+        fx.engine.change_password(PASSWORD, NEW_PASSWORD).unwrap();
+        assert_eq!(
+            key_names(&fx),
+            vec![format!("000001-{a}.json"), format!("000002-{a}.json")]
+        );
+        let id = joined_of(&fx).unwrap().id;
+        assert_eq!(config::load_cached_wrap(&home)[&id].seq, 2);
+
+        fx.engine.lock();
+        assert!(unlock_sync(&home, &key, PASSWORD).is_err());
+        assert!(key.read().unwrap().is_none(), "the old password unlocked");
+        unlock_sync(&home, &key, NEW_PASSWORD).unwrap();
+        assert!(key.read().unwrap().is_some());
+        let live = read_tracked_file(&home, &key, &fx.slug, SECRET).unwrap();
+        assert_eq!(live.text, Some(fake_text("v2")));
+    }
+
+    /// With the epoch's `_keys/` gone, the cached wrap still unlocks; a
+    /// stubbed wrap newer than the cached one (a password changed on
+    /// another Mac) answers "still downloading" instead.
+    #[test]
+    fn unlock_falls_back_to_the_cached_wrap_when_keys_are_gone() {
+        let (fx, key) = encrypted_fixture();
+        let home = fx.engine.home.clone();
+        fx.engine.lock();
+        fs::remove_dir_all(keys_dir(&fx)).unwrap();
+
+        unlock_sync(&home, &key, PASSWORD).unwrap();
+        assert!(
+            key.read().unwrap().is_some(),
+            "the cached wrap did not unlock"
+        );
+
+        fx.engine.lock();
+        fs::create_dir_all(keys_dir(&fx)).unwrap();
+        let stub = format!(".000002-{}.json.icloud", "b".repeat(32));
+        fs::write(keys_dir(&fx).join(stub), b"").unwrap();
+        let err = unlock_sync(&home, &key, PASSWORD).unwrap_err();
+        assert!(err.contains("still downloading"), "{err}");
+        assert!(key.read().unwrap().is_none());
+    }
+
+    /// On a never-wiped cloud, each device of this build leaves a support
+    /// marker in the top folder; only a device without one is outdated.
+    #[test]
+    fn outdated_devices_on_a_legacy_cloud() {
+        let mut fx = fixture();
+        let key = IdentityHandle::default();
+        let top = Cloud::new_open(engine::cloud_folder(fx._provider.path()));
+        let b = "b".repeat(32);
+        top.write_device_name(&fx.slug, &b, "Mac B Air").unwrap();
+        fx.engine.sync_all().unwrap();
+
+        assert!(joined_of(&fx).is_none(), "the cloud was wiped");
+        assert!(top.has_client_marker(&"a".repeat(32)), "no marker of A");
+        assert!(!top.has_client_marker(&b));
+        let status = encryption_status_sync(&mut fx.engine, &key).unwrap();
+        assert_eq!(status.outdated_devices, vec!["Mac B Air".to_string()]);
+        assert_eq!(status.notice, None);
+    }
+
+    /// `settings_merged` stays false while a peer's newest settings file is
+    /// only an iCloud stub, and turns true once it is read and merged.
+    #[test]
+    fn settings_merged_waits_for_stubbed_peer_settings() {
+        let home = TempDir::new().unwrap();
+        let provider = TempDir::new().unwrap();
+        let cfg = Config {
+            device_id: "a".repeat(32),
+            device_name: "Mac A Pro".into(),
+            provider_dir: Some(provider.path().to_path_buf()),
+            ..Default::default()
+        };
+        cfg.save(home.path()).unwrap();
+        let peer = Cloud::new_open(engine::cloud_folder(provider.path()));
+        let b = "b".repeat(32);
+        let snapshot = |gen: u64, mb: u64| {
+            let mut s = settings::Snapshot::default();
+            s.fields.insert(
+                "max_file_mb".into(),
+                settings::Field {
+                    gen,
+                    value: serde_json::json!(mb),
+                },
+            );
+            s.to_bytes()
+        };
+        peer.publish_settings(&b, 1, &snapshot(1, 7)).unwrap();
+        let stub = peer
+            .base
+            .join("_settings")
+            .join(&b)
+            .join(".000002.json.icloud");
+        fs::write(&stub, b"").unwrap();
+        let mut engine = Engine::new(home.path(), home.path(), cfg).unwrap();
+        let key = IdentityHandle::default();
+
+        engine.sync_all().unwrap();
+        assert!(
+            !encryption_status_sync(&mut engine, &key)
+                .unwrap()
+                .settings_merged
+        );
+
+        // iCloud finished the download.
+        fs::remove_file(&stub).unwrap();
+        peer.publish_settings(&b, 2, &snapshot(2, 9)).unwrap();
+        engine.sync_all().unwrap();
+        assert_eq!(Config::load(home.path()).unwrap().max_file_mb, Some(9));
+        assert!(
+            encryption_status_sync(&mut engine, &key)
+                .unwrap()
+                .settings_merged
+        );
     }
 }

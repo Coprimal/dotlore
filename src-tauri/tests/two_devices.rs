@@ -22,8 +22,8 @@ use dotlore::config::Config;
 use dotlore::conflict::PRESENCE_TIE_SECS;
 use dotlore::crypt::{IdentityHandle, KdfParams};
 use dotlore::engine::{
-    configure_provider, Engine, FileSync, ResolveOutcome, RestoreChoice, RestoreResult,
-    RestoredFile, RootStatus,
+    configure_provider, configure_provider_with, Engine, FileSync, ResolveOutcome, RestoreChoice,
+    RestoreResult, RestoredFile, RootStatus,
 };
 use dotlore::git::Git;
 use dotlore::project::{self, PROJECT_FILE};
@@ -4158,7 +4158,7 @@ fn secret_start() -> (Device, Device, IdentityHandle, IdentityHandle) {
 /// A turns encryption on through the real path (enable, wipe, re-add);
 /// returns the new epoch directory.
 fn enable(a: &mut Device, a_key: &IdentityHandle, password: &str) -> String {
-    let report = a.engine.enable_encryption(password).unwrap();
+    let report = a.engine.enable_encryption(password, None).unwrap();
     assert_eq!(report.readded, vec![SLUG.to_string()], "{report:?}");
     let e = the_epoch(a);
     let epoch = epoch_json(a, &e);
@@ -4471,6 +4471,17 @@ fn secret_a_plain_wipe_turns_encryption_off() {
 
     mirror_cloud(&s.a, &s.b);
     dance_in(&mut s.a, &mut s.b, &e2);
+    // `epoch.json` is not authenticated: B learns who turned it off, and
+    // keeps the notice across a restart. A did it itself.
+    let notice = format!(
+        "Encryption was turned off by {}",
+        s.a.engine.cfg.device_name
+    );
+    assert_eq!(cfg_json(&s.b)["encryption_notice"], json!(notice));
+    assert_eq!(cfg_json(&s.a)["encryption_notice"], Value::Null);
+    let cfg = Config::load(s.b.home.path()).unwrap();
+    let mut fresh = Engine::new(s.b.home.path(), s.b.home.path(), cfg).unwrap();
+    assert_eq!(fresh.encryption_status().unwrap().notice, Some(notice));
     write(&s.a, NPMRC, &fake_secret("npmrc-plain-again"));
     dance_in(&mut s.a, &mut s.b, &e2);
 
@@ -4493,6 +4504,336 @@ fn secret_a_plain_wipe_turns_encryption_off() {
         vec![marker("npmrc-plain-again")],
         "the Secret file does not publish as plaintext again"
     );
+}
+
+/// A failed or lost `_keys/` write: A's next pass writes its cached wrap
+/// back, so a Mac that never saw the key unlocks with the password.
+#[test]
+fn secret_a_lost_key_wrap_is_repaired() {
+    let (mut a, mut b, a_key, b_key) = secret_start();
+    let e = enable(&mut a, &a_key, PASSWORD);
+    let keys = a.cloud_dir().join(&e).join("_keys");
+    fs::remove_dir_all(&keys).unwrap();
+
+    sync_or_panic(&mut a, 0);
+    assert!(!cloud_files(&keys).is_empty(), "A did not repair _keys/");
+    push_new(&a, &b, &e);
+    sync_or_panic(&mut b, 0);
+    assert_eq!(joined_id(&b).as_deref(), Some(&e["e-".len()..]));
+    b.engine.unlock(PASSWORD).unwrap();
+    assert!(unlocked(&b_key), "unlocking left B locked");
+    dance_in(&mut a, &mut b, &e);
+    assert_eq!(read(&b, NPMRC), fake_secret("npmrc-v1"));
+}
+
+/// Copy the legacy layout (everything outside `e-*`) of `from`'s view into
+/// the cloud folder `to`.
+fn copy_legacy(from: &Device, to: &Path) {
+    let src = from.cloud_dir();
+    for rel in cloud_files(&src) {
+        if is_epoch_path(&rel) {
+            continue;
+        }
+        let dst = to.join("dotlore").join(&rel);
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::copy(src.join(&rel), dst).unwrap();
+    }
+}
+
+/// Switch `dev` to the cloud folder `to` (its view of it); the old folder
+/// is returned so it outlives the switch.
+fn switch_to(dev: &mut Device, key: &IdentityHandle, to: TempDir) -> TempDir {
+    let old = std::mem::replace(&mut dev.provider, to);
+    let home = dev.home.path();
+    let out = configure_provider_with(home, home, dev.provider.path(), key.clone()).unwrap();
+    assert_switched(&out);
+    old
+}
+
+/// The switch joined the same epoch there, so the `Pending` guard (another
+/// key, or none) did not hold any root back.
+fn assert_switched(out: &[(String, RootStatus)]) {
+    assert!(!out.is_empty(), "the switch synced no root");
+    assert!(
+        out.iter().all(|(_, st)| *st == RootStatus::Synced),
+        "{out:?}"
+    );
+}
+
+/// An encrypted Mac switching cloud folders takes its epoch along: A
+/// recreates `e-<id>/` in the new folder (empty, or holding legacy
+/// plaintext-layout data, which stays untouched), B switches into it once
+/// it arrived, and both keep syncing sealed in the same epoch.
+#[test]
+fn secret_switching_folders_keeps_encryption() {
+    for legacy in [false, true] {
+        let ctx = if legacy { "legacy data" } else { "empty" };
+        let mut s = sealed_pair();
+        let (dest_a, dest_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        if legacy {
+            copy_legacy(&s.b, dest_a.path());
+            copy_legacy(&s.b, dest_b.path());
+        }
+        let id = s.e["e-".len()..].to_string();
+
+        let _old_a = switch_to(&mut s.a, &s.a_key, dest_a);
+        assert_eq!(epoch_dirs(&s.a), vec![s.e.clone()], "{ctx}");
+        assert_eq!(joined_id(&s.a).as_deref(), Some(id.as_str()), "{ctx}");
+        assert!(
+            !cloud_files(&s.a.cloud_dir().join(&s.e).join("_keys")).is_empty(),
+            "{ctx}: the switch did not copy the key wrap"
+        );
+        let legacy_before = legacy_tree(&s.a);
+        assert_eq!(legacy_before.is_empty(), !legacy, "{ctx}");
+        sync_or_panic(&mut s.a, 0);
+
+        let _old_b = switch_to_after_push(&mut s, dest_b);
+        assert_eq!(joined_id(&s.b).as_deref(), Some(id.as_str()), "{ctx}");
+
+        write(&s.a, NPMRC, &fake_secret("npmrc-moved"));
+        dance_in(&mut s.a, &mut s.b, &s.e);
+        assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-moved"), "{ctx}");
+        for dev in [&mut s.a, &mut s.b] {
+            assert_all(dev, &RootStatus::Synced, ctx);
+            assert_eq!(joined_id(dev).as_deref(), Some(id.as_str()), "{ctx}");
+            assert!(rejoin_cleared(dev), "{ctx}: a rejoin on {}", dev.id8());
+            assert_eq!(epoch_dirs(dev), vec![s.e.clone()], "{ctx}");
+            assert_eq!(legacy_tree(dev), legacy_before, "{ctx}: legacy layout");
+            assert_eq!(cfg_json(dev)["encryption_notice"], Value::Null, "{ctx}");
+            assert_no_sibling(dev);
+            assert_sealed(dev, SLUG, NPMRC);
+        }
+        assert_no_plaintext(
+            &[&s.a, &s.b],
+            &s.e,
+            CONTROL,
+            &[marker("npmrc-v1"), marker("auth-v1"), marker("npmrc-moved")],
+        );
+    }
+}
+
+/// A's writes in the new folder reach B's view of it, then B switches.
+fn switch_to_after_push(s: &mut Sealed, to: TempDir) -> TempDir {
+    let old = std::mem::replace(&mut s.b.provider, to);
+    push_new(&s.a, &s.b, &s.e);
+    let home = s.b.home.path();
+    let out = configure_provider_with(home, home, s.b.provider.path(), s.b_key.clone()).unwrap();
+    assert_switched(&out);
+    old
+}
+
+/// B switches into a folder whose only epoch is A's plain one, its
+/// `epoch.json` still an iCloud placeholder: B writes nothing there, not
+/// even once the in-flight grace ends (no plaintext legacy-layout sync), and
+/// joining it once it downloads raises the downgrade notice naming A.
+#[test]
+fn secret_switching_into_an_unreadable_epoch_waits_then_notices() {
+    let mut s = sealed_pair();
+    let _old_a = switch_to(&mut s.a, &s.a_key, TempDir::new().unwrap());
+    s.a.engine.wipe_cloud_data().unwrap();
+    let plain = the_epoch(&s.a);
+    assert_eq!(epoch_json(&s.a, &plain)["format"], json!(1));
+
+    let _old_b = std::mem::replace(&mut s.b.provider, TempDir::new().unwrap());
+    mirror_cloud_with(&s.a, &s.b, |rel| {
+        if rel.file_name().is_some_and(|n| n == "epoch.json") {
+            Lag::Stub
+        } else {
+            Lag::Now
+        }
+    });
+    assert!(s
+        .b
+        .cloud_dir()
+        .join(&plain)
+        .join(".epoch.json.icloud")
+        .is_file());
+    let before = cloud_tree(&s.b);
+    let home = s.b.home.path();
+    let out = configure_provider_with(home, home, s.b.provider.path(), s.b_key.clone()).unwrap();
+    assert!(
+        !out.is_empty() && out.iter().all(|(_, st)| *st == RootStatus::Pending),
+        "{out:?}"
+    );
+    assert_eq!(joined_id(&s.b), None);
+    assert!(
+        cfg_json(&s.b)["carried_from"][top_key(&s.b)].is_object(),
+        "the switch forgot the epoch B left"
+    );
+
+    assert_all(&mut s.b, &RootStatus::Pending, "epoch.json is a stub");
+    backdate_timers(&s.b);
+    for (slug, st) in statuses(&mut s.b) {
+        assert!(
+            matches!(&st, RootStatus::Error(m) if m.contains("no readable epoch")),
+            "after the grace, {slug}: {st:?}"
+        );
+    }
+    assert_eq!(cloud_tree(&s.b), before, "B wrote into the new folder");
+    assert_sealed(&s.b, SLUG, NPMRC);
+    assert_eq!(cfg_json(&s.b)["encryption_notice"], Value::Null);
+
+    mirror_cloud(&s.a, &s.b);
+    dance_in(&mut s.a, &mut s.b, &plain);
+    let notice = format!(
+        "Encryption was turned off by {}",
+        s.a.engine.cfg.device_name
+    );
+    assert_eq!(cfg_json(&s.b)["encryption_notice"], json!(notice));
+    assert_eq!(joined_id(&s.b).as_deref(), Some(&plain["e-".len()..]));
+    assert_eq!(cfg_json(&s.b)["carried_from"], Value::Null);
+    assert!(rejoin_cleared(&s.b));
+    assert_all(
+        &mut s.b,
+        &RootStatus::Synced,
+        "after joining the plain epoch",
+    );
+}
+
+/// B switches into a folder whose newest epoch is A's readable plain one,
+/// and that `e-*` is gone before B's next pass (a wipe's deletion delivered
+/// first): the dropped rejoin leaves no joined epoch there, and B still
+/// writes nothing and syncs no root on the legacy layout with no recipient.
+#[test]
+fn secret_switching_into_an_epoch_that_vanishes_writes_nothing() {
+    let mut s = sealed_pair();
+    let _old_a = switch_to(&mut s.a, &s.a_key, TempDir::new().unwrap());
+    s.a.engine.wipe_cloud_data().unwrap();
+    let plain = the_epoch(&s.a);
+    assert_eq!(epoch_json(&s.a, &plain)["format"], json!(1));
+
+    let _old_b = std::mem::replace(&mut s.b.provider, TempDir::new().unwrap());
+    mirror_cloud(&s.a, &s.b);
+    let home = s.b.home.path();
+    let out = configure_provider_with(home, home, s.b.provider.path(), s.b_key.clone()).unwrap();
+    assert!(
+        !out.is_empty() && out.iter().all(|(_, st)| *st == RootStatus::Pending),
+        "{out:?}"
+    );
+    assert_eq!(joined_id(&s.b), None);
+
+    fs::remove_dir_all(s.b.cloud_dir().join(&plain)).unwrap();
+    let before = cloud_tree(&s.b);
+    for pass in 0..2 {
+        for (slug, st) in statuses(&mut s.b) {
+            assert_ne!(st, RootStatus::Synced, "pass {pass}, {slug}");
+        }
+    }
+    assert_eq!(cloud_tree(&s.b), before, "B wrote into the new folder");
+    assert_eq!(joined_id(&s.b), None);
+    assert_sealed(&s.b, SLUG, NPMRC);
+}
+
+/// B, with no root, switches into a folder whose only epoch is A's
+/// encrypted one as a placeholder, then on into an empty folder (or one
+/// holding legacy data, which stays untouched) before it joined there: the
+/// epoch it carried goes along, so that folder gets that epoch, and a root
+/// added there seals its Secret files.
+#[test]
+fn secret_switching_on_before_joining_keeps_encryption() {
+    for legacy in [false, true] {
+        let ctx = if legacy { "legacy data" } else { "empty" };
+        let mut s = sealed_pair();
+        let id = s.e["e-".len()..].to_string();
+        let last = TempDir::new().unwrap();
+        if legacy {
+            copy_legacy(&s.b, last.path());
+        }
+        s.b.engine.remove_root(SLUG).unwrap();
+
+        let _old = std::mem::replace(&mut s.b.provider, TempDir::new().unwrap());
+        mirror_cloud_with(&s.a, &s.b, |rel| {
+            if rel.file_name().is_some_and(|n| n == "epoch.json") {
+                Lag::Stub
+            } else {
+                Lag::Now
+            }
+        });
+        let home = s.b.home.path();
+        let out =
+            configure_provider_with(home, home, s.b.provider.path(), s.b_key.clone()).unwrap();
+        assert!(out.is_empty(), "{ctx}: {out:?}");
+        assert_eq!(joined_id(&s.b), None, "{ctx}");
+        assert!(
+            cfg_json(&s.b)["carried_from"][top_key(&s.b)].is_object(),
+            "{ctx}"
+        );
+
+        let _stub = std::mem::replace(&mut s.b.provider, last);
+        let legacy_before = legacy_tree(&s.b);
+        assert_eq!(legacy_before.is_empty(), !legacy, "{ctx}");
+        let out =
+            configure_provider_with(home, home, s.b.provider.path(), s.b_key.clone()).unwrap();
+        assert!(out.is_empty(), "{ctx}: {out:?}");
+        assert_eq!(
+            epoch_dirs(&s.b),
+            vec![s.e.clone()],
+            "{ctx}: the epoch was not carried"
+        );
+        assert_eq!(joined_id(&s.b).as_deref(), Some(id.as_str()), "{ctx}");
+        assert!(
+            !cloud_files(&s.b.cloud_dir().join(&s.e).join("_keys")).is_empty(),
+            "{ctx}: the switch did not write the cached key wrap"
+        );
+        assert_eq!(legacy_tree(&s.b), legacy_before, "{ctx}: legacy layout");
+        assert_eq!(
+            cfg_json(&s.b)["carried_from"][top_key(&s.b)],
+            Value::Null,
+            "{ctx}"
+        );
+
+        s.b.engine.add_root(s.b.root.path(), Some(SLUG)).unwrap();
+        sync_or_panic(&mut s.b, 0);
+        assert_all(&mut s.b, &RootStatus::Synced, ctx);
+        assert_eq!(legacy_tree(&s.b), legacy_before, "{ctx}: legacy layout");
+        assert_sealed(&s.b, SLUG, NPMRC);
+        assert_no_plaintext(
+            &[&s.b],
+            &s.e,
+            CONTROL,
+            &[marker("npmrc-v1"), marker("auth-v1")],
+        );
+    }
+}
+
+/// A joined B's plain epoch in folder D, left for F, turned encryption on
+/// there, and switches back to D: the plain epoch A joined on its first
+/// visit no longer counts, so no root syncs there before A rejoins it like
+/// any other epoch, which raises the downgrade notice naming B.
+#[test]
+fn secret_switching_back_to_a_plain_epoch_rejoins_it() {
+    let (mut a, mut b, a_key, _b_key) = secret_start();
+    b.engine.wipe_cloud_data().unwrap();
+    let plain = the_epoch(&b);
+    mirror_cloud(&b, &a);
+    dance(&mut [&mut a, &mut b]);
+    let plain_id = plain["e-".len()..].to_string();
+    assert_eq!(joined_id(&a).as_deref(), Some(plain_id.as_str()));
+
+    let d = switch_to(&mut a, &a_key, TempDir::new().unwrap());
+    enable(&mut a, &a_key, PASSWORD);
+    let _f = std::mem::replace(&mut a.provider, d);
+    let before = cloud_tree(&a);
+    let home = a.home.path();
+    let out = configure_provider_with(home, home, a.provider.path(), a_key.clone()).unwrap();
+    assert!(
+        !out.is_empty() && out.iter().all(|(_, st)| *st == RootStatus::Pending),
+        "{out:?}"
+    );
+    assert_eq!(
+        joined_id(&a),
+        None,
+        "the first visit's plain epoch still counts"
+    );
+    assert!(cfg_json(&a)["carried_from"][top_key(&a)].is_object());
+    assert_eq!(cloud_tree(&a), before, "the switch wrote into D");
+
+    sync_or_panic(&mut a, 0);
+    assert_eq!(joined_id(&a).as_deref(), Some(plain_id.as_str()));
+    let notice = format!("Encryption was turned off by {}", b.engine.cfg.device_name);
+    assert_eq!(cfg_json(&a)["encryption_notice"], json!(notice));
+    assert_eq!(cfg_json(&a)["carried_from"], Value::Null);
+    assert_eq!(read(&a, NPMRC), fake_secret("npmrc-v1"));
 }
 
 /// Restoring an earlier version of a Secret file writes its plaintext, and a

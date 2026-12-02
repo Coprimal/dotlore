@@ -85,6 +85,29 @@ pub struct Config {
     /// Sensitive-path patterns. `None` means use `project::SECRET_PATTERNS`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensitive_patterns: Option<Vec<String>>,
+    /// Synced encryption decision for the cloud folder: `"plain"` or
+    /// `"encrypted"`; `None` means undecided. Only records that the choice
+    /// was asked; the joined epoch's format decides what is encrypted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_choice: Option<String>,
+    /// When this Mac locks the encryption key again. Local, never synced.
+    #[serde(
+        default,
+        deserialize_with = "lenient_lock_policy",
+        skip_serializing_if = "LockPolicy::is_default"
+    )]
+    pub lock_policy: LockPolicy,
+    /// Whether onboarding finished or was skipped. A config this build
+    /// creates starts at `Some(false)`; `None` is an older config, see
+    /// [`Config::onboarding_pending`]. Local, never synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_done: Option<bool>,
+    /// Set when this Mac left an encrypted epoch for a plain one, or for one
+    /// with another key, that another device created ("Encryption was
+    /// turned off by …"): `epoch.json` is not authenticated, so this is how
+    /// the user learns of it. Kept until dismissed. Local, never synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_notice: Option<String>,
     /// Per-key merge generations of the synced settings. A missing key means
     /// gen 1 when that field holds an override, else 0 (see `settings.rs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -102,6 +125,12 @@ pub struct Config {
     /// key means the legacy layout. Local, never synced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub joined_epoch: BTreeMap<String, EpochRef>,
+    /// Top-folder provider key → the encrypted epoch this device left when it
+    /// switched to that folder before joining one there. Until it joins, no
+    /// legacy-layout sync runs there, and its first join compares against it
+    /// for the re-key / downgrade notice. Local, never synced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub carried_from: BTreeMap<String, EpochRef>,
     /// Top-folder provider key → a rejoin that has not finished yet. Absent
     /// when none is pending. Local, never synced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -110,6 +139,59 @@ pub struct Config {
     /// Local, never synced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub epoch_timers: BTreeMap<String, EpochTimers>,
+}
+
+/// When an unlocked Mac locks its encryption key again. "Lock now" is always
+/// available on top of it. JSON shape (config.json and IPC):
+/// `{"kind":"until_quit"}`, `{"kind":"on_screen_lock"}`,
+/// `{"kind":"idle_minutes","minutes":15}` with `minutes` in
+/// [`LockPolicy::IDLE_MINUTES`].
+#[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LockPolicy {
+    /// Unlocked until the app quits.
+    #[default]
+    UntilQuit,
+    /// Also lock when the screen locks or the Mac or its screens sleep.
+    OnScreenLock,
+    /// Also lock `minutes` after the last action that needed the unlock.
+    IdleMinutes { minutes: u32 },
+}
+
+impl LockPolicy {
+    /// The accepted idle delays, in minutes (one minute to one day).
+    pub const IDLE_MINUTES: std::ops::RangeInclusive<u32> = 1..=1440;
+
+    /// `self` when valid, an error when the idle delay is out of range.
+    pub fn validated(self) -> Result<Self> {
+        match self {
+            LockPolicy::IdleMinutes { minutes } if !Self::IDLE_MINUTES.contains(&minutes) => {
+                anyhow::bail!(
+                    "idle lock must be {}..={} minutes, got {minutes}",
+                    Self::IDLE_MINUTES.start(),
+                    Self::IDLE_MINUTES.end()
+                )
+            }
+            _ => Ok(self),
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == LockPolicy::UntilQuit
+    }
+}
+
+/// A `lock_policy` that is unknown (a newer build's kind) or out of range
+/// loads as the default instead of failing the whole config.
+fn lenient_lock_policy<'de, D>(de: D) -> std::result::Result<LockPolicy, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(serde_json::from_value::<LockPolicy>(value)
+        .ok()
+        .and_then(|p| p.validated().ok())
+        .unwrap_or_default())
 }
 
 /// How long a suspected wipe or an in-flight epoch directory holds the cloud
@@ -280,6 +362,8 @@ impl Config {
                     // A new device has no pre-rev overrides to migrate; the
                     // ones it imports from peers are already current.
                     builtin_rev: crate::project::BUILTIN_REV,
+                    // Only a config created here starts with onboarding to do.
+                    onboarding_done: Some(false),
                     ..Default::default()
                 };
                 cfg.save(home)?;
@@ -307,6 +391,15 @@ impl Config {
             let _ = fs::remove_file(&tmp);
         }
         res
+    }
+
+    /// Whether onboarding still has to run: `Some(done)` says so directly;
+    /// an older config without the field is done once a provider is set.
+    pub fn onboarding_pending(&self) -> bool {
+        match self.onboarding_done {
+            Some(done) => !done,
+            None => self.provider_dir.is_none(),
+        }
     }
 
     /// Short device id, for log lines and conflict file names.

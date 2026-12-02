@@ -43,6 +43,8 @@ const DOT_GAP: f32 = 12.0;
 const ID_OPEN: &str = "open";
 const ID_SYNC: &str = "sync";
 const ID_SETTINGS: &str = "settings";
+const ID_UNLOCK: &str = "unlock";
+const ID_LOCK: &str = "lock";
 const ID_CHECK_UPDATES: &str = "check-updates";
 const ID_ABOUT: &str = "about";
 const ID_UPDATE: &str = "update";
@@ -54,6 +56,9 @@ const UPDATE_PREFIX: &str = "Update to Dotlore ";
 /// The window shows the Settings dialog when it hears this, same as clicking
 /// the title bar's gear icon.
 pub const OPEN_SETTINGS_EVENT: &str = "dotlore://open-settings";
+
+/// The window shows the unlock dialog when it hears this.
+pub const OPEN_UNLOCK_EVENT: &str = "dotlore://open-unlock";
 
 /// What the tray draws. No root names — the window lists those.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -67,6 +72,9 @@ pub struct TrayView {
     pub root_error: bool,
     /// The version the updater found, if any.
     pub update: Option<String>,
+    /// Encryption is on: the menu offers "Unlock…" or "Lock now".
+    pub encryption_on: bool,
+    pub unlocked: bool,
 }
 
 impl TrayView {
@@ -76,6 +84,7 @@ impl TrayView {
             Ok(cfg) => cfg.provider_dir.is_none(),
             Err(_) => false,
         };
+        let session = &app.state::<AppState>().session;
         Self {
             git_missing,
             no_provider,
@@ -83,6 +92,8 @@ impl TrayView {
             conflicts: false,
             root_error: false,
             update: updater::available_version(app),
+            encryption_on: session.encryption_on(),
+            unlocked: session.unlocked(),
         }
     }
 
@@ -108,6 +119,8 @@ impl TrayView {
                 .iter()
                 .any(|k| matches!(*k, "Error" | "RootMissing" | "GitMissing")),
             update: None,
+            encryption_on: false,
+            unlocked: false,
         }
     }
 
@@ -124,12 +137,15 @@ impl TrayView {
         }
     }
 
-    /// Take a status event's fields and keep the update row, which only the
-    /// updater's event sets. Returns whether the view changed, so an idle
-    /// tick does not rebuild the menu.
+    /// Take a status event's fields and keep the update row and the
+    /// session rows, which only the updater's and the session's events set.
+    /// Returns whether the view changed, so an idle tick does not rebuild
+    /// the menu.
     fn apply_status(&mut self, status: TrayView) -> bool {
         let next = TrayView {
             update: self.update.clone(),
+            encryption_on: self.encryption_on,
+            unlocked: self.unlocked,
             ..status
         };
         let changed = *self != next;
@@ -241,6 +257,15 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
 
     let tray_handle = tray.clone();
     let app_handle = app.handle().clone();
+    let view = shared.clone();
+    app.listen("dotlore://session", move |_| {
+        apply_session(&app_handle, &tray_handle, &view);
+    });
+    // A session event sent before the listener existed is not repeated.
+    apply_session(app.handle(), &tray, &shared);
+
+    let tray_handle = tray.clone();
+    let app_handle = app.handle().clone();
     // The version comes from the updater's state, not the payload: the
     // webview may emit events too, and must not be able to relabel this row.
     app.listen(updater::UPDATE_EVENT, move |_| {
@@ -254,6 +279,25 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
     });
 
     Ok(tray)
+}
+
+/// Take the session rows from the session's cached state, not an event
+/// payload (the webview may emit events too), and rebuild the menu when
+/// they changed. On its own thread: the session emits while holding its
+/// event guard, and a menu rebuild off the main thread waits for the main
+/// thread, which may itself be waiting on that guard ("Lock now").
+fn apply_session(app: &AppHandle, tray: &TrayIcon, view: &Arc<Mutex<TrayView>>) {
+    let (app, tray, view) = (app.clone(), tray.clone(), view.clone());
+    std::thread::spawn(move || {
+        let session = &app.state::<AppState>().session;
+        let (on, unlocked) = (session.encryption_on(), session.unlocked());
+        let mut view = view.lock().unwrap_or_else(PoisonError::into_inner);
+        if (view.encryption_on, view.unlocked) != (on, unlocked) {
+            view.encryption_on = on;
+            view.unlocked = unlocked;
+            refresh(&app, &tray, &view);
+        }
+    });
 }
 
 /// Whether the status item is up, so a found update has its badge and row
@@ -310,6 +354,16 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
             show_window(app);
             let _ = app.emit(OPEN_SETTINGS_EVENT, ());
         }
+        ID_UNLOCK => {
+            if app.get_webview_window(WINDOW).is_none() {
+                app.state::<AppState>()
+                    .open_unlock
+                    .store(true, Ordering::SeqCst);
+            }
+            show_window(app);
+            let _ = app.emit(OPEN_UNLOCK_EVENT, ());
+        }
+        ID_LOCK => app.state::<AppState>().lock(app),
         ID_QUIT => {
             let _ = app.state::<AppState>().send(Cmd::Quit);
             app.exit(0);
@@ -326,6 +380,8 @@ fn build_menu(app: &AppHandle, view: &TrayView) -> tauri::Result<Menu<tauri::Wry
             None => menu = menu.separator(),
             Some("Open Dotlore") => menu = menu.text(ID_OPEN, "Open Dotlore"),
             Some("Sync Now") => menu = menu.text(ID_SYNC, "Sync Now"),
+            Some("Unlock…") => menu = menu.text(ID_UNLOCK, "Unlock…"),
+            Some("Lock now") => menu = menu.text(ID_LOCK, "Lock now"),
             Some("Settings…") => menu = menu.text(ID_SETTINGS, "Settings…"),
             Some("Check for Updates…") => {
                 menu = menu.text(ID_CHECK_UPDATES, "Check for Updates…")
@@ -351,7 +407,8 @@ fn disabled(
 }
 
 /// Menu rows: `Some(label)` or `None` for a separator. Warnings first, then
-/// the actions, Settings, the about/update-check pair, and finally Quit — and
+/// the actions ("Unlock…" or "Lock now" among them while encryption is on),
+/// Settings, the about/update-check pair, and finally Quit — and
 /// never a root name. While an update is found, the update-check row reads
 /// "Update to Dotlore <version>…".
 pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
@@ -370,6 +427,16 @@ pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
     items.push(None);
     items.push(Some("Open Dotlore".to_string()));
     items.push(Some("Sync Now".to_string()));
+    if view.encryption_on {
+        items.push(Some(
+            if view.unlocked {
+                "Lock now"
+            } else {
+                "Unlock…"
+            }
+            .to_string(),
+        ));
+    }
     items.push(None);
     items.push(Some("Settings…".to_string()));
     items.push(None);
@@ -494,6 +561,27 @@ mod tests {
         for label in labels.into_iter().flatten() {
             assert!(!label.contains(" — "), "tray must not list roots: {label}");
         }
+    }
+
+    /// Guard: "Unlock…" or "Lock now" only while encryption is on, and a
+    /// status event keeps them.
+    #[test]
+    fn the_session_row_shows_only_with_encryption() {
+        let has = |v: &TrayView, label: &str| menu_labels(v).contains(&Some(label.into()));
+        let off = view();
+        assert!(!has(&off, "Unlock…") && !has(&off, "Lock now"));
+        let mut locked = TrayView {
+            encryption_on: true,
+            ..view()
+        };
+        assert!(has(&locked, "Unlock…") && !has(&locked, "Lock now"));
+        let unlocked = TrayView {
+            unlocked: true,
+            ..locked.clone()
+        };
+        assert!(has(&unlocked, "Lock now") && !has(&unlocked, "Unlock…"));
+        locked.apply_status(status(&["Synced"], None));
+        assert!(has(&locked, "Unlock…"), "a status event dropped the row");
     }
 
     /// Guard: an available update takes the update-check row's place, and the

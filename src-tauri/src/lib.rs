@@ -17,6 +17,7 @@ mod about;
 mod alert;
 mod commands;
 mod login_item;
+mod session_mac;
 mod state;
 mod tray;
 mod updater;
@@ -62,6 +63,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             }
             app.manage(AppState::new(home, home_dir));
             app.state::<AppState>().start_runtime(app.handle());
+            session_mac::install(app);
             about::install(app)?;
             // The tray listens for `dotlore://update` before the first check runs.
             tray::build(app)?;
@@ -104,6 +106,15 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::remove_root,
             commands::forget_root,
             commands::wipe_cloud_data,
+            commands::encryption_status,
+            commands::unlock,
+            commands::lock,
+            commands::change_password,
+            commands::dismiss_encryption_notice,
+            commands::set_lock_policy,
+            commands::set_encryption_choice,
+            commands::onboarding_state,
+            commands::finish_onboarding,
             commands::recover_root,
             commands::list_linkable,
             commands::list_entries,
@@ -139,6 +150,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::update_available,
             commands::prompt_update,
             commands::take_open_settings,
+            commands::take_open_unlock,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Dotlore")
