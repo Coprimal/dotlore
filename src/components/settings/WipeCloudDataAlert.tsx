@@ -328,10 +328,10 @@ export function WipeCloudDataAlert({
                   encrypted.
                 </li>
                 <li>
-                  Anyone who can write to your cloud folder could turn
-                  encryption off or change the key. Your other Macs then show
-                  a notice naming the Mac the change claims to come from, but
-                  the Mac it names may show none.
+                  Anyone who can write to your cloud folder could try to
+                  change the key or turn encryption off. Your other Macs do
+                  not follow on their own: each pauses sync until you approve
+                  the change there.
                 </li>
               </ul>
               {outdated.length > 0 && (

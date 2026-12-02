@@ -125,6 +125,13 @@ pub struct Config {
     /// key means the legacy layout. Local, never synced.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub joined_epoch: BTreeMap<String, EpochRef>,
+    /// Top-folder provider key → the encryption recipient (hex, as the epoch
+    /// stores it) this device trusts there: the key it made when it turned
+    /// encryption on or wiped, or the one its joined encrypted epoch had when
+    /// this field was first missing. Never taken from an epoch's
+    /// `created_by`. Local, never synced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_recipients: BTreeMap<String, String>,
     /// Top-folder provider key → the encrypted epoch this device left when it
     /// switched to that folder before joining one there. Until it joins, no
     /// legacy-layout sync runs there, and its first join compares against it

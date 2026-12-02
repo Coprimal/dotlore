@@ -85,7 +85,7 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
 - No password recovery (see above).
 - The password-locked key is stored in your cloud folder, so a weak password can be guessed offline: use a long, unique password.
 - Encryption covers the cloud copy only: everything Dotlore keeps on your Macs (your files, older local history, and trash copies except those deleted while Dotlore was locked) is readable by anyone who can use that Mac.
-- Anyone who can write to your cloud folder could turn encryption off or change the key. Your other Macs then show a notice naming the Mac the change claims to come from, but the Mac it names may show none, and with a single Mac you may not be told at all.
+- Anyone who can write to your cloud folder could try to change the key or turn encryption off. Your other Macs do not follow such a change on their own. Each one pauses sync until you approve the change there: enter the new password for a new key, or confirm that encryption is off. This also happens after you wipe with encryption on, since every encrypted wipe makes a new key. A Mac that joins the cloud folder for the first time trusts the key it finds.
 - Encryption does not detect older data being put back by someone who can write to the cloud folder.
 
 ## 🚀 Development

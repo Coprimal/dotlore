@@ -367,6 +367,36 @@ pub struct EncryptionInfo {
     pub outdated_devices: Vec<String>,
     /// The re-key / downgrade notice, until dismissed (`Config`).
     pub notice: Option<String>,
+    /// A newer epoch this Mac waits to approve before it rejoins.
+    pub pending_change: Option<PendingChange>,
+}
+
+/// What a pending rejoin would change against this Mac's trusted recipient
+/// for the cloud folder: it waits for [`Engine::approve_rekey`] or
+/// [`Engine::confirm_downgrade`] and syncs nothing meanwhile.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PendingChange {
+    /// The newer epoch is sealed to a key this Mac does not trust.
+    Rekey,
+    /// The newer epoch is plain while this Mac trusts a key.
+    Downgrade,
+}
+
+impl PendingChange {
+    /// The epoch error every root reports while the change waits.
+    fn message(self) -> &'static str {
+        match self {
+            PendingChange::Rekey => {
+                "Another Mac changed the encryption password. \
+                 Enter the new password on this Mac to keep syncing."
+            }
+            PendingChange::Downgrade => {
+                "Another Mac turned encryption off. \
+                 Confirm on this Mac to keep syncing without encryption."
+            }
+        }
+    }
 }
 
 /// Preview of a path the user may add. `bytes` excludes ignored, unsafe,
@@ -780,6 +810,104 @@ impl Engine {
     /// See [`unlock_identity`].
     pub fn unlock(&self, password: &str) -> Result<()> {
         unlock_identity(&self.home, &self.identity, password)
+    }
+
+    /// Approve the pending re-key (R1) with the new epoch's `password`:
+    /// open the newest key wrap in that epoch's own `_keys/`, then trust its
+    /// recipient, run the rejoin and install the key as an unlock does. A
+    /// wrong password changes nothing.
+    pub fn approve_rekey(&mut self, password: &str) -> Result<()> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let (top, key, target) = self.waiting_change(PendingChange::Rekey)?;
+        let wrap = pending_wrap(&top, &target)?;
+        let identity = wrap.open(password)?;
+        self.cfg
+            .trusted_recipients
+            .insert(key.clone(), wrap.recipient.to_hex());
+        self.restart_rejoin_grace(&key);
+        self.save(&g)?;
+        self.rejoin_locked(&g, &top, &key)?;
+        self.reload(&g)?;
+        if self.cfg.joined_epoch.get(&key) == Some(&target) {
+            *self
+                .identity
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(identity);
+            let id = target.id.as_str();
+            if let Err(e) = config::save_cached_wrap(&self.home, id, &wrap.to_cached(), Some(id)) {
+                eprintln!("dotlore: caching the key wrap: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Confirm the pending downgrade (R1): forget the trusted recipient of
+    /// this cloud folder and run the rejoin into the plain epoch.
+    pub fn confirm_downgrade(&mut self) -> Result<()> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let (top, key, _) = self.waiting_change(PendingChange::Downgrade)?;
+        self.cfg.trusted_recipients.remove(&key);
+        self.restart_rejoin_grace(&key);
+        self.save(&g)?;
+        // No reload before the join: it would seed the trust back from the
+        // still-joined (or carried) encrypted epoch.
+        self.rejoin_locked(&g, &top, &key)?;
+        self.reload(&g)
+    }
+
+    /// An approval may come long after the pending epoch was first read:
+    /// the rejoin's download grace starts at the approval, so the manifests
+    /// and bundles it waits for (never asked for while it was held) get it.
+    fn restart_rejoin_grace(&mut self, key: &str) {
+        if let Some(p) = self.cfg.rejoin_pending.get_mut(key) {
+            p.first_read_at = unix_now();
+        }
+    }
+
+    /// The cloud top, its key and the pending epoch when `want` is the only
+    /// thing that holds the rejoin back (after a reload).
+    fn waiting_change(&self, want: PendingChange) -> Result<(CloudTop, String, EpochRef)> {
+        let (_, top) = self.provider_top()?;
+        let key = top_key(&top.base);
+        let waiting = self.pending_change(&key) == Some(want)
+            && self.epoch_error.as_deref() == Some(want.message());
+        let target = match self.cfg.rejoin_pending.get(&key) {
+            Some(p) if waiting => p.epoch.clone(),
+            _ => match want {
+                PendingChange::Rekey => bail!("no new encryption password is waiting"),
+                PendingChange::Downgrade => bail!("no encryption downgrade is waiting"),
+            },
+        };
+        if !self.pending_adds.is_empty() {
+            bail!("an add is in progress");
+        }
+        if !matches!(top.read_epoch(&target.id), EpochRead::Present(_)) {
+            bail!("the new epoch is still downloading; try again shortly");
+        }
+        Ok((top, key, target))
+    }
+
+    /// What the pending rejoin of `key` would change against this Mac's
+    /// trusted recipient there (R1), from `cfg` alone. `None` with no
+    /// trusted recipient (never encrypted here), once the rejoin joined its
+    /// target, or when the target is sealed to the trusted key. A recipient
+    /// that does not parse counts as a re-key.
+    fn pending_change(&self, key: &str) -> Option<PendingChange> {
+        let p = self.cfg.rejoin_pending.get(key)?;
+        let trusted = self.cfg.trusted_recipients.get(key)?;
+        if self.cfg.joined_epoch.get(key) == Some(&p.epoch) {
+            return None;
+        }
+        if p.epoch.format != cloud::EPOCH_FORMAT_ENCRYPTED {
+            return Some(PendingChange::Downgrade);
+        }
+        let parse = |hex: &str| Recipient::parse(hex).ok();
+        match (p.epoch.recipient.as_deref().and_then(parse), parse(trusted)) {
+            (Some(to), Some(t)) if to == t => None,
+            _ => Some(PendingChange::Rekey),
+        }
     }
 
     /// Lock: forget the key.
@@ -1494,6 +1622,16 @@ impl Engine {
         // gate: a wipe during a grace or a pending rejoin keeps every root.
         self.cfg.rejoin_pending.remove(&key);
         self.cfg.epoch_timers.remove(&key);
+        // This Mac made the new epoch, so its recipient is trusted; a plain
+        // wipe leaves none to trust here.
+        match epoch
+            .recipient
+            .clone()
+            .filter(|_| format == cloud::EPOCH_FORMAT_ENCRYPTED)
+        {
+            Some(r) => self.cfg.trusted_recipients.insert(key.clone(), r),
+            None => self.cfg.trusted_recipients.remove(&key),
+        };
         self.cfg.joined_epoch.insert(key, EpochRef::from(&epoch));
         // Recorded with the join, never before: a wipe that failed earlier
         // decided nothing, and one that joined keeps its choice even if a
@@ -1716,6 +1854,7 @@ impl Engine {
             epoch_id: joined.map(|j| j.id),
             enabled_by,
             key_cached,
+            pending_change: self.pending_change(&key),
         };
         drop(g);
         Ok(info)
@@ -3832,11 +3971,40 @@ impl Engine {
     fn reload_with(&mut self, g: &HomeLock, full: bool) -> Result<()> {
         self.cfg = Config::load(&self.home)?;
         self.set_cloud_root()?;
+        self.seed_trusted_recipient(g)?;
         if let Err(e) = self.evaluate_epoch_locked(g, full) {
             self.cloud.gate().set_open(false);
             eprintln!("dotlore: epoch check: {e:#}");
         }
         Ok(())
+    }
+
+    /// A config with no trusted recipient for this cloud folder (one written
+    /// before the field existed) trusts the joined encrypted epoch's
+    /// recipient, or the one a provider switch carried there before any
+    /// join, saved at once: it runs before any rejoin, so it is never taken
+    /// from an epoch this Mac has not joined yet. Never overwrites.
+    fn seed_trusted_recipient(&mut self, g: &HomeLock) -> Result<()> {
+        let Some(provider) = self.cfg.provider_dir.as_deref() else {
+            return Ok(());
+        };
+        let key = top_key(&cloud_folder(provider));
+        if self.cfg.trusted_recipients.contains_key(&key) {
+            return Ok(());
+        }
+        let joined = self.cfg.joined_epoch.get(&key);
+        let Some(r) = joined
+            .or_else(|| self.cfg.carried_from.get(&key))
+            .and_then(|j| {
+                j.recipient
+                    .clone()
+                    .filter(|_| j.format == cloud::EPOCH_FORMAT_ENCRYPTED)
+            })
+        else {
+            return Ok(());
+        };
+        self.cfg.trusted_recipients.insert(key, r);
+        self.save(g)
     }
 
     /// The one place the `cloud` field is set: the joined epoch directory
@@ -4074,6 +4242,12 @@ impl Engine {
             }
             true
         };
+        // R1: a rejoin that would re-key or drop this Mac's trusted
+        // recipient waits for the user; its pending record keeps the gate
+        // closed and `ensure_epoch` from running it.
+        if self.epoch_error.is_none() {
+            self.epoch_error = self.pending_change(&key).map(|c| c.message().to_string());
+        }
         // A pending rejoin closes the gate, whatever rows 4-8 found.
         let open = open && !self.cfg.rejoin_pending.contains_key(&key);
         // Switched here from an encrypted epoch and joined none here yet: a
@@ -4178,6 +4352,10 @@ impl Engine {
     fn rejoin_locked(&mut self, g: &HomeLock, top: &CloudTop, key: &str) -> Result<()> {
         // A seed running without the lock owns its staging repo.
         if !self.pending_adds.is_empty() {
+            return Ok(());
+        }
+        // R1: never past the user's approval (see `pending_change`).
+        if self.pending_change(key).is_some() {
             return Ok(());
         }
         let Some(mut p) = self.cfg.rejoin_pending.get(key).cloned() else {
@@ -4839,6 +5017,12 @@ fn carry_epoch(
         base: cloud_folder(dest),
     };
     let key = top_key(&top.base);
+    // The key this Mac takes along is the one it trusts there, joined now
+    // or by the later rejoin, which waits for approval to change it.
+    match src.recipient.clone() {
+        Some(r) => cfg.trusted_recipients.insert(key.clone(), r),
+        None => cfg.trusted_recipients.remove(&key),
+    };
     // An epoch joined there on an earlier visit counts only with `src`'s
     // key: plain or another key, it would let the gate open there with
     // none, so the folder is joined afresh, as on a first visit.
@@ -5076,6 +5260,32 @@ fn current_wrap(home: &Path, cfg: &Config) -> Result<CurrentWrap> {
         seq,
         wrap,
         cached,
+    })
+}
+
+/// The newest key wrap of `epoch` (a pending one, never joined here) in
+/// its own `_keys/` under `top`: no cached wrap stands in for it.
+fn pending_wrap(top: &CloudTop, epoch: &EpochRef) -> Result<CurrentWrap> {
+    let hex = epoch
+        .recipient
+        .as_deref()
+        .ok_or_else(|| anyhow!("the new epoch names no recipient"))?;
+    let recipient = Recipient::parse(hex).map_err(|e| anyhow!("the new epoch's recipient: {e}"))?;
+    let cloud = Cloud::new_open(top.epoch_dir(&epoch.id)?);
+    let (seq, wrap) = match cloud.newest_key_wrap(&epoch.id, &recipient) {
+        cloud::KeyLookup::Found { seq, wrap, .. } => (seq, wrap),
+        cloud::KeyLookup::Stub => {
+            bail!("the key for the new epoch is still downloading; try again shortly")
+        }
+        cloud::KeyLookup::None => bail!("no key exists for the new epoch"),
+    };
+    Ok(CurrentWrap {
+        epoch_id: epoch.id.clone(),
+        fingerprint: fingerprint_hex(&recipient),
+        recipient,
+        seq,
+        wrap,
+        cached: None,
     })
 }
 
@@ -9409,6 +9619,254 @@ mod tests {
         a.engine.lock();
         assert!(a.engine.unlock("not the password").is_err());
         a.engine.unlock(password).unwrap();
+    }
+
+    /// R1: the recipient this Mac trusts is the one it made when it turned
+    /// encryption on; a config from before the field is seeded from the
+    /// joined encrypted epoch on the next reload; a plain wipe drops it.
+    #[test]
+    fn trusted_recipient_is_recorded_seeded_and_cleared() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        a.engine.set_supported_format(cloud::EPOCH_FORMAT_ENCRYPTED);
+        a.engine.set_kdf_params(KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        });
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+
+        a.engine
+            .enable_encryption("fake test password", None)
+            .unwrap();
+        let cfg = cfg_of(&a);
+        let joined = cfg.joined_epoch[&key].recipient.clone().unwrap();
+        assert_eq!(cfg.trusted_recipients.get(&key), Some(&joined));
+
+        // A config.json written before the field existed still loads.
+        let path = a.home.path().join("config.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("trusted_recipients");
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(cfg_of(&a).trusted_recipients.is_empty());
+        a.engine.ensure_epoch().unwrap();
+        assert_eq!(cfg_of(&a).trusted_recipients.get(&key), Some(&joined));
+
+        a.engine.wipe_cloud_data().unwrap();
+        a.engine.ensure_epoch().unwrap();
+        assert!(cfg_of(&a).trusted_recipients.is_empty());
+    }
+
+    const R1_PASSWORD: &str = "fake test password";
+    const R1_FORGED_PASSWORD: &str = "fake forged password";
+
+    /// A device with one root, encryption turned on with [`R1_PASSWORD`].
+    fn r1_encrypted(provider: &Path) -> Dev {
+        let mut a = device(provider, 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        a.engine.set_supported_format(cloud::EPOCH_FORMAT_ENCRYPTED);
+        a.engine.set_kdf_params(KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        });
+        a.engine.enable_encryption(R1_PASSWORD, None).unwrap();
+        a
+    }
+
+    /// A cloud writer's newer epoch, listing no slug: sealed to `forged`
+    /// (its key wrap under [`R1_FORGED_PASSWORD`]), or plain when `None`.
+    fn r1_forge(dev: &Dev, forged: Option<&crypt::Identity>) -> String {
+        r1_forge_by(dev, forged, &"f".repeat(32))
+    }
+
+    /// [`r1_forge`], claiming `created_by` for the epoch and its key wrap.
+    fn r1_forge_by(dev: &Dev, forged: Option<&crypt::Identity>, created_by: &str) -> String {
+        let base = dev.engine.cloud_top_dir().unwrap();
+        let joined = cfg_of(dev).joined_epoch[&top_key(&base)].clone();
+        let epoch = Epoch {
+            id: new_epoch_id().unwrap(),
+            format: if forged.is_some() {
+                cloud::EPOCH_FORMAT_ENCRYPTED
+            } else {
+                cloud::EPOCH_FORMAT
+            },
+            created_at: joined.created_at + 1,
+            created_by: created_by.to_owned(),
+            recipient: forged.map(|i| i.recipient().to_hex()),
+            slugs: Vec::new(),
+        };
+        let top = CloudTop { base };
+        top.write_epoch_once(&epoch).unwrap();
+        if let Some(identity) = forged {
+            let params = KdfParams {
+                m_kib: 64,
+                t: 1,
+                p: 1,
+            };
+            let wrap = crypt::wrap_with(identity, R1_FORGED_PASSWORD, &epoch.id, params).unwrap();
+            Cloud::new_open(top.epoch_dir(&epoch.id).unwrap())
+                .write_key_wrap(created_by, 1, &wrap)
+                .unwrap();
+        }
+        epoch.id
+    }
+
+    /// Every file under `dir` with its bytes.
+    fn r1_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in fs::read_dir(&d).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.insert(p.clone(), fs::read(&p).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// The forged change is pending: nothing joined, no staging archived,
+    /// nothing written to the cloud even with a local edit to publish, and
+    /// the root reports the epoch error.
+    fn r1_assert_waiting(a: &mut Dev, joined_id: &str, want: PendingChange) {
+        let provider = a.engine.cfg.provider_dir.clone().unwrap();
+        let before = r1_files(&provider);
+        write(a, "CLAUDE.md", b"edited while waiting\n");
+        a.engine.ensure_epoch().unwrap();
+        let st = a.engine.sync_root("proj-claude").unwrap();
+        assert!(matches!(st, RootStatus::Error(_)), "{st:?}");
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let cfg = cfg_of(a);
+        assert_eq!(cfg.joined_epoch[&key].id, joined_id, "joined the change");
+        assert!(cfg.rejoin_pending.contains_key(&key));
+        assert!(!a.home.path().join("recovery").exists(), "staging archived");
+        assert!(staging(a).join(".git").is_dir());
+        assert_eq!(r1_files(&provider), before, "wrote to the cloud");
+        assert_eq!(
+            a.engine.encryption_status().unwrap().pending_change,
+            Some(want)
+        );
+    }
+
+    /// R1: a cloud writer's newer epoch sealed to another key is never
+    /// joined on its own; the wrong password approves nothing, the right
+    /// one joins it and trusts its recipient.
+    #[test]
+    fn a_forged_rekey_waits_for_the_new_password() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let joined = cfg_of(&a).joined_epoch[&key].id.clone();
+        let forged = crypt::generate().unwrap();
+        let forged_id = r1_forge(&a, Some(&forged));
+
+        r1_assert_waiting(&mut a, &joined, PendingChange::Rekey);
+        assert!(a.engine.confirm_downgrade().is_err());
+
+        let config = a.home.path().join("config.json");
+        let cfg_before = fs::read(&config).unwrap();
+        assert!(a.engine.approve_rekey(R1_PASSWORD).is_err());
+        assert_eq!(fs::read(&config).unwrap(), cfg_before, "state changed");
+
+        a.engine.approve_rekey(R1_FORGED_PASSWORD).unwrap();
+        let cfg = cfg_of(&a);
+        assert_eq!(cfg.joined_epoch[&key].id, forged_id);
+        assert_eq!(
+            cfg.trusted_recipients.get(&key),
+            Some(&forged.recipient().to_hex())
+        );
+        assert!(cfg.rejoin_pending.is_empty(), "{:?}", cfg.rejoin_pending);
+        assert_eq!(a.engine.encryption_status().unwrap().pending_change, None);
+        let unlocked = a
+            .engine
+            .identity
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|i| i.recipient());
+        assert_eq!(unlocked, Some(forged.recipient()));
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+    }
+
+    /// R1: an epoch's `created_by` is untrusted; a forged re-key that claims
+    /// this Mac made it still waits, and the trusted recipient stays.
+    #[test]
+    fn a_forged_rekey_claiming_this_mac_still_waits() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let cfg = cfg_of(&a);
+        let joined = cfg.joined_epoch[&key].id.clone();
+        let trusted = cfg.trusted_recipients[&key].clone();
+        let forged = crypt::generate().unwrap();
+        r1_forge_by(&a, Some(&forged), &a.engine.device_id());
+
+        r1_assert_waiting(&mut a, &joined, PendingChange::Rekey);
+        assert_eq!(cfg_of(&a).trusted_recipients[&key], trusted);
+    }
+
+    /// R1: a cloud writer's newer plain epoch is never joined on its own;
+    /// confirming the downgrade joins it and drops the trusted recipient.
+    #[test]
+    fn a_forged_downgrade_waits_for_confirmation() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let joined = cfg_of(&a).joined_epoch[&key].id.clone();
+        let forged_id = r1_forge(&a, None);
+
+        r1_assert_waiting(&mut a, &joined, PendingChange::Downgrade);
+        assert!(a.engine.approve_rekey(R1_PASSWORD).is_err());
+
+        a.engine.confirm_downgrade().unwrap();
+        let cfg = cfg_of(&a);
+        assert_eq!(cfg.joined_epoch[&key].id, forged_id);
+        assert!(cfg.trusted_recipients.is_empty());
+        assert!(cfg.rejoin_pending.is_empty(), "{:?}", cfg.rejoin_pending);
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+    }
+
+    /// R1's way out: a refused re-key stays pending, and an encrypting wipe
+    /// with no `seen` (Settings while a change waits), run while locked,
+    /// puts a fresh key of this Mac's own in place and syncs again.
+    #[test]
+    fn a_wipe_while_a_rekey_waits_puts_this_macs_key_back() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let joined = cfg_of(&a).joined_epoch[&key].id.clone();
+        let forged = crypt::generate().unwrap();
+        let forged_id = r1_forge(&a, Some(&forged));
+        r1_assert_waiting(&mut a, &joined, PendingChange::Rekey);
+        a.engine.lock();
+
+        let report = a.engine.enable_encryption(R1_PASSWORD, None).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let cfg = cfg_of(&a);
+        let now = &cfg.joined_epoch[&key];
+        assert!(now.id != joined && now.id != forged_id, "{now:?}");
+        assert_eq!(cfg.trusted_recipients.get(&key), now.recipient.as_ref());
+        assert_ne!(now.recipient, Some(forged.recipient().to_hex()));
+        assert!(cfg.rejoin_pending.is_empty(), "{:?}", cfg.rejoin_pending);
+        assert_eq!(a.engine.encryption_status().unwrap().pending_change, None);
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
     }
 
     // --- settings sync ------------------------------------------------------

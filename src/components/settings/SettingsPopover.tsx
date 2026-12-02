@@ -74,7 +74,7 @@ import {
 } from "@/lib/ipc";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import { useTheme } from "@/lib/theme";
-import type { DeviceRow } from "@/lib/types";
+import type { DeviceRow, EncryptionStatus } from "@/lib/types";
 
 const SETTINGS_TABS = [
   { id: "general", label: "General" },
@@ -536,6 +536,15 @@ export function SettingsNeverList() {
   );
 }
 
+/**
+ * Another Mac's re-key or downgrade waits for this Mac (R1). Wipe is then
+ * the way to put this Mac's own key back, so it may not compare-and-set:
+ * the paused cloud never reads as merged, and the engine would refuse.
+ */
+function waitingChange(status: EncryptionStatus | null): boolean {
+  return (status?.pendingChange ?? null) !== null;
+}
+
 /** Names that mark a file sensitive, so tracking it needs confirmation. */
 export function SettingsSensitive() {
   const { locked } = useRoots();
@@ -617,7 +626,7 @@ export function SettingsSensitive() {
         open={wipeOpen}
         onOpenChange={setWipeOpen}
         initialEncrypt={status === null || defaultEncrypt(status)}
-        compareAndSet
+        compareAndSet={!waitingChange(status)}
       />
     </>
   );
@@ -717,7 +726,7 @@ export function SettingsSync({
           open={wipeOpen}
           onOpenChange={setWipeOpen}
           initialEncrypt={status === null || defaultEncrypt(status)}
-          compareAndSet
+          compareAndSet={!waitingChange(status)}
         />
       </section>
       <SettingsDevices />

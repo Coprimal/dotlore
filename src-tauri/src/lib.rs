@@ -108,6 +108,8 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::wipe_cloud_data,
             commands::encryption_status,
             commands::unlock,
+            commands::approve_rekey,
+            commands::confirm_downgrade,
             commands::lock,
             commands::change_password,
             commands::dismiss_encryption_notice,

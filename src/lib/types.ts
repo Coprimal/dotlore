@@ -244,7 +244,7 @@ export type LockPolicy =
 /** The synced `encryption_choice`; `null` = not asked yet on this cloud. */
 export type EncryptionChoice = "plain" | "encrypted";
 
-/** Mirrors `commands::EncryptionStatusDto` (snake_case fields). */
+/** Mirrors `commands::EncryptionStatusDto` (snake_case fields, except `pendingChange`). */
 export type EncryptionStatus = {
   /** The joined epoch is encrypted (format 2). */
   enabled: boolean;
@@ -262,6 +262,12 @@ export type EncryptionStatus = {
   epoch_id: string | null;
   enabled_by: string | null;
   key_cached: boolean;
+  /**
+   * A newer epoch from another Mac waits for this Mac's approval: a new
+   * password (`rekey`) or encryption turned off (`downgrade`). Nothing syncs
+   * until then.
+   */
+  pendingChange?: "rekey" | "downgrade" | null;
 };
 
 /** Mirrors `engine::Seen`: the cloud state a choice dialog showed. */

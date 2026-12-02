@@ -1,3 +1,21 @@
+## Unreleased
+
+### Sensitive files
+
+- **Built-in sensitive patterns always apply.** The patterns Dotlore ships with (`.env`, `*.pem`, `*.key`, `.npmrc` and the others) now count whatever your list says, and Settings → Sensitive shows them locked. Your own lines only add to them, and a `!` line of yours cannot unmark them. A list changed on another Mac, or by anyone who can write to the cloud folder, can no longer unmark them either. A file you had unmarked by removing a built-in pattern is sensitive again. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+- **Credential files are never synced.** `/.credentials.json`, `/auth.json` and `/.claude.json` at the top of a tracked folder, and Claude Code's `.claude.json` copies under `backups/`, are always left out, whatever the folder's never-list says. A never-list shortened on another Mac can no longer publish them. If you had removed `/auth.json` or `/.credentials.json` from a never-list on purpose, this Mac publishes a deletion of that file after the update, and your other Macs move their copy to the trash. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+- **A new key or encryption off waits for your approval on each Mac.** When the cloud folder gets a new key, or encryption is turned off there, every Mac that did not make the change pauses sync. Settings → Encryption then offers "Unlock with the new password…" or "Turn encryption off on this Mac". A wrong password changes nothing. Before, each Mac followed such a change at once, so anyone who could write to the cloud folder could replace the key or turn encryption off. Every wipe with encryption on makes a new key, so after one, enter the new password on each other Mac.
+
+### Sync
+
+- **Staging never writes through symlinks.** Each project's private staging repo now sets `core.symlinks=false`, so a symbolic link from another Mac is checked out there as a plain file, and a sync cannot write or delete outside staging. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+- **A named pipe or socket no longer hangs a sync.** A FIFO or a socket inside a tracked folder is skipped, and the cycle completes. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+- **Cloud files are read with limits.** `manifest.json`, `device.json` and device name files in the cloud folder are read up to 64 KB and never through a symbolic link, and only regular files count as bundles. A planted file can no longer hang or flood a sync. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+
+### Desktop app
+
+- **A Content Security Policy for the window.** The window runs only Dotlore's own scripts and loads only its own styles, fonts and images.
+
 ## v0.10.1 (2026-12-02)
 
 ### Sensitive files

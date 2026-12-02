@@ -31,8 +31,9 @@ use crate::crypt::{self, IdentityHandle};
 use crate::daemon::{Cmd, SharedEngine};
 use crate::engine::{
     self, AddRootStart, ConflictView, DeletedFile, Engine, EntryKind, EntryView, HistoryVersion,
-    ImportAgentsReport, InspectedEntry, ResolutionSnapshot, ResolveOutcome, RestoreChoice,
-    RestoreResult, RootStatus, Seen, SiblingView, TrackOutcome, TrackedFile, WipeReport,
+    ImportAgentsReport, InspectedEntry, PendingChange, ResolutionSnapshot, ResolveOutcome,
+    RestoreChoice, RestoreResult, RootStatus, Seen, SiblingView, TrackOutcome, TrackedFile,
+    WipeReport,
 };
 use crate::git;
 use crate::mirror;
@@ -176,6 +177,9 @@ pub struct EncryptionStatusDto {
     pub epoch_id: Option<String>,
     pub enabled_by: Option<String>,
     pub key_cached: bool,
+    /// A newer epoch waiting for [`approve_rekey`] or [`confirm_downgrade`].
+    #[serde(rename = "pendingChange")]
+    pub pending_change: Option<PendingChange>,
 }
 
 /// Whether first-run onboarding still has to run.
@@ -944,6 +948,7 @@ pub async fn wipe_cloud_data(
     password: Option<String>,
     seen: Option<Seen>,
 ) -> Result<WipeReportDto, String> {
+    let password = password.map(zeroize::Zeroizing::new);
     let engine = state.shared_engine().map_err(front_msg)?;
     let report = tauri::async_runtime::spawn_blocking(move || {
         let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
@@ -986,9 +991,52 @@ pub async fn encryption_status(state: State<'_, AppState>) -> Result<EncryptionS
 /// takes the engine mutex. The password is never logged.
 #[tauri::command]
 pub async fn unlock(app: AppHandle, password: String) -> Result<(), String> {
+    let password = zeroize::Zeroizing::new(password);
     tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().unlock(&app, &password))
         .await
         .map_err(front_msg)?
+}
+
+/// Approve another Mac's re-key (R1) with the new `password`: the engine
+/// trusts the new key, rejoins and installs it. Slow (Argon2), so off the
+/// main thread. A wrong password changes nothing. Never logged.
+#[tauri::command]
+pub async fn approve_rekey(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<(), String> {
+    let password = zeroize::Zeroizing::new(password);
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .approve_rekey(&password)
+            .map_err(front_err)
+    })
+    .await
+    .map_err(front_msg)??;
+    // The engine installed the new key.
+    state.session.sync(&app);
+    notify(&app, &state)
+}
+
+/// Accept another Mac's switch to a plain epoch (R1) and rejoin it.
+#[tauri::command]
+pub async fn confirm_downgrade(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .confirm_downgrade()
+            .map_err(front_err)
+    })
+    .await
+    .map_err(front_msg)??;
+    state.session.sync(&app);
+    notify(&app, &state)
 }
 
 /// Forget the key now.
@@ -1005,6 +1053,7 @@ pub async fn change_password(
     old: String,
     new: String,
 ) -> Result<(), String> {
+    let (old, new) = (zeroize::Zeroizing::new(old), zeroize::Zeroizing::new(new));
     let engine = state.shared_engine().map_err(front_msg)?;
     tauri::async_runtime::spawn_blocking(move || {
         engine
@@ -2230,6 +2279,7 @@ fn encryption_status_sync(
         epoch_id: info.epoch_id,
         enabled_by: info.enabled_by,
         key_cached: info.key_cached,
+        pending_change: info.pending_change,
     })
 }
 
@@ -4293,6 +4343,19 @@ mod tests {
         let status = encryption_status_sync(&mut fx.engine, &key).unwrap();
         assert_eq!(status.outdated_devices, vec!["Mac B Air".to_string()]);
         assert_eq!(status.notice, None);
+    }
+
+    /// The UI reads the waiting change as `pendingChange` (R1).
+    #[test]
+    fn pending_change_serializes_for_the_ui() {
+        let mut fx = fixture();
+        let mut status =
+            encryption_status_sync(&mut fx.engine, &IdentityHandle::default()).unwrap();
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json.get("pendingChange"), Some(&serde_json::Value::Null));
+        status.pending_change = Some(PendingChange::Rekey);
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["pendingChange"], "rekey");
     }
 
     /// `settings_merged` stays false while a peer's newest settings file is

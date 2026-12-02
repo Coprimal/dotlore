@@ -481,6 +481,19 @@ export function unlock(password: string): Promise<void> {
   return call("unlock", { password });
 }
 
+/**
+ * Approve another Mac's new encryption password with it. Rejects with the
+ * reason (e.g. a wrong password); the dialog shows it.
+ */
+export function approveRekey(password: string): Promise<void> {
+  return call("approve_rekey", { password });
+}
+
+/** Accept another Mac's switch to no encryption. Rejects with the reason. */
+export function confirmDowngrade(): Promise<void> {
+  return call("confirm_downgrade");
+}
+
 /** Forget the key now. */
 export function lock(): Promise<void> {
   return call("lock");

@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { UnlockDialog } from "@/components/security/UnlockDialog";
 import {
   passwordGate,
   PasswordFields,
@@ -14,6 +15,15 @@ import {
   WipeCloudDataAlert,
   type PasswordForm,
 } from "@/components/settings/WipeCloudDataAlert";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -39,6 +49,7 @@ import {
 import { errorMessage } from "@/lib/errors";
 import {
   changePassword,
+  confirmDowngrade,
   dismissEncryptionNotice,
   encryptionStatus,
   listenSession,
@@ -157,6 +168,17 @@ const POLICY_LABELS: Record<LockPolicy["kind"], string> = {
 
 const DEFAULT_IDLE_MINUTES = 15;
 
+/** What another Mac changed, waiting for this Mac (R1); same meaning as `PendingChange::message`. */
+const PENDING_NOTICES: Record<"rekey" | "downgrade", string> = {
+  rekey:
+    "Another Mac changed the encryption password. Sync is paused on this Mac until you enter the new password.",
+  downgrade:
+    "Another Mac turned encryption off. Sync is paused on this Mac until you confirm. Sensitive files are then stored readable in the cloud folder.",
+};
+
+const APPROVE_LABEL = "Unlock with the new password…";
+const DOWNGRADE_LABEL = "Turn encryption off on this Mac";
+
 function TipButton({
   label,
   children,
@@ -184,6 +206,8 @@ export function EncryptionSettings() {
   const [wipeEncrypt, setWipeEncrypt] = useState(true);
   const [changeOpen, setChangeOpen] = useState(false);
   const [changeKey, setChangeKey] = useState(0);
+  const [approveOpen, setApproveOpen] = useState(false);
+  const [downgradeOpen, setDowngradeOpen] = useState(false);
 
   if (providerDir === null) {
     return (
@@ -199,9 +223,12 @@ export function EncryptionSettings() {
     );
   }
 
-  const reading = !status.settings_merged || status.joining;
+  // A waiting change keeps `joining` true: the notice says why, not "Reading".
+  const pending = status.pendingChange ?? null;
+  const reading =
+    pending === null && (!status.settings_merged || status.joining);
   const selected = selectedOption(status);
-  const choiceDisabled = reading || locked || running;
+  const choiceDisabled = reading || pending !== null || locked || running;
 
   function choose(option: "encrypt" | "plain") {
     if (status === null || choiceDisabled) return;
@@ -226,6 +253,37 @@ export function EncryptionSettings() {
 
   return (
     <div className="flex flex-col divide-y divide-border/60 *:py-4 *:first:pt-0 *:last:pb-0">
+      {pending !== null && (
+        <section>
+          <div className="flex flex-col items-start gap-3 rounded-2xl bg-muted/40 p-3 ring-1 ring-foreground/5">
+            <p className="text-xs text-size-warning">
+              {PENDING_NOTICES[pending]}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Did not make this change? Leave it waiting, and wipe the cloud
+              data to set your own password again.
+            </p>
+            {pending === "rekey" ? (
+              <TipButton
+                label={APPROVE_LABEL}
+                size="sm"
+                onClick={() => setApproveOpen(true)}
+              >
+                {APPROVE_LABEL}
+              </TipButton>
+            ) : (
+              <TipButton
+                label={DOWNGRADE_LABEL}
+                variant="outline"
+                size="sm"
+                onClick={() => setDowngradeOpen(true)}
+              >
+                {DOWNGRADE_LABEL}
+              </TipButton>
+            )}
+          </div>
+        </section>
+      )}
       {status.notice !== null && (
         <section>
           <div className="flex items-start justify-between gap-3 rounded-2xl bg-muted/40 p-3 ring-1 ring-foreground/5">
@@ -336,7 +394,7 @@ export function EncryptionSettings() {
               label="Change password…"
               variant="outline"
               size="sm"
-              disabled={locked}
+              disabled={locked || pending !== null}
               onClick={() => {
                 setChangeKey((key) => key + 1);
                 setChangeOpen(true);
@@ -361,7 +419,88 @@ export function EncryptionSettings() {
         open={changeOpen}
         onOpenChange={setChangeOpen}
       />
+      <UnlockDialog
+        mode="approve"
+        open={approveOpen}
+        onOpenChange={(open) => {
+          setApproveOpen(open);
+          if (!open) refresh();
+        }}
+      />
+      <ConfirmDowngradeAlert
+        open={downgradeOpen}
+        onOpenChange={(open) => {
+          setDowngradeOpen(open);
+          if (!open) refresh();
+        }}
+      />
     </div>
+  );
+}
+
+/** Confirm another Mac's switch to no encryption (R1); stays open on an error. */
+function ConfirmDowngradeAlert({
+  open,
+  onOpenChange,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function confirm() {
+    setBusy(true);
+    setError(null);
+    try {
+      await confirmDowngrade();
+      onOpenChange(false);
+    } catch (err) {
+      setError(errorMessage(err, "Could not turn encryption off"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) setError(null);
+        onOpenChange(next);
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Turn encryption off on this Mac?</AlertDialogTitle>
+          <AlertDialogDescription>
+            Another Mac turned encryption off. Dotlore then syncs sensitive
+            files readable through the cloud folder, from this Mac too.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {error !== null && <p className="text-xs text-destructive">{error}</p>}
+        <AlertDialogFooter>
+          <Tooltip>
+            <TooltipTrigger
+              render={<AlertDialogCancel aria-label="Cancel" disabled={busy} />}
+            >
+              Cancel
+            </TooltipTrigger>
+            <TooltipContent>Cancel</TooltipContent>
+          </Tooltip>
+          <TipButton
+            label="Turn encryption off"
+            variant="destructive"
+            disabled={busy}
+            onClick={() => {
+              void confirm();
+            }}
+          >
+            Turn encryption off
+          </TipButton>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
