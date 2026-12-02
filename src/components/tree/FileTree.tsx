@@ -35,6 +35,7 @@ import {
   viewsInScope,
   type KeepAllChoice,
 } from "@/lib/conflicts";
+import { errorMessage, friendlyError } from "@/lib/errors";
 import {
   conflicts as fetchConflicts,
   listEntries,
@@ -60,15 +61,57 @@ const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const EMPTY_CONFLICTS = new Set<string>();
 const EMPTY_CONFLICT_VIEWS = new Map<string, ConflictView[]>();
 
-type TreeSnapshot = {
-  slug: string | null;
-  linked: boolean;
+type TreeData = {
   files: TrackedFile[];
   listed: EntryView[];
   conflicts: Set<string>;
   conflictViews: Map<string, ConflictView[]>;
   maxFileBytes: number;
+  /** Raw text of a failed `trackedFiles` / `listEntries`; the lists are then not known. */
+  error: string | null;
 };
+
+type TreeSnapshot = TreeData & {
+  slug: string | null;
+  linked: boolean;
+};
+
+function emptyTreeData(error: string | null = null): TreeData {
+  return {
+    files: [],
+    listed: [],
+    conflicts: new Set<string>(),
+    conflictViews: new Map<string, ConflictView[]>(),
+    maxFileBytes: DEFAULT_MAX_FILE_BYTES,
+    error,
+  };
+}
+
+/**
+ * One linked project's tree. A failed file or entry list is an error, not an
+ * empty project: an empty list would read as "nothing tracked". Conflicts and
+ * the size limit keep their fallbacks.
+ */
+export async function loadTreeData(slug: string): Promise<TreeData> {
+  try {
+    const [listedFiles, views, listed, maxMb] = await Promise.all([
+      trackedFiles(slug),
+      fetchConflicts(slug).catch((): ConflictView[] => []),
+      listEntries(slug),
+      maxFileMb().catch(() => 50),
+    ]);
+    return {
+      files: listedFiles,
+      listed,
+      conflicts: conflictPathSet(views),
+      conflictViews: conflictViewMap(views),
+      maxFileBytes: maxMb * 1024 * 1024,
+      error: null,
+    };
+  } catch (cause) {
+    return emptyTreeData(errorMessage(cause, "Could not load this project's files"));
+  }
+}
 
 /** FileTree stays mounted across sidebar selection — drop the previous project. */
 export function treeDialogsAfterRootChange(): {
@@ -98,13 +141,14 @@ export function treeAwaitingLoad(
   return shown.slug !== current.slug || shown.linked !== current.linked;
 }
 
-/** A detected agent folder whose patterns matched nothing would otherwise show a blank tree. */
-export function showAgentEmptyHint(
+/** A linked root that tracks nothing would otherwise show a blank tree. Never on a failed load. */
+export function showEmptyTreeHint(
   root: RootRow,
   fileCount: number,
   filtering: boolean,
+  error: string | null,
 ): boolean {
-  return root.is_agent && root.linked && fileCount === 0 && !filtering;
+  return root.linked && error === null && fileCount === 0 && !filtering;
 }
 
 function conflictPathSet(views: ConflictView[]): Set<string> {
@@ -127,6 +171,11 @@ function conflictViewMap(views: ConflictView[]): Map<string, ConflictView[]> {
  */
 export function projectFileCountLabel(count: number): string {
   return `${count} ${count === 1 ? "file" : "files"}`;
+}
+
+/** The footer count. A failed load has no count, so it must not read "0 files". */
+export function treeFooterCount(files: TrackedFile[], error: string | null): string {
+  return error === null ? projectFileCountLabel(files.length) : "Files not loaded";
 }
 
 export function projectSizeLabel(files: TrackedFile[], linked: boolean): string {
@@ -196,6 +245,40 @@ function SizeBandMenu({
         ))}
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+}
+
+/** Shown instead of the tree when its file or entry list failed to load. */
+export function TreeLoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  const { title, detail } = friendlyError(message);
+  return (
+    <div role="alert" className="flex items-center gap-2 px-2 py-1.5 text-sm">
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <p className="text-muted-foreground">{title}</p>
+        {detail !== title && (
+          <p className="font-path text-xs break-words whitespace-pre-wrap text-muted-foreground select-text">
+            {detail}
+          </p>
+        )}
+      </div>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              className="shrink-0"
+              aria-label="Retry"
+              onClick={onRetry}
+            />
+          }
+        >
+          Retry
+        </TooltipTrigger>
+        <TooltipContent>Retry</TooltipContent>
+      </Tooltip>
+    </div>
   );
 }
 
@@ -312,52 +395,15 @@ export function FileTree() {
 
   const statusKey = root ? JSON.stringify(root.status) : "";
 
-  const loadTree = useCallback(async () => {
-    if (seedingItem || !selectedSlug || !root?.linked) {
-      return {
-        files: [] as TrackedFile[],
-        listed: [] as EntryView[],
-        conflicts: new Set<string>(),
-        conflictViews: new Map<string, ConflictView[]>(),
-        maxFileBytes: DEFAULT_MAX_FILE_BYTES,
-      };
-    }
-    const [listedFiles, views, listed, maxMb] = await Promise.all([
-      trackedFiles(selectedSlug).catch((): TrackedFile[] => []),
-      fetchConflicts(selectedSlug).catch((): ConflictView[] => []),
-      listEntries(selectedSlug).catch((): EntryView[] => []),
-      maxFileMb().catch(() => 50),
-    ]);
-    return {
-      files: listedFiles,
-      listed,
-      conflicts: conflictPathSet(views),
-      conflictViews: conflictViewMap(views),
-      maxFileBytes: maxMb * 1024 * 1024,
-    };
+  const loadTree = useCallback(async (): Promise<TreeData> => {
+    if (seedingItem || !selectedSlug || !root?.linked) return emptyTreeData();
+    return loadTreeData(selectedSlug);
   }, [selectedSlug, root?.linked, seedingItem]);
 
   const commitTree = useCallback(
-    (
-      started: { slug: string | null; linked: boolean },
-      next: {
-        files: TrackedFile[];
-        listed: EntryView[];
-        conflicts: Set<string>;
-        conflictViews: Map<string, ConflictView[]>;
-        maxFileBytes: number;
-      },
-    ) => {
+    (started: { slug: string | null; linked: boolean }, next: TreeData) => {
       if (!treeLoadMatches(loadId.current, started)) return;
-      setSnapshot({
-        slug: started.slug,
-        linked: started.linked,
-        files: next.files,
-        listed: next.listed,
-        conflicts: next.conflicts,
-        conflictViews: next.conflictViews,
-        maxFileBytes: next.maxFileBytes,
-      });
+      setSnapshot({ ...next, slug: started.slug, linked: started.linked });
     },
     [],
   );
@@ -368,6 +414,13 @@ export function FileTree() {
       commitTree(started, next);
     });
   }, [loadTree, commitTree, selectedSlug, root?.linked]);
+
+  // Drop the failed snapshot first: the skeleton shows in this render, and the
+  // load runs behind it.
+  const retry = useCallback(() => {
+    setSnapshot(null);
+    refetch();
+  }, [refetch]);
 
   const markSensitive = useCallback(
     (rel: string) => {
@@ -418,6 +471,7 @@ export function FileTree() {
   const conflictViewsByRel =
     treeReady && snapshot ? snapshot.conflictViews : EMPTY_CONFLICT_VIEWS;
   const maxFileBytes = treeReady && snapshot ? snapshot.maxFileBytes : DEFAULT_MAX_FILE_BYTES;
+  const loadError = treeReady && snapshot ? snapshot.error : null;
 
   const tree = useMemo(() => (awaiting ? [] : buildTree(files)), [awaiting, files]);
   const sensitivityByRel = useMemo(() => fileSensitivityMap(files), [files]);
@@ -596,7 +650,7 @@ export function FileTree() {
         className="panel-scroll min-h-0 min-w-0 flex-1 overflow-auto"
       >
         <div className="flex flex-col gap-0.5 px-1.5 py-1">
-        {filtering && visibleTree.length === 0 ? (
+        {filtering && loadError === null && visibleTree.length === 0 ? (
           <p className="px-2 py-1.5 text-sm text-muted-foreground">
             {treeEmptyMessage(querying, showSensitiveOnly, sizeBand !== null)}
           </p>
@@ -607,10 +661,12 @@ export function FileTree() {
             link button on its sidebar row to pick a local folder.
           </p>
         ) : null}
-        {showAgentEmptyHint(root, files.length, filtering) ? (
+        {loadError !== null ? (
+          <TreeLoadError message={loadError} onRetry={retry} />
+        ) : null}
+        {showEmptyTreeHint(root, files.length, filtering, loadError) ? (
           <p className="px-2 py-1.5 text-sm text-muted-foreground">
-            Agent found on this machine, but no files match its patterns. Use + to
-            add or edit patterns.
+            Nothing tracked yet — use + to add
           </p>
         ) : null}
         {visibleTree.map((node) => (
@@ -640,7 +696,9 @@ export function FileTree() {
       </div>
       <footer className="flex h-8 min-w-0 shrink-0 items-center gap-2 border-t border-border px-3 text-xs tabular-nums text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">
-          {root.linked ? (
+          {root.linked && loadError !== null ? (
+            treeFooterCount(files, loadError)
+          ) : root.linked ? (
             <>
               {projectFileCountLabel(files.length)}
               {" · "}

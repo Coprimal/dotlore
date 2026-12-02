@@ -155,6 +155,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::prompt_update,
             commands::take_open_settings,
             commands::take_open_unlock,
+            commands::take_open_view,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Dotlore")

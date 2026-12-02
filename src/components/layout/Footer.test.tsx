@@ -3,13 +3,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { emptyRootsState, RootsContext, type RootsContextValue } from "@/lib/roots";
-import type { RootRow, SessionPayload, UploadState } from "@/lib/types";
+import { onUnlockRequest, type RootRow, type SessionPayload, type UploadState } from "@/lib/types";
 
 import { aggregateStatus, Footer, pollUpload } from "./Footer";
 import { TitleBarActions } from "./TitleBarActions";
 
 const { clicks, encryption } = vi.hoisted(() => ({
-  clicks: new Map<string, () => void>(),
+  clicks: new Map<string, (event?: { nativeEvent: Event }) => void>(),
   encryption: { status: null as SessionPayload | null },
 }));
 
@@ -26,7 +26,7 @@ vi.mock("@/components/ui/button", async () => {
     Button: (props: ComponentProps<typeof actual.Button>) => {
       const label = props["aria-label"];
       if (typeof label === "string" && props.onClick) {
-        clicks.set(label, props.onClick as () => void);
+        clicks.set(label, props.onClick as (event?: { nativeEvent: Event }) => void);
       }
       return actual.Button(props);
     },
@@ -363,7 +363,22 @@ describe("encryption indicator", () => {
   it("shows a locked icon while encryption is on and locked", () => {
     encryption.status = { ...base, unlocked: false };
     const html = wrap(<Footer />, { roots: [row("a", { kind: "Synced" })] });
-    expect(html).toContain('aria-label="Encryption is on — locked"');
+    expect(html).toContain('aria-label="Encryption is on — locked. Unlock Dotlore"');
+  });
+
+  it("says changes wait for unlock instead of Synced, and its click opens Unlock", () => {
+    encryption.status = { ...base, unlocked: false };
+    clicks.clear();
+    const html = wrap(<Footer />, { roots: [{ ...row("a", { kind: "Synced" }), held: 2 }] });
+    expect(html).not.toContain(">Synced<");
+    expect(html).toContain("2 changes waiting for unlock");
+    const opened = vi.fn();
+    const stop = onUnlockRequest(opened);
+    clicks.get("2 changes waiting for unlock — unlock Dotlore")?.({
+      nativeEvent: new Event("click"),
+    });
+    stop();
+    expect(opened).toHaveBeenCalledOnce();
   });
 
   it("shows no icon when encryption is off or not read yet", () => {

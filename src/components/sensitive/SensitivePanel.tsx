@@ -1,4 +1,4 @@
-import { Info } from "lucide-react";
+import { Info, Loader2 } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import { FileViewer } from "@/components/main/FileViewer";
@@ -9,7 +9,7 @@ import { untrackTarget } from "@/components/tree/entries";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { errorMessage } from "@/lib/errors";
+import { errorMessage, friendlyError } from "@/lib/errors";
 import { listEntries, reportError } from "@/lib/ipc";
 import { useRoots } from "@/lib/roots";
 import type { EntryView } from "@/lib/types";
@@ -36,6 +36,84 @@ function Centered({ children }: { children: ReactNode }) {
   );
 }
 
+/** [indent depth, bar width]: a project row, then its files, like `SensitiveTree`. */
+const SKELETON_ROWS: Array<[number, string]> = [
+  [0, "45%"],
+  [1, "60%"],
+  [1, "52%"],
+  [0, "38%"],
+  [1, "66%"],
+];
+
+/** The loaded two-column body, as placeholders. Its spinner fades in after ~150 ms. */
+function SensitiveSkeleton() {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Loading sensitive files"
+      className="flex min-h-0 flex-1"
+    >
+      <div className="flex w-96 shrink-0 flex-col gap-0.5 border-r border-border p-2">
+        {SKELETON_ROWS.map(([depth, width], index) => (
+          <div
+            key={index}
+            className="flex h-8 items-center pr-2"
+            style={{ paddingLeft: `calc(10px + ${depth + 1} * (1rem + 0.375rem))` }}
+          >
+            <div
+              aria-hidden
+              className="h-3.5 rounded-2xl bg-muted motion-safe:animate-pulse"
+              style={{ width }}
+            />
+          </div>
+        ))}
+      </div>
+      <Centered>
+        {/* Two elements: `animate-spin` and `animate-in` both set `animation`. */}
+        <span aria-hidden className="inline-flex animate-in fade-in delay-150 fill-mode-both">
+          <Loader2 className="size-4 animate-spin text-muted-foreground" />
+        </span>
+      </Centered>
+    </div>
+  );
+}
+
+function LoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  const { title, detail } = friendlyError(message);
+  return (
+    <Centered>
+      <div role="alert" className="flex flex-col items-center gap-3 text-center">
+        <div className="flex flex-col gap-1">
+          <p className="text-foreground">Could not list sensitive files.</p>
+          <p className="text-sm text-muted-foreground">{title}</p>
+          {detail !== title && (
+            <p className="max-w-full font-path text-xs break-words whitespace-pre-wrap text-muted-foreground select-text">
+              {detail}
+            </p>
+          )}
+        </div>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                aria-label="Retry"
+                onClick={onRetry}
+              />
+            }
+          >
+            Retry
+          </TooltipTrigger>
+          <TooltipContent>Retry</TooltipContent>
+        </Tooltip>
+      </div>
+    </Centered>
+  );
+}
+
 export function SensitivePanel() {
   const { locked, roots } = useRoots();
   const reloadKey = sensitiveReloadKey(roots);
@@ -46,8 +124,12 @@ export function SensitivePanel() {
   const [entries, setEntries] = useState<Record<string, EntryView[]>>({});
   const [selection, setSelection] = useState<SensitiveSelection | null>(null);
   const [untrack, setUntrack] = useState<{ slug: string; entry: EntryView } | null>(null);
+  /** Shown only while nothing has loaded; a later failure keeps the last list. */
+  const [loadError, setLoadError] = useState<string | null>(null);
 
+  // Clears the error before its first await, so a Retry shows the skeleton at once.
   const reload = useCallback(async () => {
+    setLoadError(null);
     try {
       const list = await loadSensitiveFiles();
       const lists = await Promise.all(
@@ -57,7 +139,9 @@ export function SensitivePanel() {
       setEntries(Object.fromEntries(list.map((project, i) => [project.slug, lists[i]])));
       setSelection((current) => (exists(list, current) ? current : null));
     } catch (cause) {
-      reportError(errorMessage(cause, "Could not list sensitive files"));
+      const message = errorMessage(cause, "Could not list sensitive files");
+      reportError(message);
+      setLoadError(message);
     }
   }, []);
 
@@ -104,7 +188,13 @@ export function SensitivePanel() {
           </Tooltip>
         ) : null}
       </header>
-      {projects === null ? null : empty ? (
+      {projects === null ? (
+        loadError !== null ? (
+          <LoadError message={loadError} onRetry={() => void reload()} />
+        ) : (
+          <SensitiveSkeleton />
+        )
+      ) : empty ? (
         <Centered>
           <div className="flex flex-col gap-1 text-center">
             <p className="text-foreground">No sensitive files</p>

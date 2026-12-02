@@ -169,6 +169,7 @@ const DEMO_READS: Record<string, (args: Args) => unknown> = {
   take_open_settings: () => false,
   // The real one-shot flag is not consumed.
   take_open_unlock: () => false,
+  take_open_view: () => null,
 };
 
 /** Answer `cmd` from the demo table, or reject with [`DemoModeError`]. */

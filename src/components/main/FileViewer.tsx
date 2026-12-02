@@ -12,6 +12,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { viewerExtensions } from "@/lib/cm";
+import { friendlyError } from "@/lib/errors";
 import { encryptionStatus, listenSession, readFile } from "@/lib/ipc";
 import { composeLivePath } from "@/lib/path";
 import { useRoots } from "@/lib/roots";
@@ -154,7 +155,8 @@ export function FilePane({ rel, content, error, actions }: FilePaneProps) {
   if (error && isLockedError(error)) {
     body = <LockedPlaceholder />;
   } else if (error) {
-    body = <Message>{error}</Message>;
+    const { title, detail } = friendlyError(error);
+    body = <Message detail={detail === title ? undefined : detail}>{title}</Message>;
   } else if (!content) {
     body = <FileContentSkeleton />;
   } else if (content.too_large) {
@@ -336,10 +338,15 @@ function FileContentSkeleton() {
   );
 }
 
-function Message({ children }: { children: ReactNode }) {
+function Message({ children, detail }: { children: ReactNode; detail?: string }) {
   return (
-    <div className="flex min-h-0 flex-1 items-center justify-center px-6">
+    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6">
       <p className="text-center text-muted-foreground">{children}</p>
+      {detail !== undefined && (
+        <p className="max-w-full text-center font-path text-xs break-words whitespace-pre-wrap text-muted-foreground select-text">
+          {detail}
+        </p>
+      )}
     </div>
   );
 }

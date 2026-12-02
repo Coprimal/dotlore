@@ -1,3 +1,4 @@
+import { Loader2 } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -39,9 +40,9 @@ import { FileTree } from "@/components/tree/FileTree";
 import { Toaster } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useCloseGuard } from "@/lib/close-guard";
-import { uniqueConflictRels } from "@/lib/conflicts";
 import { isDemoMode } from "@/lib/demo";
 import { errorMessage } from "@/lib/errors";
+import { firstConflictOpener } from "@/lib/first-conflict";
 import {
   addRoot,
   BLOCKED,
@@ -82,7 +83,12 @@ import {
 } from "@/lib/roots";
 import { SidebarQueryProvider } from "@/lib/sidebar-query";
 import { readStarred, toggleStarred } from "@/lib/starred";
-import type { ConflictView, RootRow } from "@/lib/types";
+import {
+  listenOpenView,
+  takeOpenView,
+  type OpenView,
+  type RootRow,
+} from "@/lib/types";
 
 /** Import catalog agents when a provider is set. Failures show as a toast; refresh still runs. */
 async function importAgentsWhenReady(dir: string | null): Promise<void> {
@@ -119,7 +125,64 @@ async function loadTrackedCounts(
   return Object.fromEntries(entries);
 }
 
-function MainPanel() {
+/** Dev-only marks: the conflict click, then the placeholder after it painted. */
+const CONFLICT_CLICK_MARK = "dotlore:conflict-click";
+const CONFLICT_PLACEHOLDER_MARK = "dotlore:conflict-placeholder";
+
+/** Dev only: marks the frame after the placeholder painted and measures from the click. */
+function PlaceholderPaintMark() {
+  useEffect(() => {
+    let timer = 0;
+    const frame = requestAnimationFrame(() => {
+      timer = window.setTimeout(() => {
+        performance.mark(CONFLICT_PLACEHOLDER_MARK);
+        try {
+          performance.measure(
+            "dotlore:conflict-click-to-placeholder",
+            CONFLICT_CLICK_MARK,
+            CONFLICT_PLACEHOLDER_MARK,
+          );
+        } catch {
+          // No click mark: nothing to measure.
+        }
+      }, 0);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, []);
+  return null;
+}
+
+/** The resolver's shape while its first conflict loads. Its spinner fades in after ~150 ms. */
+function ResolverPlaceholder() {
+  return (
+    <div
+      role="status"
+      aria-busy="true"
+      aria-label="Opening conflict"
+      className="flex h-full min-h-0 flex-col"
+    >
+      {import.meta.env.DEV ? <PlaceholderPaintMark /> : null}
+      <header className="flex h-row shrink-0 items-center gap-2 border-b border-border px-pad-x">
+        <div
+          aria-hidden
+          className="h-3.5 w-48 rounded-2xl bg-muted motion-safe:animate-pulse"
+        />
+      </header>
+      <div className="flex min-h-0 flex-1 items-center justify-center px-6">
+        {/* Two elements: `animate-spin` and `animate-in` both set `animation`. */}
+        <span aria-hidden className="inline-flex animate-in fade-in delay-150 fill-mode-both">
+          <Loader2 className="size-4 animate-spin text-muted-foreground" />
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** `openingSlug`: the root whose first conflict is loading (App's; null in the tour). */
+function MainPanel({ openingSlug = null }: { openingSlug?: string | null }) {
   const {
     view,
     historyTarget,
@@ -146,6 +209,10 @@ function MainPanel() {
       />
     );
   }
+  // An open resolver stays until the conflicts arrive: unmounting it drops edits.
+  if (openingSlug !== null && openingSlug === selectedSlug && resolvingRel === null) {
+    return <ResolverPlaceholder />;
+  }
   if (!selectedSlug || !selectedRel) return <EmptyState />;
   if (resolvingRel === selectedRel) {
     return (
@@ -156,20 +223,28 @@ function MainPanel() {
       />
     );
   }
-  return <FileViewer slug={selectedSlug} rel={selectedRel} />;
+  return (
+    <FileViewer
+      key={`${selectedSlug}/${selectedRel}`}
+      slug={selectedSlug}
+      rel={selectedRel}
+    />
+  );
 }
 
 function MainColumn({
   onboardingPending,
   importAgents,
   onOnboardingFinished,
+  openingSlug,
 }: {
   onboardingPending: boolean;
   importAgents: () => Promise<void>;
   onOnboardingFinished: () => void;
+  openingSlug: string | null;
 }) {
   const { providerDir } = useRoots();
-  let main = <MainPanel />;
+  let main = <MainPanel openingSlug={openingSlug} />;
   if (onboardingPending) {
     main = (
       <Onboarding
@@ -232,6 +307,9 @@ export function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
   const dirtyRef = useRef(false);
+  /** The root whose first conflict is loading: the main panel shows the resolver placeholder. */
+  const [openingSlug, setOpeningSlug] = useState<string | null>(null);
+  const conflictOpenerRef = useRef<ReturnType<typeof firstConflictOpener> | null>(null);
   const [pendingLeave, setPendingLeave] = useState<{
     rel: string;
     run: () => void;
@@ -434,16 +512,27 @@ export function App() {
     dirtyRef.current = dirty;
   }, []);
 
-  /** Ask before a user action closes a resolver with unsaved Result changes. */
+  /**
+   * Ask before a user action closes a resolver with unsaved Result changes.
+   * Any navigation attempt drops a pending "open first conflict", even one
+   * that stops at the prompt: a late fetch must not replace that prompt.
+   */
   const guardLeave = useCallback(
     (run: () => void, target: LeaveTarget = { kind: "other" }) => {
+      conflictOpenerRef.current?.cancel();
+      setOpeningSlug(null);
+      const go = () => {
+        conflictOpenerRef.current?.cancel();
+        setOpeningSlug(null);
+        run();
+      };
       const current = stateRef.current;
       const rel = current.resolvingRel;
       if (rel !== null && shouldPromptLeave(current, dirtyRef.current, target)) {
-        setPendingLeave({ rel, run });
+        setPendingLeave({ rel, run: go });
         return;
       }
-      run();
+      go();
     },
     [],
   );
@@ -493,25 +582,45 @@ export function App() {
     guardLeave(apply, { kind: "openResolver", slug, rel });
   }, [guardLeave]);
 
+  // `begin` sets state directly: going through `guardLeave` would cancel the
+  // fetch it starts. `open` and `fallback` run only if no navigation was
+  // attempted since; the cancel their own `guardLeave` call makes comes after.
+  const conflictOpener = useMemo(
+    () =>
+      firstConflictOpener({
+        begin: (slug) => {
+          setState((current) => ({
+            ...current,
+            view: "root",
+            selectedSlug: slug,
+            selectedRel: current.selectedSlug === slug ? current.selectedRel : null,
+            resolvingRel: current.selectedSlug === slug ? current.resolvingRel : null,
+          }));
+          setOpeningSlug(slug);
+        },
+        fetch: fetchConflicts,
+        open: (slug, rel) => {
+          setOpeningSlug(null);
+          openResolver(slug, rel);
+        },
+        fallback: (slug) => {
+          setOpeningSlug(null);
+          selectRoot(slug);
+        },
+      }),
+    [openResolver, selectRoot],
+  );
+  conflictOpenerRef.current = conflictOpener;
+
+  /** Select the root and show the resolver placeholder at once, then open the first conflict. */
   const openFirstConflict = useCallback((slug: string) => {
+    if (import.meta.env.DEV) performance.mark(CONFLICT_CLICK_MARK);
     if (!isLinked(rootsRef.current, slug)) {
       selectRoot(slug);
       return;
     }
-    void (async () => {
-      try {
-        const views = await fetchConflicts(slug).catch((): ConflictView[] => []);
-        const first = uniqueConflictRels(views)[0];
-        if (!first) {
-          selectRoot(slug);
-          return;
-        }
-        openResolver(slug, first);
-      } catch {
-        selectRoot(slug);
-      }
-    })();
-  }, [openResolver, selectRoot]);
+    guardLeave(() => void conflictOpener.start(slug), { kind: "selectRoot", slug });
+  }, [conflictOpener, guardLeave, selectRoot]);
 
   const closeResolver = useCallback(() => {
     guardLeave(() =>
@@ -561,6 +670,26 @@ export function App() {
       })),
     );
   }, [guardLeave]);
+
+  // The tray's "N conflicts…" and "Sync stopped in N projects…" rows. A
+  // window the tray built takes the view once, after its roots loaded.
+  const openTrayView = useCallback((view: OpenView) => {
+    if (view.kind === "errors") showErrors();
+    else openFirstConflict(view.slug);
+  }, [openFirstConflict, showErrors]);
+
+  useEffect(() => {
+    if (!ready) return;
+    void takeOpenView()
+      .then((view) => {
+        if (view) openTrayView(view);
+      })
+      .catch(() => {});
+    const unlisten = listenOpenView(openTrayView);
+    return () => {
+      void unlisten.then((stop) => stop());
+    };
+  }, [ready, openTrayView]);
 
   const showTrash = useCallback(() => {
     guardLeave(() =>
@@ -826,6 +955,7 @@ export function App() {
                         onboardingPending={onboardingPending}
                         importAgents={importAgentsAfterOnboarding}
                         onOnboardingFinished={finishOnboardingFlow}
+                        openingSlug={openingSlug}
                       />
                     )
                   }

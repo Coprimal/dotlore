@@ -42,7 +42,7 @@ use crate::repo;
 use crate::trash::{self, TrashProject};
 
 use crate::login_item;
-use crate::state::{load_cfg, AppState, RootRow, Session, StatusPayload};
+use crate::state::{load_cfg, AppState, OpenView, RootRow, Session, StatusPayload};
 use crate::tray::one_line;
 use crate::updater;
 
@@ -1743,6 +1743,16 @@ pub fn take_open_settings(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 pub fn take_open_unlock(state: State<'_, AppState>) -> bool {
     state.open_unlock.swap(false, Ordering::SeqCst)
+}
+
+/// The view, once, after a tray status row built the window.
+#[tauri::command]
+pub fn take_open_view(state: State<'_, AppState>) -> Option<OpenView> {
+    state
+        .open_view
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
 }
 
 /// The version the last update check found, if any.

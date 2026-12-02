@@ -352,3 +352,23 @@ export function onUnlockRequest(listener: () => void): () => void {
 export function listenOpenUnlock(handler: () => void): Promise<UnlistenFn> {
   return on("dotlore://open-unlock", () => handler(), { catchUp: true });
 }
+
+/** Mirrors `state::OpenView`: what a tray status row asks the window for. */
+export type OpenView = { kind: "conflict"; slug: string } | { kind: "errors" };
+
+/**
+ * The view, once, when a tray status row built this window. Kept out of
+ * `@/lib/ipc` for the same reason as `takeOpenUnlock`.
+ */
+export function takeOpenView(): Promise<OpenView | null> {
+  // The tour (demo mode) answers null; the real view is not consumed.
+  return call("take_open_view");
+}
+
+/**
+ * `dotlore://open-view`, from the tray's "N conflicts…" and "Sync stopped
+ * in N projects…" rows. A click during the tour is held until it ends.
+ */
+export function listenOpenView(handler: (view: OpenView) => void): Promise<UnlistenFn> {
+  return on<OpenView>("dotlore://open-view", handler, { catchUp: true });
+}

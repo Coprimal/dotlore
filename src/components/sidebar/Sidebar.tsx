@@ -40,6 +40,7 @@ import {
 } from "@/lib/ipc";
 import { pickLocalPath } from "@/lib/pick";
 import { compareRoots } from "@/lib/order";
+import { visibleSyncError } from "@/lib/errors";
 import { conflictCount, conflictTotal, errorTotal, useRoots } from "@/lib/roots";
 import { matchesRootQuery, useSidebarQuery } from "@/lib/sidebar-query";
 import { defaultSlug } from "@/lib/slug";
@@ -265,10 +266,15 @@ export function Sidebar() {
     loadingRoots,
     commandErrors,
     trackedBySlug,
+    providerDir,
+    error,
   } = useRoots();
   const { query, setQuery } = useSidebarQuery();
   const conflicts = conflictTotal(roots);
-  const errors = errorTotal(roots, commandErrors);
+  // The global sync error is one more item in the Errors view.
+  const errors =
+    errorTotal(roots, commandErrors) + (visibleSyncError(providerDir, error) === null ? 0 : 1);
+  const held = roots.reduce((n, row) => n + (row.linked ? (row.held ?? 0) : 0), 0);
   const [refreshingAgents, setRefreshingAgents] = useState(false);
   const refreshing = refreshingAgents || loadingRoots;
   const [collapsed, setCollapsed] = useState<string[]>(() =>
@@ -573,6 +579,8 @@ export function Sidebar() {
         <SidebarItem
           label="Sensitive"
           selected={view === "sensitive"}
+          count={held}
+          countLabel={`${held} ${held === 1 ? "change" : "changes"} waiting for unlock`}
           leading={
             <KeyRound aria-hidden className="size-4 shrink-0 text-muted-foreground" />
           }

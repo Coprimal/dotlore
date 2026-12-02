@@ -57,12 +57,17 @@ function row(slug: string, status: RootRow["status"], linked = true): RootRow {
   return { slug, path: `/p/${slug}`, name: slug, is_agent: false, linked, status };
 }
 
-function render(roots: RootRow[], commandErrors: ErrorLogEntry[] = []): string {
+function render(
+  roots: RootRow[],
+  commandErrors: ErrorLogEntry[] = [],
+  error: string | null = null,
+): string {
   clicks.clear();
   const value: RootsContextValue = {
     ...emptyRootsState,
     providerDir: "/cloud",
     roots,
+    error,
     selectRoot: () => {},
     selectFile: () => {},
     openResolver: () => {},
@@ -172,6 +177,15 @@ describe("errors panel", () => {
     expect(html).toContain(">Projects<");
     expect(html).toContain("Recent errors");
     expect(html.indexOf(">Projects<")).toBeLessThan(html.indexOf("Recent errors"));
+  });
+
+  it("lists the global sync error with its raw text in a disclosure", () => {
+    const raw = "provider folder /cloud is missing";
+    const html = render([], [], raw);
+    expect(html).toContain("Cloud folder not found");
+    expect(html).toContain("<details");
+    expect(html).toContain(raw);
+    expect(html).not.toContain("No errors.");
   });
 
   it("says No errors. when both are empty", () => {

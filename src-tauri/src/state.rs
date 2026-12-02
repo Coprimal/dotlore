@@ -132,6 +132,17 @@ pub struct SessionPayload {
     pub notice: Option<String>,
 }
 
+/// A view the tray's status rows ask the window for, carried by
+/// `dotlore://open-view` and taken once by a page the tray built.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum OpenView {
+    /// The first conflict of this root.
+    Conflict { slug: String },
+    /// The Errors view.
+    Errors,
+}
+
 /// How often the session checks its idle lock and the shared handle.
 const SESSION_TICK: Duration = Duration::from_secs(15);
 
@@ -328,6 +339,9 @@ pub struct AppState {
     /// The tray's "Unlock…" row built the window; its page opens the
     /// unlock dialog on mount (same reason as `open_settings`).
     pub open_unlock: AtomicBool,
+    /// A tray status row ("N conflicts…", "Sync stopped in N projects…")
+    /// built the window; its page opens this view on mount (same reason).
+    pub open_view: Mutex<Option<OpenView>>,
     /// Published files the provider confirmed uploaded, keyed by path, inode
     /// and length. Bundles are immutable, so a confirmed key stays true; a
     /// re-created file has a new inode and is asked again. In an `Arc` so a
@@ -355,6 +369,7 @@ impl AppState {
             snapshots: Mutex::new(HashMap::new()),
             open_settings: AtomicBool::new(false),
             open_unlock: AtomicBool::new(false),
+            open_view: Mutex::new(None),
             uploaded: Arc::new(Mutex::new(HashSet::new())),
             status_gate: Arc::new(StatusGate::default()),
         }
@@ -644,6 +659,12 @@ mod tests {
         assert!(
             gate.admit(&payload(RootStatus::Pending)),
             "a changed payload goes out"
+        );
+        let mut held = payload(RootStatus::Pending);
+        held.roots[0].held = 1;
+        assert!(
+            gate.admit(&held),
+            "a changed held count goes out (the tray's held row reads it)"
         );
         gate.forget();
         assert!(

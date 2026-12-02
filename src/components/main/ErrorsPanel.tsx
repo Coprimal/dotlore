@@ -12,6 +12,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { friendlyError, visibleSyncError } from "@/lib/errors";
 import {
   BLOCKED,
   clearErrors,
@@ -197,6 +198,34 @@ function ErrorItem({ row }: { row: RootRow }) {
   );
 }
 
+/** The last sync cycle's failure: plain copy, with the engine's words one click away. */
+function SyncErrorItem({ raw }: { raw: string }) {
+  const { title, detail } = friendlyError(raw);
+  return (
+    <li className="flex flex-col gap-2 rounded-2xl bg-card px-4 py-3.5 ring-1 ring-foreground/20 dark:ring-foreground/10">
+      <span className="flex min-w-0 items-center gap-2">
+        <span aria-hidden className="size-2.5 shrink-0 rounded-full bg-status-error" />
+        <span className="min-w-0 font-medium break-words text-foreground">{title}</span>
+      </span>
+      <details className="text-sm text-muted-foreground">
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <summary aria-label="Details" className="w-fit cursor-default select-none" />
+            }
+          >
+            Details
+          </TooltipTrigger>
+          <TooltipContent>Details</TooltipContent>
+        </Tooltip>
+        <p className="mt-2 rounded-lg bg-muted px-3 py-2 font-path text-xs break-words whitespace-pre-wrap text-foreground select-text">
+          {detail}
+        </p>
+      </details>
+    </li>
+  );
+}
+
 function CommandErrorItem({ entry }: { entry: ErrorLogEntry }) {
   return (
     <li className="flex items-start gap-3 rounded-2xl bg-card px-4 py-3.5 ring-1 ring-foreground/20 dark:ring-foreground/10">
@@ -225,10 +254,11 @@ function CommandErrorItem({ entry }: { entry: ErrorLogEntry }) {
 }
 
 export function ErrorsPanel() {
-  const { roots, commandErrors } = useRoots();
+  const { roots, commandErrors, providerDir, error } = useRoots();
   const rows = roots.filter(hasError).sort(compareRoots);
+  const syncError = visibleSyncError(providerDir, error);
 
-  if (rows.length === 0 && commandErrors.length === 0) {
+  if (syncError === null && rows.length === 0 && commandErrors.length === 0) {
     return (
       <div className="flex h-full items-center justify-center px-6">
         <p className="text-center text-muted-foreground">No errors.</p>
@@ -239,6 +269,14 @@ export function ErrorsPanel() {
   return (
     <ScrollArea className="h-full">
       <div className="flex flex-col gap-6 p-6">
+        {syncError !== null && (
+          <section className="flex flex-col gap-3">
+            <h2 className="text-label text-muted-foreground">Sync</h2>
+            <ul className="flex flex-col gap-3">
+              <SyncErrorItem raw={syncError} />
+            </ul>
+          </section>
+        )}
         {rows.length > 0 && (
           <section className="flex flex-col gap-3">
             <h2 className="text-label text-muted-foreground">Projects</h2>

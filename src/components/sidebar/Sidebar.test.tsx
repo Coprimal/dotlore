@@ -148,6 +148,19 @@ describe("Sidebar Errors row", () => {
     expect(html).toMatch(/>Errors<[\s\S]*?>2</);
     expect(html.indexOf(">Starred<")).toBeLessThan(html.indexOf(">Errors<"));
   });
+
+  it("shows for a global sync error alone, but not the first-run one", () => {
+    const { html } = renderSidebar({
+      providerDir: "/cloud",
+      error: "provider folder /cloud is missing",
+    });
+    expect(html).toMatch(/>Errors<[\s\S]*?>1</);
+    const firstRun = renderSidebar({
+      providerDir: null,
+      error: "no sync runtime is running — pick a provider folder first",
+    });
+    expect(firstRun.html).not.toContain(">Errors<");
+  });
 });
 
 describe("Sidebar Trash row", () => {

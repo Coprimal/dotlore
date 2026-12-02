@@ -47,6 +47,8 @@ type SidebarItemProps = {
   conflictCount?: number;
   /** A plain count badge, for nav rows. */
   count?: number;
+  /** Tooltip and accessible name for the count badge. */
+  countLabel?: string;
   starred?: boolean;
   linked?: boolean;
   /** A link to a local folder is in progress for this row. */
@@ -80,6 +82,7 @@ export function SidebarItem({
   leading,
   conflictCount = 0,
   count = 0,
+  countLabel,
   starred = false,
   linked,
   linking = false,
@@ -145,11 +148,23 @@ export function SidebarItem({
           </Badge>
         </button>
       )}
-      {count > 0 && (
-        <Badge variant="secondary" className="h-5 min-w-5 shrink-0 px-1.5 text-xs tabular-nums">
-          {count}
-        </Badge>
-      )}
+      {count > 0 &&
+        (countLabel ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={<span role="img" className="inline-flex shrink-0" aria-label={countLabel} />}
+            >
+              <Badge variant="secondary" className="h-5 min-w-5 px-1.5 text-xs tabular-nums">
+                {count}
+              </Badge>
+            </TooltipTrigger>
+            <TooltipContent>{countLabel}</TooltipContent>
+          </Tooltip>
+        ) : (
+          <Badge variant="secondary" className="h-5 min-w-5 shrink-0 px-1.5 text-xs tabular-nums">
+            {count}
+          </Badge>
+        ))}
       {onToggleStar && (
         <HoverOnly visible={starred}>
           <RowAction
