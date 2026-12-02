@@ -1,7 +1,10 @@
 import { Lock } from "lucide-react";
 import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 
-import { WipeCloudDataAlert } from "@/components/settings/WipeCloudDataAlert";
+import {
+  PasswordInput,
+  WipeCloudDataAlert,
+} from "@/components/settings/WipeCloudDataAlert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -11,7 +14,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import {
   Tooltip,
   TooltipContent,
@@ -142,9 +144,8 @@ export function UnlockDialog({
               <label htmlFor="unlock-password" className="text-xs">
                 Password
               </label>
-              <Input
+              <PasswordInput
                 id="unlock-password"
-                type="password"
                 autoComplete="current-password"
                 autoFocus
                 value={password}

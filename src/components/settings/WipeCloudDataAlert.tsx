@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { Eye, EyeOff } from "lucide-react";
+import { useEffect, useState, type ComponentProps } from "react";
 
 import {
   AlertDialog,
@@ -10,7 +11,13 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import {
   BLOCKED,
   encryptionStatus,
@@ -371,6 +378,44 @@ export function WipeCloudDataAlert({
   );
 }
 
+/** A password input with an eye button that shows the typed text. */
+export function PasswordInput({
+  disabled,
+  ...props
+}: Omit<ComponentProps<typeof Input>, "type">) {
+  const [shown, setShown] = useState(false);
+  const label = shown ? "Hide password" : "Show password";
+  return (
+    <div className="relative">
+      <Input
+        type={shown ? "text" : "password"}
+        disabled={disabled}
+        className="pr-9"
+        {...props}
+      />
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={label}
+              aria-pressed={shown}
+              disabled={disabled}
+              className="absolute top-0.5 right-0.5 text-muted-foreground"
+              onClick={() => setShown((current) => !current)}
+            />
+          }
+        >
+          {shown ? <EyeOff /> : <Eye />}
+        </TooltipTrigger>
+        <TooltipContent>{label}</TooltipContent>
+      </Tooltip>
+    </div>
+  );
+}
+
 /**
  * New password, confirm, the forgotten-password fact and the required
  * "I understand…" box (README design rule 12). Shared with Change password.
@@ -394,9 +439,8 @@ export function PasswordFields({
       <label htmlFor={`${idPrefix}-password`} className="text-xs">
         {label}
       </label>
-      <Input
+      <PasswordInput
         id={`${idPrefix}-password`}
-        type="password"
         autoComplete="new-password"
         minLength={MIN_PASSWORD_CHARS}
         placeholder={hint}
@@ -409,9 +453,8 @@ export function PasswordFields({
       <label htmlFor={`${idPrefix}-confirm`} className="text-xs">
         Confirm password
       </label>
-      <Input
+      <PasswordInput
         id={`${idPrefix}-confirm`}
-        type="password"
         autoComplete="new-password"
         minLength={MIN_PASSWORD_CHARS}
         placeholder="Type it again"

@@ -10,6 +10,7 @@ import {
 import {
   passwordGate,
   PasswordFields,
+  PasswordInput,
   WipeCloudDataAlert,
   type PasswordForm,
 } from "@/components/settings/WipeCloudDataAlert";
@@ -486,9 +487,8 @@ function ChangePasswordDialog({
           <label htmlFor="change-old" className="text-xs">
             Current password
           </label>
-          <Input
+          <PasswordInput
             id="change-old"
-            type="password"
             autoComplete="current-password"
             value={old}
             disabled={saving}
