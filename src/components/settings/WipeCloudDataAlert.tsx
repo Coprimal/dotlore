@@ -30,7 +30,7 @@ import {
 export const MIN_PASSWORD_CHARS = 10;
 
 export const FORGOT_PASSWORD_COPY =
-  "If you forget this password, the only fix is to wipe the cloud copy and sync again from your Macs. Files on your Macs are never lost.";
+  "If you forget this password, the only fix is to wipe the cloud copy and sync again from your Macs. Files on your Macs are not touched by a wipe.";
 
 export const UNDERSTAND_LABEL =
   "I understand that a forgotten password means wiping and syncing again";
@@ -322,8 +322,9 @@ export function WipeCloudDataAlert({
                 </li>
                 <li>
                   Anyone who can write to your cloud folder could turn
-                  encryption off or change the key. Dotlore then shows a notice
-                  naming the Mac that did it.
+                  encryption off or change the key. Your other Macs then show
+                  a notice naming the Mac the change claims to come from, but
+                  the Mac it names may show none.
                 </li>
               </ul>
               {outdated.length > 0 && (

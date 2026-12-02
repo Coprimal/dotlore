@@ -150,6 +150,9 @@ export function EncryptionUpgradePrompt({
    * choice re-pins it, whichever `evaluate` that is.
    */
   const repinRef = useRef(false);
+  // The info dialog focuses itself, not "Later": a focused button opens its
+  // tooltip at once.
+  const infoRef = useRef<HTMLDivElement>(null);
   /** Bumped when a task ends, since a track may have added a Secret file. */
   const taskSeqRef = useRef(0);
   const revKey = `${providerDir ?? ""}\n${roots
@@ -367,7 +370,7 @@ export function EncryptionUpgradePrompt({
           if (!open) dismissInfo();
         }}
       >
-        <DialogContent showCloseButton={false}>
+        <DialogContent ref={infoRef} initialFocus={infoRef} showCloseButton={false}>
           <DialogHeader>
             <DialogTitle>Sensitive files are encrypted</DialogTitle>
             <DialogDescription>

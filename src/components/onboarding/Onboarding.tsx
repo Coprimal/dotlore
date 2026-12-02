@@ -497,7 +497,8 @@ function EncryptionStep({
         <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
           <p>
             If you forgot the password, the only fix is to wipe the cloud copy
-            and sync again from your Macs. Files on your Macs are never lost.
+            and sync again from your Macs. Files on your Macs are not touched by
+            a wipe.
           </p>
           <TipButton
             label="Forgot password?"

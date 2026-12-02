@@ -332,14 +332,15 @@ export function TourOverlay({ onEnd, steps = TOUR_STEPS }: TourOverlayProps) {
     );
   });
 
-  // Focus moves into the card, and back to Next when its button went away
-  // or was disabled (Back on the first step); Enter on Back stays on Back.
+  // Focus moves into the card itself (not onto a button, whose tooltip would
+  // open on focus), and back to the card when the focused button went away or
+  // was disabled (Back on the first step); Enter on Back stays on Back.
   useEffect(() => {
     if (!mounted) return;
     const active = document.activeElement;
     const inCard = active instanceof HTMLElement && cardRef.current?.contains(active);
     const disabled = active instanceof HTMLButtonElement && active.disabled;
-    if (!inCard || disabled) nextRef.current?.focus();
+    if (!inCard || disabled) cardRef.current?.focus();
   }, [mounted, index]);
 
   const go = useCallback(
@@ -396,6 +397,7 @@ export function TourOverlay({ onEnd, steps = TOUR_STEPS }: TourOverlayProps) {
         ref={cardRef}
         role="dialog"
         aria-modal="true"
+        tabIndex={-1}
         aria-labelledby={titleId}
         aria-describedby={textId}
         className={cn(
@@ -426,7 +428,7 @@ export function TourOverlay({ onEnd, steps = TOUR_STEPS }: TourOverlayProps) {
             tabIndex={0}
             role="region"
             aria-label="Icons and marks"
-            className="min-h-0 flex-1 overflow-y-auto rounded-2xl pr-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+            className="min-h-0 flex-1 overflow-y-auto rounded-2xl p-2 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
           >
             <IconLegend />
           </div>

@@ -86,7 +86,7 @@ describe("EncryptionChoice", () => {
     // One checked radio, and the warning only Encrypt shows.
     expect(html.match(CHECKED)).toHaveLength(1);
     expect(html).toContain(
-      "If you forget this password, the only fix is to wipe the cloud copy and sync again from your Macs. Files on your Macs are never lost.",
+      "If you forget this password, the only fix is to wipe the cloud copy and sync again from your Macs. Files on your Macs are not touched by a wipe.",
     );
   });
 });
