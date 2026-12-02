@@ -196,6 +196,13 @@
               stay beside it as a sibling file.
             </li>
             <li>
+              Sensitive files are
+              <a href="#encrypting-sensitive-files">encrypted in the cloud</a>
+              with one password, recommended by default. The copies on your
+              Macs stay readable for your AI tools, and a "Sensitive" page
+              lists them for every project.
+            </li>
+            <li>
               Desktop app, menu bar status item, and a CLI
               (<code>add</code>, <code>sync</code>, <code>status</code>,
               <code>daemon</code>).
@@ -261,13 +268,159 @@
           </ol>
         </section>
 
+        <section id="encrypting-sensitive-files">
+          <h2>Encrypting sensitive files</h2>
+          <p class="section-lead">
+            Files that match your sensitive patterns can be encrypted in the
+            cloud folder with one password.
+          </p>
+          <ol class="steps">
+            <li>
+              <h3>On by default, one password</h3>
+              <ul>
+                <li>
+                  Dotlore asks once per cloud folder: during the first-run
+                  setup, or right after updating if you already sync sensitive
+                  files. "Encrypt sensitive files" is the recommended answer.
+                </li>
+                <li>
+                  The other answer ("Keep unencrypted" in that prompt, "Don't
+                  encrypt" in Settings → Encryption) keeps the cloud copy
+                  readable, as before.
+                </li>
+                <li>
+                  Change it any time in Settings → Encryption; changing it
+                  rebuilds the cloud copy of every project. Files on your Macs are not touched.
+                </li>
+              </ul>
+            </li>
+            <li>
+              <h3>Locked before it leaves your Mac</h3>
+              <pre class="tree">This Mac                cloud folder                             Other Mac
+plain file ──encrypt──► encrypted copy ──unlock with password──► plain file</pre>
+              <ul>
+                <li>
+                  A file that matches your sensitive patterns is encrypted
+                  before it goes into the cloud folder.
+                </li>
+                <li>
+                  Any of your Macs can encrypt without the password; only the
+                  password can decrypt.
+                </li>
+              </ul>
+            </li>
+            <li>
+              <h3>Your files on disk stay readable</h3>
+              <ul>
+                <li>
+                  Only the cloud copy is encrypted, so AI tools and editors read
+                  the files as before.
+                </li>
+              </ul>
+            </li>
+            <li>
+              <h3>Unlock to receive</h3>
+              <ul>
+                <li>
+                  To bring a sensitive change from another Mac into your files,
+                  or to view one in Dotlore, unlock Dotlore with the password.
+                </li>
+                <li>
+                  While it is locked, only those files wait ("Waiting for
+                  unlock"); everything else keeps syncing.
+                </li>
+                <li>
+                  You choose when it locks again in Settings → Encryption:
+                  "Until app quits", "On screen lock or sleep" or "After N
+                  minutes idle" ("Lock now" locks at once).
+                </li>
+              </ul>
+            </li>
+            <li>
+              <h3>Forget the password = wipe and sync again</h3>
+              <ul>
+                <li>
+                  <strong>There is no password recovery, and Dotlore cannot
+                  decrypt the cloud copy without the password.</strong>
+                </li>
+                <li>
+                  <strong>The only fix is to wipe the cloud copy and sync again
+                  from your Macs with a new password.</strong>
+                </li>
+                <li>
+                  Files on your Macs are not touched by a wipe; any copy that
+                  differs between Macs comes back as a conflict file.
+                </li>
+              </ul>
+            </li>
+          </ol>
+
+          <div class="accordion">
+            <details id="encryption-limits" name="encryption">
+              <summary>
+                Limits
+                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </summary>
+              <div class="accordion-body">
+                <ul>
+                  <li>
+                    Only content is encrypted: file names, sizes and change
+                    times stay visible to your cloud provider.
+                  </li>
+                  <li>
+                    A Mac still on Dotlore 0.9.9 or older keeps uploading
+                    sensitive files unencrypted until it is updated.
+                  </li>
+                  <li>
+                    A Mac on Dotlore 0.9.10 stops syncing the cloud folder once
+                    encryption is on, until it is updated.
+                  </li>
+                  <li>
+                    A pattern you mark sensitive later leaves its older,
+                    unencrypted history in the cloud until the next wipe.
+                  </li>
+                  <li>
+                    After "Change password…", the old password keeps working on
+                    the cloud copy until the next wipe.
+                  </li>
+                  <li>No password recovery (see above).</li>
+                  <li>
+                    The password-locked key is stored in your cloud folder, so a
+                    weak password can be guessed offline: use a long, unique
+                    password.
+                  </li>
+                  <li>
+                    Encryption covers the cloud copy only: everything Dotlore
+                    keeps on your Macs (your files, older local history, and
+                    trash copies except those deleted while Dotlore was locked)
+                    is readable by anyone who can use that Mac.
+                  </li>
+                  <li>
+                    Anyone who can write to your cloud folder could turn
+                    encryption off or change the key. Your other Macs then show
+                    a notice naming the Mac the change claims to come from, but
+                    the Mac it names may show none, and with a single Mac you
+                    may not be told at all.
+                  </li>
+                  <li>
+                    Encryption does not detect older data being put back by
+                    someone who can write to the cloud folder.
+                  </li>
+                </ul>
+              </div>
+            </details>
+          </div>
+        </section>
+
         <section>
           <h2>Sync rules</h2>
           <p class="section-lead">
             What Dotlore syncs, when, and what happens when Macs disagree.
           </p>
           <div class="accordion">
-            <details name="rules">
+            <details id="what-gets-synced" name="rules">
               <summary>
                 What gets synced
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -299,7 +452,7 @@
               </div>
             </details>
 
-            <details name="rules">
+            <details id="when-a-sync-runs" name="rules">
               <summary>
                 When a sync runs
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -322,7 +475,7 @@
               </div>
             </details>
 
-            <details name="rules">
+            <details id="conflicts" name="rules">
               <summary>
                 Editing the same file on two Macs
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -342,7 +495,7 @@
               </div>
             </details>
 
-            <details name="rules">
+            <details id="deleting-a-file" name="rules">
               <summary>
                 Deleting a file
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -366,13 +519,17 @@
                   <li>
                     A delete counts from when Dotlore sees it. A file deleted while
                     Dotlore is not running counts from the next launch, so keep the
-                    login item on.
+                    login item on and keep your Macs' clocks set automatically.
+                  </li>
+                  <li>
+                    Update Dotlore on every Mac before relying on this: an older
+                    version can still let an older delete win.
                   </li>
                 </ul>
               </div>
             </details>
 
-            <details name="rules">
+            <details id="trash-and-history" name="rules">
               <summary>
                 Trash and history
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -383,22 +540,36 @@
                 <ul>
                   <li>
                     Before a sync deletes or overwrites a file, the old version
-                    goes to a local trash. Files you delete yourself go there too.
+                    goes to a local trash. Files you delete yourself go there too,
+                    as they were at the last sync (later edits are not kept).
                   </li>
                   <li>
-                    The trash is never synced, and is capped at 500 MB by default:
-                    past the cap, the oldest syncs go first.
+                    It lives at
+                    <code>~/Library/Application Support/dotlore/trash/&lt;slug&gt;/&lt;YYYY-MM-DD&gt;/&lt;HHMMSS&gt;/&lt;path&gt;</code>.
+                    Open "Trash" in the sidebar to preview, compare, and restore a
+                    file, a folder, or a whole sync.
+                  </li>
+                  <li>
+                    The trash is never synced, and is capped at 500 MB by default
+                    (Settings → Sync → "Trash size limit"): past the cap, the
+                    oldest syncs go first.
                   </li>
                   <li>
                     Every project also keeps its synced versions on this Mac.
                     Right-click a file → "History…" to bring back an earlier
                     version, or "More" → "Deleted files…" for a file that is gone.
                   </li>
+                  <li>
+                    That history is local to this Mac. It is lost by "Wipe cloud
+                    data", by recovering a project, and when a project is removed
+                    and then added or linked again (its staging repo is archived to
+                    recovery).
+                  </li>
                 </ul>
               </div>
             </details>
 
-            <details name="rules">
+            <details id="ignore-lists" name="rules">
               <summary>
                 Ignore lists
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -422,6 +593,10 @@
                     ignores, for one project only.
                   </li>
                   <li>
+                    Update Dotlore on every Mac before using a project ignore
+                    list: older versions ignore the project list or its <code>!</code> lines.
+                  </li>
+                  <li>
                     Ignoring a tracked file stops syncing it. The file stays on
                     disk.
                   </li>
@@ -429,7 +604,7 @@
               </div>
             </details>
 
-            <details name="rules">
+            <details id="sensitive-files" name="rules">
               <summary>
                 Sensitive files
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -451,13 +626,19 @@
                   <li>
                     A <code>!</code> line never re-includes a sensitive file.
                     <code>.credentials.json</code>, <code>auth.json</code> and
-                    <code>.claude.json</code> are always left out.
+                    <code>.claude.json</code> (and its copies under
+                    <code>backups/</code>) are always left out.
+                  </li>
+                  <li>
+                    With encryption on, their content is encrypted in the cloud
+                    folder: see
+                    <a href="#encrypting-sensitive-files">Encrypting sensitive files</a>.
                   </li>
                 </ul>
               </div>
             </details>
 
-            <details name="rules">
+            <details id="size-limits" name="rules">
               <summary>
                 Size limits and symlinks
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -478,7 +659,7 @@
               </div>
             </details>
 
-            <details name="rules">
+            <details id="cloud-folder" name="rules">
               <summary>
                 What happens in the cloud folder
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
@@ -493,11 +674,38 @@
                   </li>
                   <li>
                     Settings (patterns, ignore defaults, sensitive patterns, size
-                    limits) sync as small snapshots, so a new Mac picks them up.
+                    limits) sync as small write-once snapshots under
+                    <code>&lt;cloud&gt;/dotlore/_settings/</code>, so a new Mac
+                    picks them up.
                   </li>
                   <li>
                     The one exception is Settings → "Wipe cloud data", which asks
                     first and removes the whole <code>dotlore</code> folder.
+                  </li>
+                  <li>
+                    After a wipe, everything starts over in a new folder
+                    <code>&lt;cloud&gt;/dotlore/e-&lt;id&gt;/</code> (settings in
+                    <code>e-&lt;id&gt;/_settings/</code>), one per wipe, so a Mac
+                    that missed the wipe never brings the old data back: it joins
+                    the new folder instead. Update Dotlore on every Mac first:
+                    versions 0.9.9 and older never see the new folder and keep
+                    writing the old layout.
+                  </li>
+                  <li>
+                    Any folder a cloud app syncs to every Mac works; Dotlore never
+                    talks to the cloud service itself. iCloud Drive and every
+                    account under <code>~/Library/CloudStorage</code> (Google
+                    Drive, Dropbox, OneDrive, Box, Proton Drive, …) are listed
+                    automatically. Pick any other folder with "Other…", e.g. a
+                    MEGA sync folder or a legacy <code>~/Dropbox</code>.
+                  </li>
+                  <li>
+                    The folder must support hard links: FUSE-style drives such as
+                    pCloud Drive may refuse to publish, and Dotlore shows the error.
+                  </li>
+                  <li>
+                    The footer's "Synced to cloud" is iCloud-only; other folders
+                    show "Synced".
                   </li>
                 </ul>
               </div>

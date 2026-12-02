@@ -35,6 +35,8 @@ brew install --cask coprimal/tap/dotlore
 - **Immutable bundles** — each Mac publishes its own git bundle; nothing in the cloud is rewritten.
 - **Conflicts without markers** — the newer commit wins; the other version is kept as a sibling file.
 - **Desktop + menu bar** — a three-column window and a compact status item.
+- **Sensitive page** — a sidebar page with all sensitive files of every project in one tree, [encrypted in the cloud](#-encrypting-sensitive-files) by default.
+- **Guided first run** — a short tour of the window and its icons; replay it from Settings → General → "Show the tour again".
 
 ## 🔄 How it works
 
@@ -46,47 +48,51 @@ Each project gets a private staging git repo under `~/Library/Application Suppor
 
 Other Macs fetch and merge those bundles with the system `git`. On overlapping edits the newer commit wins, and the other version is kept as `<stem>.conflict-<device>-<blob>.<ext>`, so nothing is lost.
 
-After "Wipe cloud data", the layout above starts over in a new folder `<cloud>/dotlore/e-<id>/`, one per wipe, so a Mac that missed the wipe never brings the old data back: it joins the new folder instead. Update Dotlore on every Mac first: versions 0.9.9 and older never see the new folder and keep writing the old layout.
+### 📏 Sync rules
 
-When one Mac deletes a file and another restores it, the later of the two wins, and a tie keeps the file. Edits always beat deletes. A delete counts from when Dotlore sees it: a file deleted while Dotlore is not running counts from the next launch, so keep Dotlore running (login item on) and keep your Macs' clocks set automatically. Update Dotlore on every Mac before relying on this: an older version can still let an older delete win.
+- **Conflicts** — edits to different lines merge; on the same lines the newer commit wins and no markers are written. [More](https://dotlore.coprimal.dev/#conflicts)
+- **Deletes** — an edit beats a delete; delete versus restore: the later wins, a tie keeps the file; a delete counts from when Dotlore sees it, so keep it running. [More](https://dotlore.coprimal.dev/#deleting-a-file)
+- **Trash and history** — overwritten and deleted files go to a local trash (500 MB cap by default); each project keeps a local history of its versions. [More](https://dotlore.coprimal.dev/#trash-and-history)
+- **Ignore lists** — a global never-list, plus a per-project list whose `!` lines re-include a path. [More](https://dotlore.coprimal.dev/#ignore-lists)
+- **Sensitive files** — names that often hold secrets need confirmation and are never re-included by `!`. [More](https://dotlore.coprimal.dev/#sensitive-files)
+- **Size limits** — files over 50 MB are skipped; symlinks are never followed. [More](https://dotlore.coprimal.dev/#size-limits)
+- **Cloud folder** — any folder a cloud app syncs that supports hard links; settings sync as snapshots, and "Wipe cloud data" starts over in a new folder. [More](https://dotlore.coprimal.dev/#cloud-folder)
 
-Global settings (seed patterns, ignore defaults, sensitive patterns, size limits) sync as small write-once snapshots under `<cloud>/dotlore/_settings/` (`<cloud>/dotlore/e-<id>/_settings/` after a wipe), so a new Mac picks them up automatically.
+## 🔐 Encrypting sensitive files
 
-Each project can also have its own ignore list (project menu → "Ignore list…"). It adds ignores on top of the global never-list and syncs with the project. A `!` line re-includes a path the never-list ignores, but sensitive files (Settings → sensitive patterns, plus `.credentials.json`, `auth.json`, `.claude.json` and its copies under `backups/`) are never re-included. Update Dotlore on every Mac before using it: older versions ignore the project list or its `!` lines.
-
-### 🗑️ Trash
-
-Before a sync deletes or overwrites a file, Dotlore keeps the old version in a local trash that is never synced. Files you delete yourself on this Mac are kept there too, as they were at the last sync (later edits are not kept):
+Files that match your sensitive patterns can be encrypted in the cloud folder with one password:
 
 ```
-~/Library/Application Support/dotlore/trash/<slug>/<YYYY-MM-DD>/<HHMMSS>/<path>
+This Mac                cloud folder                             Other Mac
+plain file ──encrypt──► encrypted copy ──unlock with password──► plain file
 ```
 
-Open "Trash" in the sidebar to preview, compare, and restore a file, a folder, or a whole sync. The trash is capped at 500 MB by default (Settings → Sync → "Trash size limit"); past the cap, the oldest syncs are removed first.
+1. **On by default, one password.** Dotlore asks once per cloud folder — during the first-run setup, or right after updating if you already sync sensitive files — and "Encrypt sensitive files" is the recommended answer. The other answer ("Keep unencrypted" in that prompt, "Don't encrypt" in Settings → Encryption) keeps the cloud copy readable, as before. Change it any time there; changing it rebuilds the cloud copy of every project. Files on your Macs are not touched.
+2. **Locked before it leaves your Mac.** A file that matches your sensitive patterns is encrypted before it goes into the cloud folder. Any of your Macs can encrypt without the password; only the password can decrypt.
+3. **Your files on disk stay readable.** Only the cloud copy is encrypted, so AI tools and editors read the files as before.
+4. **Unlock to receive.** To bring a sensitive change from another Mac into your files, or to view one in Dotlore, unlock Dotlore with the password. While it is locked, only those files wait ("Waiting for unlock"); everything else keeps syncing. You choose when it locks again in Settings → Encryption: "Until app quits", "On screen lock or sleep" or "After N minutes idle" ("Lock now" locks at once).
 
-**Restore from history** — each project also keeps a history of its synced versions on this Mac, so you can bring back an earlier version of a file or a file that was deleted. Right-click a file and choose "History…" to see its versions, or open a project's "More" menu and choose "Deleted files…". The history is local to this Mac and is lost by "Wipe cloud data", by recovering a project, and when a project is removed and then added or linked again (its staging repo is archived to recovery).
+> [!IMPORTANT]
+> **5. Forget the password = wipe and sync again.** There is no password recovery, and Dotlore cannot decrypt the cloud copy without the password. The only fix is to wipe the cloud copy and sync again from your Macs with a new password. Files on your Macs are not touched by a wipe; any copy that differs between Macs comes back as a conflict file.
 
-### ☁️ Cloud folders
+### ⚠️ Limits
 
-Dotlore only needs a folder that a cloud app syncs to every Mac; it never talks to the cloud service itself.
-
-- **Listed automatically** — iCloud Drive, and every account mounted under `~/Library/CloudStorage` (Google Drive, Dropbox, OneDrive, Box, Proton Drive, …).
-- **Any other folder** — pick it with "Other…", e.g. a MEGA sync folder or a legacy `~/Dropbox`.
-- **Requirements** — the folder must support hard links; FUSE-style drives such as pCloud Drive may refuse to publish, and Dotlore shows the error.
-- **Upload status** — the footer's "Synced to cloud" is iCloud-only; other folders show "Synced".
-
-## 🛠️ Tech stack
-
-| Layer  | Technology                                       |
-| ------ | ------------------------------------------------ |
-| Engine | Rust in `src-tauri/`, driving the system `git`   |
-| App    | Tauri 2; React 19 + TypeScript + Vite in `src/`  |
-| UI     | Tailwind CSS v4, shadcn/ui                       |
-| Editor | CodeMirror 6 (`@codemirror/merge` for conflicts) |
+- Only content is encrypted: file names, sizes and change times stay visible to your cloud provider.
+- A Mac still on Dotlore 0.9.9 or older keeps uploading sensitive files unencrypted until it is updated.
+- A Mac on Dotlore 0.9.10 stops syncing the cloud folder once encryption is on, until it is updated.
+- A pattern you mark sensitive later leaves its older, unencrypted history in the cloud until the next wipe.
+- After "Change password…", the old password keeps working on the cloud copy until the next wipe.
+- No password recovery (see above).
+- The password-locked key is stored in your cloud folder, so a weak password can be guessed offline: use a long, unique password.
+- Encryption covers the cloud copy only: everything Dotlore keeps on your Macs (your files, older local history, and trash copies except those deleted while Dotlore was locked) is readable by anyone who can use that Mac.
+- Anyone who can write to your cloud folder could turn encryption off or change the key. Your other Macs then show a notice naming the Mac the change claims to come from, but the Mac it names may show none, and with a single Mac you may not be told at all.
+- Encryption does not detect older data being put back by someone who can write to the cloud folder.
 
 ## 🚀 Development
 
 **Prerequisites:** [Rust](https://rustup.rs/) 1.89+, [Node.js](https://nodejs.org/) 20+, [pnpm](https://pnpm.io/), `git`, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for macOS.
+
+**Stack:** a Rust engine in `src-tauri/` driving the system `git`; Tauri 2 with React 19, TypeScript and Vite in `src/`; Tailwind CSS v4 and shadcn/ui; CodeMirror 6 (`@codemirror/merge` for conflicts).
 
 ```bash
 pnpm install
@@ -100,34 +106,7 @@ pnpm format:check
 > `pnpm tauri dev` stores its state in `~/Downloads/dotlore-dev` (override with `DOTLORE_HOME`), so it can run beside an installed copy.
 > That also gives it its own device identity, so point it at a separate cloud folder — see [A dev run has its own state directory](CONTRIBUTING.md#a-dev-run-has-its-own-state-directory).
 
-### Cargo build cache
-
-Rust builds go to an external SSD, not the internal disk: dev, test, clippy, rust-analyzer and `scripts/build.sh`. On each new Mac:
-
-1. Create `~/.cargo/config.toml` with the dev profile only (no `target-dir`):
-
-   ```toml
-   [profile.dev]
-   opt-level = 1
-   split-debuginfo = "off"
-   incremental = false
-
-   [profile.dev.package."*"]
-   debug = "line-tables-only"
-   incremental = false
-   ```
-
-2. Point this repo at the SSD:
-
-   ```sh
-   cp .cargo/config.toml.example .cargo/config.toml   # gitignored; set the volume path if it differs
-   mkdir -p /Volumes/Thi2TB/cargo-target/dotlore
-   ```
-
-3. Delete any old `src-tauri/target` directory.
-4. Run `cargo install cargo-sweep`, then `pnpm sweep:cargo` from time to time.
-
-With the SSD unplugged, builds fail instead of writing to the internal disk. After you replug it, the cache is reused. Without the repo-root `.cargo/config.toml`, builds use `src-tauri/target`. Why, and troubleshooting: [CONTRIBUTING.md](CONTRIBUTING.md#cargo-build-cache).
+Rust builds go to an external SSD: on a new Mac, follow [Cargo build cache](CONTRIBUTING.md#cargo-build-cache) before the first build.
 
 ### 📦 Build
 
@@ -137,9 +116,7 @@ export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="…"
 pnpm build              # → <target>/release/bundle/{macos/Dotlore.app, dmg/*.dmg}
 ```
 
-`<target>` is `/Volumes/Thi2TB/cargo-target/dotlore` with the SSD config above, or `src-tauri/target` without it.
-
-The signing key is required because the build also produces signed updater artifacts. `pnpm tauri dev` does not need it.
+`<target>` is `/Volumes/Thi2TB/cargo-target/dotlore` with the SSD config, or `src-tauri/target` without it.
 
 To build the signed and notarized release bundle without typing any secret (they come from the Keychain), run `pnpm release --expect-version <version> --build-only`. `pnpm release --expect-version <version>` also tags and publishes the release from this Mac. Setup and runbook: [`.github/release-setup.md`](.github/release-setup.md).
 

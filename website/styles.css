@@ -380,6 +380,10 @@ section h2,
   border-top: 1px solid var(--border);
 }
 
+.steps + .accordion {
+  margin-top: 1.35rem;
+}
+
 .accordion details {
   border-bottom: 1px solid var(--border);
 }

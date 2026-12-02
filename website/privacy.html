@@ -113,6 +113,17 @@
               <code>~/Library/Application Support/dotlore/</code>.
             </li>
             <li>
+              With encryption on, the same folder keeps a copy of the
+              password-locked key. The unlocked key stays in memory only, until
+              Dotlore locks again or quits.
+            </li>
+            <li>
+              Encryption covers the cloud copy only: everything Dotlore keeps on
+              your Macs (your files, older local history, and trash copies
+              except those deleted while Dotlore was locked) is readable by
+              anyone who can use that Mac.
+            </li>
+            <li>
               Your project files stay where they are. Dotlore does not add
               anything to a project's git history.
             </li>
@@ -123,17 +134,41 @@
           <h2>What goes into your cloud folder</h2>
           <ul class="what">
             <li>
-              Git bundles of your included files, the project name, and each
-              Mac's device ID and name. Your cloud provider's app uploads them,
-              under its own privacy policy.
+              Git bundles of your included files, the project name, your synced
+              settings, and each Mac's device ID and name. Your cloud provider's
+              app uploads them, under its own privacy policy.
             </li>
             <li>
-              Dotlore does not encrypt anything. Included files are copied into
-              the bundles as they are on disk.
+              <strong>Sensitive files.</strong> With encryption on, the content
+              of files that match your sensitive patterns (such as
+              <code>*.pem</code> or <code>credentials*</code>) is encrypted
+              before it leaves your Mac. It is the recommended choice, asked
+              once per cloud folder. With "Don't encrypt" (Settings →
+              Encryption), those files go into the cloud folder readable, like
+              any other included file.
             </li>
             <li>
-              Anyone who can read that cloud folder can read the synced files,
-              so do not put secrets in the include-list.
+              With encryption on, the cloud folder also holds the key that
+              encrypts, and a copy of the key that decrypts, locked with your
+              password. Your password itself is never stored or sent anywhere,
+              and nothing leaves your own cloud folder. Because that locked key
+              is in your cloud folder, a weak password can be guessed offline:
+              use a long, unique password.
+            </li>
+            <li>
+              Only content is encrypted: file names, sizes and change times stay
+              visible to your cloud provider. Other included files are copied
+              into the bundles as they are on disk, so anyone who can read that
+              cloud folder can read them.
+            </li>
+            <li>
+              Encryption protects against reading, not against changes: anyone
+              who can write to your cloud folder could turn encryption off or
+              change the key. Your other Macs then show a notice naming the Mac
+              the change claims to come from, but the Mac it names may show
+              none, and with a single Mac you may not be told at all. Encryption
+              does not detect older data being put back by someone who can
+              write to the cloud folder.
             </li>
           </ul>
         </section>
