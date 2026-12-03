@@ -11,8 +11,8 @@
     <link rel="canonical" href="https://dotlore.coprimal.dev/" />
     <link rel="icon" href="logo.png" type="image/png" />
     <link rel="apple-touch-icon" href="logo.png" />
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f5f8fa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a1317" media="(prefers-color-scheme: dark)" />
 
     <!-- Open Graph (Facebook, LinkedIn, Reddit, Slack, Discord, …) -->
     <meta property="og:type" content="website" />
@@ -60,8 +60,9 @@
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
       }
     </script>
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="home.css" />
     <script>
+      document.documentElement.classList.add("js");
       try {
         const stored = localStorage.getItem("dotlore.theme");
         if (stored) document.documentElement.dataset.theme = stored;
@@ -71,11 +72,36 @@
     </script>
   </head>
   <body>
+    <!-- Icon sprite (Lucide-style strokes) -->
+    <svg class="sprite" aria-hidden="true">
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" /></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></symbol>
+      <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" /></symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" /></symbol>
+      <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5" /><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3" /></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5M12 7v5l4 2" /></symbol>
+      <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61M14.12 14.12a3 3 0 1 1-4.24-4.24M2 2l20 20" /></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1Z" /><path d="m9 12 2 2 4-4" /></symbol>
+      <symbol id="i-unlink" viewBox="0 0 24 24"><path d="m18.84 12.25 1.72-1.71h-.02a5.004 5.004 0 0 0-.12-7.07 5.006 5.006 0 0 0-6.95 0l-1.72 1.71M5.17 11.75l-1.71 1.71a5.004 5.004 0 0 0 .12 7.07 5.006 5.006 0 0 0 6.95 0l1.71-1.71M8 2v3M2 8h3M16 22v-3M22 16h-3" /></symbol>
+      <symbol id="i-scale" viewBox="0 0 24 24"><path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1ZM2 16l3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1ZM7 21h10M12 3v18M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2" /></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6" /></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+      <symbol id="i-merge" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3" /><circle cx="6" cy="6" r="3" /><path d="M6 21V9a9 9 0 0 0 9 9" /></symbol>
+      <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5Z" /></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3M12 9v4M12 17h.01" /></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8" /></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+      <symbol id="i-apple" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M16.37 12.6c-.02-2.2 1.8-3.26 1.88-3.31-1.03-1.5-2.62-1.7-3.18-1.73-1.35-.14-2.64.8-3.33.8-.69 0-1.74-.78-2.87-.76-1.47.02-2.83.86-3.59 2.18-1.53 2.66-.39 6.6 1.1 8.75.73 1.05 1.6 2.24 2.73 2.2 1.1-.05 1.51-.71 2.84-.71 1.32 0 1.7.71 2.86.69 1.18-.02 1.93-1.07 2.65-2.13.84-1.22 1.18-2.4 1.2-2.47-.03-.01-2.3-.88-2.32-3.5ZM14.2 6.13c.6-.73 1.01-1.75.9-2.76-.87.04-1.92.58-2.54 1.31-.56.64-1.05 1.67-.92 2.66.97.08 1.96-.49 2.56-1.21Z" /></symbol>
+      <symbol id="i-windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M3 5.1 10.4 4v7.2H3Zm8.3-1.2L21 2.5v8.7h-9.7ZM3 12.8h7.4V20L3 18.9Zm8.3 0H21v8.7l-9.7-1.4Z" /></symbol>
+    </svg>
+
     <header class="site-header">
       <div class="site-header-inner">
         <div class="brand-group">
           <a class="brand" href="./">
-            <img src="logo.png" alt="Dotlore" width="32" height="32" />
+            <img src="logo.png" alt="Dotlore" width="28" height="28" />
             <span class="wordmark">Dotlore</span>
           </a>
           <!-- dotlore:version -->
@@ -90,6 +116,9 @@
           <!-- /dotlore:version -->
         </div>
         <nav class="nav">
+          <a class="nav-link" href="#how">How it works</a>
+          <a class="nav-link" href="#encrypting-sensitive-files">Encryption</a>
+          <a class="nav-link" href="#fine-print">Rules</a>
           <button
             type="button"
             class="icon-btn"
@@ -126,15 +155,17 @@
         </nav>
       </div>
     </header>
-    <main class="site-main">
-      <div class="page">
-        <section class="hero">
-          <h1>Sync your AI stuff and keep it away from your main codebase.</h1>
-          <p>
-            Keep AI files, folders, and any custom patterns out of the repository
-            without losing them. Dotlore syncs them across your machines through
-            your own cloud — iCloud, Google Drive, Dropbox, OneDrive, MEGA, or any
-            folder your cloud app syncs.
+
+    <main>
+      <!-- ───────────── Hero ───────────── -->
+      <section class="hero">
+        <div class="hero-glow" aria-hidden="true"></div>
+        <div class="wrap">
+          <p class="eyebrow">Free · Open source · macOS &amp; Windows</p>
+          <h1>Your AI lore,<br /><span class="grad">on every machine.</span></h1>
+          <p class="lead">
+            The AI files your repo ignores, synced between your computers through
+            the cloud folder you already have.
           </p>
           <div class="actions">
             <a
@@ -144,7 +175,7 @@
               rel="noopener noreferrer"
               aria-label="Download for macOS"
               title="Download for macOS"
-              >Download for macOS</a
+              ><svg aria-hidden="true"><use href="#i-apple" /></svg>Download for macOS</a
             >
             <a
               class="btn btn-outline"
@@ -153,7 +184,7 @@
               rel="noopener noreferrer"
               aria-label="Download for Windows x64"
               title="Download for Windows x64"
-              >Windows x64</a
+              ><svg aria-hidden="true"><use href="#i-windows" /></svg>Windows x64</a
             >
             <a
               class="btn btn-outline"
@@ -162,342 +193,314 @@
               rel="noopener noreferrer"
               aria-label="Download for Windows ARM64"
               title="Download for Windows ARM64"
-              >Windows ARM64</a
-            >
-            <a
-              class="btn btn-outline"
-              href="https://github.com/Coprimal/dotlore"
-              target="_blank"
-              rel="noopener noreferrer"
-              >GitHub</a
+              ><svg aria-hidden="true"><use href="#i-windows" /></svg>ARM64</a
             >
           </div>
-          <p class="note note--brew">
-            On macOS, also with Homebrew:
+          <p class="hero-note">
+            Windows needs
+            <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer">Git for Windows</a>
+            · <a href="#platforms">SmartScreen tip</a>
+          </p>
+          <div class="brew">
             <code>brew install --cask coprimal/tap/dotlore</code>
-          </p>
-          <p class="note">
-            macOS (universal) and Windows 11 (x64, ARM64). Windows needs
-            <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer"
-              >Git for Windows</a
-            >; the installer is not code-signed, so SmartScreen asks first:
-            choose "More info" → "Run anyway".
-          </p>
-        </section>
-
-        <section>
-          <iframe
-            class="video"
-            src="https://www.youtube-nocookie.com/embed/WACPvu10plc"
-            title="Dotlore introduction video"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
-            referrerpolicy="strict-origin-when-cross-origin"
-            allowfullscreen
-          ></iframe>
-        </section>
-
-        <section>
-          <h2>What it does</h2>
-          <ul class="what">
-            <li>
-              Files stay put: not moved, not symlinked, not added to the project's
-              git history.
-            </li>
-            <li>
-              A project is a folder with a synced include-list.
-              <code>.claude/</code>, <code>CLAUDE.md</code>, <code>.agents/</code>,
-              <code>docs/</code>, and <code>~/.claude</code> are entries inside it.
-            </li>
-            <li>
-              Sync through any local folder your cloud app keeps in sync — a
-              folder path, not a cloud API.
-            </li>
-            <li>
-              Each Mac publishes an immutable git bundle. Nothing in the cloud
-              folder is rewritten or deleted.
-            </li>
-            <li>
-              Conflicts: the newer commit wins on every device; the loser's bytes
-              stay beside it as a sibling file.
-            </li>
-            <li>
-              Sensitive files are
-              <a href="#encrypting-sensitive-files">encrypted in the cloud</a>
-              with one password, recommended by default. The copies on your
-              Macs stay readable for your AI tools, and a "Sensitive" page
-              lists them for every project.
-            </li>
-            <li>
-              Desktop app, menu bar status item, and a CLI
-              (<code>add</code>, <code>sync</code>, <code>status</code>,
-              <code>daemon</code>).
-            </li>
-          </ul>
-        </section>
-
-        <section id="platforms">
-          <h2>macOS and Windows</h2>
-          <p class="section-lead">
-            Syncing works the same on both, and a Mac and a Windows PC can share
-            one cloud folder. What differs:
-          </p>
-          <ul class="what">
-            <li>
-              Builds: macOS universal (Apple silicon and Intel), signed and
-              notarized; Windows 11 x64 and ARM64, not code-signed (SmartScreen:
-              "More info" → "Run anyway").
-            </li>
-            <li>
-              Windows needs
-              <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer"
-                >Git for Windows</a
-              >. On macOS, the system <code>git</code> is used.
-            </li>
-            <li>
-              The Windows installer is per-user: it installs into
-              <code>%LOCALAPPDATA%\Dotlore</code> with no admin rights. A silent
-              <code>/S</code> install also creates a desktop shortcut, which the
-              uninstaller removes. The uninstaller's "Delete the application
-              data" removes <code>%LOCALAPPDATA%\dev.dinhanhthi.dotlore</code>.
-            </li>
-            <li>
-              Start at login: a per-user LaunchAgent on macOS, the per-user
-              <code>Run</code> registry key on Windows.
-            </li>
-            <li>
-              macOS only: the iCloud upload status ("Synced to cloud"), the
-              download of iCloud placeholder files, and the native About panel.
-            </li>
-            <li>
-              The executable bit is kept for your Macs, but cannot be set on
-              Windows.
-            </li>
-            <li>
-              Names Windows cannot hold (reserved device names such as
-              <code>CON.md</code>, a <code>:</code> in a name, a trailing dot or
-              space, names that differ only in case) are reported in the Notices
-              panel and never written on Windows. They are never deleted from
-              your other computers.
-            </li>
-          </ul>
-        </section>
-
-        <section>
-          <h2>How it works</h2>
-          <p class="section-lead">
-            Both Macs share one folder that a cloud app (iCloud, Google Drive,
-            Dropbox, OneDrive, …) already syncs. Each writes its own history there and reads the other's.
-          </p>
-          <ol class="steps">
-            <li>
-              <h3>A change becomes a commit</h3>
-              <ul>
-                <li>
-                  Chosen entries go into a private git repo at
-                  <code>~/Library/Application Support/dotlore/</code>.
-                </li>
-                <li>A save becomes a commit. File watch, or a poll every 30 seconds.</li>
-              </ul>
-            </li>
-            <li>
-              <h3>That commit is the next bundle</h3>
-              <pre class="tree">&lt;cloud&gt;/dotlore/&lt;project&gt;/
-  manifest.json
-  devices/
-    &lt;this Mac&gt;/
-      000001.bundle
-      000002.bundle
-    &lt;other Mac&gt;/
-      000001.bundle</pre>
-              <ul>
-                <li>
-                  One new file, in this Mac's
-                  <code>devices/&lt;id&gt;/</code>. Left as written.
-                </li>
-                <li>Inside: commits of the include-list — file contents, plus the path list.</li>
-                <li>
-                  <code>000001.bundle</code> is the full snapshot. Later files
-                  hold only the commits since.
-                </li>
-              </ul>
-            </li>
-            <li>
-              <h3>The other Mac reads it back</h3>
-              <ul>
-                <li>The cloud folder copies the new file across.</li>
-                <li>
-                  The other Mac fetches bundles it has not applied, in order,
-                  and writes the merge back with system <code>git</code>.
-                </li>
-                <li>The first link on the second Mac reads every bundle already there.</li>
-                <li>
-                  Same file on both Macs: the newer commit wins. The other copy
-                  stays as
-                  <code>CLAUDE.conflict-&lt;device&gt;-&lt;hash&gt;.md</code>.
-                </li>
-              </ul>
-            </li>
-          </ol>
-        </section>
-
-        <section id="encrypting-sensitive-files">
-          <h2>Encrypting sensitive files</h2>
-          <p class="section-lead">
-            Files that match your sensitive patterns can be encrypted in the
-            cloud folder with one password.
-          </p>
-          <ol class="steps">
-            <li>
-              <h3>On by default, one password</h3>
-              <ul>
-                <li>
-                  Dotlore asks once per cloud folder: during the first-run
-                  setup, or right after updating if you already sync sensitive
-                  files. "Encrypt sensitive files" is the recommended answer.
-                </li>
-                <li>
-                  The other answer ("Keep unencrypted" in that prompt, "Don't
-                  encrypt" in Settings → Encryption) keeps the cloud copy
-                  readable, as before.
-                </li>
-                <li>
-                  Change it any time in Settings → Encryption; changing it
-                  rebuilds the cloud copy of every project. Files on your Macs are not touched.
-                </li>
-              </ul>
-            </li>
-            <li>
-              <h3>Locked before it leaves your Mac</h3>
-              <pre class="tree">This Mac                cloud folder                             Other Mac
-plain file ──encrypt──► encrypted copy ──unlock with password──► plain file</pre>
-              <ul>
-                <li>
-                  A file that matches your sensitive patterns is encrypted
-                  before it goes into the cloud folder.
-                </li>
-                <li>
-                  Any of your Macs can encrypt without the password; only the
-                  password can decrypt.
-                </li>
-              </ul>
-            </li>
-            <li>
-              <h3>Your files on disk stay readable</h3>
-              <ul>
-                <li>
-                  Only the cloud copy is encrypted, so AI tools and editors read
-                  the files as before.
-                </li>
-              </ul>
-            </li>
-            <li>
-              <h3>Unlock to receive</h3>
-              <ul>
-                <li>
-                  To bring a sensitive change from another Mac into your files,
-                  or to view one in Dotlore, unlock Dotlore with the password.
-                </li>
-                <li>
-                  While it is locked, only those files wait ("Waiting for
-                  unlock"); everything else keeps syncing.
-                </li>
-                <li>
-                  You choose when it locks again in Settings → Encryption:
-                  "Until app quits", "On screen lock or sleep" or "After N
-                  minutes idle" ("Lock now" locks at once).
-                </li>
-              </ul>
-            </li>
-            <li>
-              <h3>Forget the password = wipe and sync again</h3>
-              <ul>
-                <li>
-                  <strong>There is no password recovery, and Dotlore cannot
-                  decrypt the cloud copy without the password.</strong>
-                </li>
-                <li>
-                  <strong>The only fix is to wipe the cloud copy and sync again
-                  from your Macs with a new password.</strong>
-                </li>
-                <li>
-                  Files on your Macs are not touched by a wipe; any copy that
-                  differs between Macs comes back as a conflict file.
-                </li>
-              </ul>
-            </li>
-          </ol>
-
-          <div class="accordion">
-            <details id="encryption-limits" name="encryption">
-              <summary>
-                Limits
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
-              </summary>
-              <div class="accordion-body">
-                <ul>
-                  <li>
-                    Only content is encrypted: file names, sizes and change
-                    times stay visible to your cloud provider.
-                  </li>
-                  <li>
-                    A Mac still on Dotlore 0.9.9 or older keeps uploading
-                    sensitive files unencrypted until it is updated.
-                  </li>
-                  <li>
-                    A Mac on Dotlore 0.9.10 stops syncing the cloud folder once
-                    encryption is on, until it is updated.
-                  </li>
-                  <li>
-                    A pattern you mark sensitive later leaves its older,
-                    unencrypted history in the cloud until the next wipe.
-                  </li>
-                  <li>
-                    After "Change password…", the old password keeps working on
-                    the cloud copy until the next wipe.
-                  </li>
-                  <li>No password recovery (see above).</li>
-                  <li>
-                    The password-locked key is stored in your cloud folder, so a
-                    weak password can be guessed offline: use a long, unique
-                    password.
-                  </li>
-                  <li>
-                    Encryption covers the cloud copy only: everything Dotlore
-                    keeps on your Macs (your files, older local history, and
-                    trash copies except those deleted while Dotlore was locked)
-                    is readable by anyone who can use that Mac.
-                  </li>
-                  <li>
-                    Anyone who can write to your cloud folder could try to
-                    change the key or turn encryption off. Your other Macs do
-                    not follow on their own: each pauses sync until you approve
-                    the change there, with the new password or by confirming
-                    that encryption is off.
-                  </li>
-                  <li>
-                    Encryption does not detect older data being put back by
-                    someone who can write to the cloud folder.
-                  </li>
-                </ul>
-              </div>
-            </details>
+            <button
+              type="button"
+              class="copy-btn"
+              data-copy="brew install --cask coprimal/tap/dotlore"
+              aria-label="Copy the Homebrew command"
+              title="Copy the Homebrew command"
+            >
+              <svg aria-hidden="true"><use href="#i-copy" /></svg>
+              <svg class="copied" aria-hidden="true"><use href="#i-check" /></svg>
+            </button>
           </div>
-        </section>
 
-        <section>
-          <h2>Sync rules</h2>
-          <p class="section-lead">
-            What Dotlore syncs, when, and what happens when Macs disagree.
+          <!-- Hero scene: one project, two computers, one cloud folder -->
+          <div class="scene" role="img" aria-label="A MacBook and a Windows PC share the git-ignored AI files of one project through a cloud folder. Files in git are left alone.">
+            <div class="device mac">
+              <div class="chrome">
+                <span class="lights"><i></i><i></i><i></i></span>
+                <span class="chrome-title">MacBook · my-app</span>
+              </div>
+              <ul class="tree">
+                <li class="git"><svg><use href="#i-folder" /></svg>src<span class="tag">git</span></li>
+                <li class="git"><svg><use href="#i-file" /></svg>package.json<span class="tag">git</span></li>
+                <li class="lore"><svg><use href="#i-folder" /></svg>.claude<span class="pulse-dot"></span></li>
+                <li class="lore"><svg><use href="#i-file" /></svg>CLAUDE.md<span class="pulse-dot"></span></li>
+                <li class="lore"><svg><use href="#i-folder" /></svg>.agents<span class="pulse-dot"></span></li>
+                <li class="lore"><svg><use href="#i-file" /></svg>.mcp.json<span class="pulse-dot"></span></li>
+                <li class="lore"><svg><use href="#i-folder" /></svg>docs<span class="pulse-dot"></span></li>
+              </ul>
+            </div>
+
+            <div class="link link-out" aria-hidden="true"><span class="packet"></span><span class="packet p2"></span></div>
+
+            <div class="hub">
+              <div class="orbit" aria-hidden="true">
+                <div class="orbit-ring">
+                  <span style="--i: 0"><img src="logos/icloud.svg" alt="" /></span>
+                  <span style="--i: 1"><img src="logos/googledrive.svg" alt="" /></span>
+                  <span style="--i: 2"><img src="logos/dropbox.svg" alt="" /></span>
+                  <span style="--i: 3"><img src="logos/onedrive.svg" alt="" /></span>
+                  <span style="--i: 4"><img src="logos/box.svg" alt="" /></span>
+                  <span style="--i: 5"><img src="logos/mega.svg" alt="" /></span>
+                  <span style="--i: 6"><img src="logos/protondrive.svg" alt="" /></span>
+                </div>
+                <div class="hub-core">
+                  <svg><use href="#i-cloud" /></svg>
+                  <span>dotlore/</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="link link-in" aria-hidden="true"><span class="packet"></span><span class="packet p2"></span></div>
+
+            <div class="device win">
+              <div class="chrome">
+                <span class="chrome-title">Windows PC · my-app</span>
+                <span class="win-ctrl"><i>–</i><i>▢</i><i>✕</i></span>
+              </div>
+              <ul class="tree">
+                <li class="git"><svg><use href="#i-folder" /></svg>src<span class="tag">git</span></li>
+                <li class="git"><svg><use href="#i-file" /></svg>package.json<span class="tag">git</span></li>
+                <li class="lore arrive" style="--d: 0"><svg><use href="#i-folder" /></svg>.claude<svg class="ok"><use href="#i-check" /></svg></li>
+                <li class="lore arrive" style="--d: 1"><svg><use href="#i-file" /></svg>CLAUDE.md<svg class="ok"><use href="#i-check" /></svg></li>
+                <li class="lore arrive" style="--d: 2"><svg><use href="#i-folder" /></svg>.agents<svg class="ok"><use href="#i-check" /></svg></li>
+                <li class="lore arrive" style="--d: 3"><svg><use href="#i-file" /></svg>.mcp.json<svg class="ok"><use href="#i-check" /></svg></li>
+                <li class="lore arrive" style="--d: 4"><svg><use href="#i-folder" /></svg>docs<svg class="ok"><use href="#i-check" /></svg></li>
+              </ul>
+            </div>
+          </div>
+          <p class="legend">
+            <span><i class="sw sw-git"></i>in git, left alone</span>
+            <span><i class="sw sw-lore"></i>git-ignored, synced by Dotlore</span>
           </p>
+        </div>
+      </section>
+
+      <!-- ───────────── Out of git ───────────── -->
+      <section class="band reveal">
+        <div class="wrap">
+          <h2>Out of git. <span class="muted">Not out of reach.</span></h2>
+          <div class="ignore-scene">
+            <div class="paper">
+              <div class="paper-head"><svg><use href="#i-file" /></svg>.gitignore</div>
+              <pre><span class="c"># AI stuff</span>
+.claude/
+CLAUDE.md
+.agents/
+docs/</pre>
+              <div class="paper-foot"><svg><use href="#i-eye-off" /></svg>hidden from git</div>
+            </div>
+            <div class="bridge" aria-hidden="true">
+              <img src="logo.png" alt="" width="44" height="44" />
+            </div>
+            <div class="paper paper-lore">
+              <div class="paper-head"><img src="logo.png" alt="" width="16" height="16" />Dotlore</div>
+              <ul class="tracked">
+                <li><i></i>.claude/<span>synced</span></li>
+                <li><i></i>CLAUDE.md<span>synced</span></li>
+                <li><i></i>.agents/<span>synced</span></li>
+                <li><i></i>docs/<span>synced</span></li>
+              </ul>
+              <div class="paper-foot"><svg><use href="#i-check" /></svg>kept on every computer</div>
+            </div>
+          </div>
+          <ul class="chips">
+            <li><svg><use href="#i-check" /></svg>Not moved</li>
+            <li><svg><use href="#i-check" /></svg>Not symlinked</li>
+            <li><svg><use href="#i-check" /></svg>Not in git history</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- ───────────── Any cloud ───────────── -->
+      <section class="band reveal">
+        <div class="wrap">
+          <h2>Any folder your cloud app syncs.</h2>
+          <p class="sub">A folder path. Never a cloud API.</p>
+          <ul class="logos">
+            <li><img src="logos/icloud.svg" alt="" />iCloud Drive</li>
+            <li><img src="logos/googledrive.svg" alt="" />Google Drive</li>
+            <li><img src="logos/dropbox.svg" alt="" />Dropbox</li>
+            <li><img src="logos/onedrive.svg" alt="" />OneDrive</li>
+            <li><img src="logos/box.svg" alt="" />Box</li>
+            <li><img src="logos/mega.svg" alt="" />MEGA</li>
+            <li><img src="logos/protondrive.svg" alt="" />Proton Drive</li>
+            <li class="any"><svg><use href="#i-folder" /></svg>Any folder…</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- ───────────── How a change travels ───────────── -->
+      <section class="band reveal" id="how">
+        <div class="wrap">
+          <h2>How a change travels.</h2>
+          <ol class="steps">
+            <li class="step">
+              <div class="illo illo-commit" aria-hidden="true">
+                <div class="mini-file"><svg><use href="#i-pencil" /></svg>CLAUDE.md</div>
+                <svg class="arr"><use href="#i-arrow" /></svg>
+                <div class="graph"><i></i><i></i><i></i><i class="new"></i></div>
+              </div>
+              <span class="num">1</span>
+              <h3>Save = commit</h3>
+              <p>Watched live, polled every 30 s.</p>
+            </li>
+            <li class="step">
+              <div class="illo illo-bundle" aria-hidden="true">
+                <div class="stack">
+                  <div class="stack-head"><svg><use href="#i-folder" /></svg>devices/macbook/</div>
+                  <div class="b">000001.bundle</div>
+                  <div class="b">000002.bundle</div>
+                  <div class="b new">000003.bundle</div>
+                </div>
+              </div>
+              <span class="num">2</span>
+              <h3>Added, never rewritten</h3>
+              <p>One new bundle in the cloud folder.</p>
+            </li>
+            <li class="step">
+              <div class="illo illo-merge" aria-hidden="true">
+                <div class="mini-file b-chip">000003.bundle</div>
+                <svg class="arr"><use href="#i-arrow" /></svg>
+                <div class="merge-icon"><svg><use href="#i-merge" /></svg></div>
+                <svg class="arr"><use href="#i-arrow" /></svg>
+                <div class="mini-file ok"><svg><use href="#i-check" /></svg>CLAUDE.md</div>
+              </div>
+              <span class="num">3</span>
+              <h3>Merged by git</h3>
+              <p>Every other computer catches up.</p>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- ───────────── Conflicts ───────────── -->
+      <section class="band reveal">
+        <div class="wrap">
+          <h2>Edited twice? <span class="muted">Nothing lost.</span></h2>
+          <div class="conflict-scene" aria-label="Two edits of CLAUDE.md on the same lines. The newer one wins; the other is kept beside it as a sibling file." role="img">
+            <div class="versions">
+              <div class="ver">
+                <div class="ver-head"><span>CLAUDE.md</span><em>MacBook · 10:02</em></div>
+                <div class="ver-body"><span>- Use npm</span></div>
+              </div>
+              <div class="ver newer">
+                <div class="ver-head"><span>CLAUDE.md</span><em>PC · 10:05</em></div>
+                <div class="ver-body"><b>- Use pnpm</b></div>
+              </div>
+            </div>
+            <svg class="arr big" aria-hidden="true"><use href="#i-arrow" /></svg>
+            <div class="outcome">
+              <div class="out-file win-file"><svg><use href="#i-file" /></svg>CLAUDE.md<span class="badge">newer wins</span></div>
+              <div class="out-file sib"><svg><use href="#i-file" /></svg>CLAUDE.conflict-macbook-3f2a.md<span class="badge soft">kept beside it</span></div>
+            </div>
+          </div>
+          <p class="sub">Different lines merge on their own. No conflict markers, ever.</p>
+        </div>
+      </section>
+
+      <!-- ───────────── Encryption ───────────── -->
+      <section class="band reveal" id="encrypting-sensitive-files">
+        <div class="wrap">
+          <h2>Secrets sealed in the cloud. <span class="muted">Plain on your disk.</span></h2>
+          <p class="sub">Optional, recommended: for files that match your sensitive patterns.</p>
+          <div class="crypt-scene" role="img" aria-label="A sensitive file is readable on your computer, encrypted in the cloud folder, and unlocked with your password on the other computer.">
+            <div class="cnode">
+              <div class="card-code"><span class="fn">.env</span><code>API_KEY=sk-live…</code></div>
+              <small>Readable for your AI tools</small>
+            </div>
+            <div class="cstep"><svg><use href="#i-lock" /></svg></div>
+            <div class="cnode">
+              <div class="card-code cipher"><span class="fn"><svg><use href="#i-cloud" /></svg>cloud copy</span><code class="scramble">9f3a·c01e·77b2·e4d9</code></div>
+              <small>Encrypted before it leaves</small>
+            </div>
+            <div class="cstep"><svg><use href="#i-key" /></svg></div>
+            <div class="cnode">
+              <div class="card-code"><span class="fn">.env</span><code>API_KEY=sk-live…</code></div>
+              <small>Unlocked with your password</small>
+            </div>
+          </div>
+          <p class="warn">
+            <svg aria-hidden="true"><use href="#i-alert" /></svg>
+            One password, no recovery. Forget it: wipe the cloud copy and sync
+            again. <a href="#encryption-limits">Limits</a>
+          </p>
+        </div>
+      </section>
+
+      <!-- ───────────── Safety tiles ───────────── -->
+      <section class="band reveal">
+        <div class="wrap">
+          <h2>Safety nets, everywhere.</h2>
+          <ul class="tiles">
+            <li><span class="ti"><svg><use href="#i-trash" /></svg></span><b>Local trash</b><small>Old copy saved before every overwrite.</small></li>
+            <li><span class="ti"><svg><use href="#i-history" /></svg></span><b>Version history</b><small>Bring back any synced version.</small></li>
+            <li><span class="ti"><svg><use href="#i-eye-off" /></svg></span><b>Ignore lists</b><small>Sessions, caches, logs stay out.</small></li>
+            <li><span class="ti"><svg><use href="#i-shield" /></svg></span><b>Secrets ask first</b><small><code>.env</code>, <code>*.pem</code>, <code>*.key</code>…</small></li>
+            <li><span class="ti"><svg><use href="#i-unlink" /></svg></span><b>Symlinks untouched</b><small>Never followed, never replaced.</small></li>
+            <li><span class="ti"><svg><use href="#i-terminal" /></svg></span><b>Menu bar + CLI</b><small><code>add</code> · <code>sync</code> · <code>status</code> · <code>daemon</code></small></li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- ───────────── Platforms ───────────── -->
+      <section class="band reveal" id="platforms">
+        <div class="wrap">
+          <h2>Mac and Windows, <span class="muted">one folder.</span></h2>
+          <div class="platforms">
+            <div class="plat">
+              <div class="laptop"><div class="screen"><svg><use href="#i-apple" /></svg></div><div class="base"></div></div>
+              <b>macOS</b>
+              <small>Universal · signed &amp; notarized · Homebrew</small>
+            </div>
+            <div class="plat-link" aria-hidden="true">
+              <span class="packet"></span>
+              <div class="shared"><svg><use href="#i-folder" /></svg></div>
+              <span class="packet back"></span>
+            </div>
+            <div class="plat">
+              <div class="laptop"><div class="screen"><svg><use href="#i-windows" /></svg></div><div class="base"></div></div>
+              <b>Windows 11</b>
+              <small>x64 &amp; ARM64 · needs <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer">Git for Windows</a></small>
+            </div>
+          </div>
+          <p class="sub small">
+            The Windows installer is not code-signed: in SmartScreen, choose "More
+            info" → "Run anyway".
+          </p>
+        </div>
+      </section>
+
+      <!-- ───────────── Video ───────────── -->
+      <section class="band reveal">
+        <div class="wrap">
+          <h2>See it move.</h2>
+          <div class="video-frame">
+            <iframe
+              class="video"
+              src="https://www.youtube-nocookie.com/embed/WACPvu10plc"
+              title="Dotlore introduction video"
+              loading="lazy"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+              referrerpolicy="strict-origin-when-cross-origin"
+              allowfullscreen
+            ></iframe>
+          </div>
+        </div>
+      </section>
+
+      <!-- ───────────── Fine print (deep-linked from the README) ───────────── -->
+      <section class="band reveal" id="fine-print">
+        <div class="wrap narrow">
+          <h2>The fine print.</h2>
+          <p class="sub">Every rule, for when you want the details.</p>
           <div class="accordion">
             <details id="what-gets-synced" name="rules">
               <summary>
                 What gets synced
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
                 <ul>
@@ -517,8 +520,8 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
                     projects too.
                   </li>
                   <li>
-                    The include-list syncs with the project, so every Mac tracks
-                    the same entries.
+                    The include-list syncs with the project, so every computer
+                    tracks the same entries.
                   </li>
                 </ul>
               </div>
@@ -527,21 +530,24 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
             <details id="when-a-sync-runs" name="rules">
               <summary>
                 When a sync runs
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
                 <ul>
+                  <li>
+                    Chosen entries go into a private git repo at
+                    <code>~/Library/Application Support/dotlore/</code>; a save
+                    becomes a commit.
+                  </li>
                   <li>
                     A file change starts a sync after 2 seconds of quiet, or 5
                     seconds at most while you keep typing.
                   </li>
                   <li>A poll every 30 seconds picks up anything the watcher missed.</li>
                   <li>
-                    A Mac that was offline catches up on its own when its cloud
-                    folder syncs again: bundles are never rewritten, so nothing
-                    goes missing in between.
+                    A computer that was offline catches up on its own when its
+                    cloud folder syncs again: bundles are never rewritten, so
+                    nothing goes missing in between.
                   </li>
                 </ul>
               </div>
@@ -549,17 +555,15 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
 
             <details id="conflicts" name="rules">
               <summary>
-                Editing the same file on two Macs
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                Editing the same file on two computers
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
                 <ul>
                   <li>Edits to different lines merge on their own.</li>
                   <li>
-                    Edits to the same lines: the newer commit wins on every Mac.
-                    The other version stays beside it as
+                    Edits to the same lines: the newer commit wins on every
+                    computer. The other version stays beside it as
                     <code>CLAUDE.conflict-&lt;device&gt;-&lt;hash&gt;.md</code>.
                   </li>
                   <li>No conflict markers are ever written into your files.</li>
@@ -570,19 +574,17 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
             <details id="deleting-a-file" name="rules">
               <summary>
                 Deleting a file
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
                 <ul>
                   <li>
-                    A delete syncs like any change. Each other Mac moves its copy
-                    to its local trash first.
+                    A delete syncs like any change. Each other computer moves its
+                    copy to its local trash first.
                   </li>
                   <li>
                     Edit versus delete: the edit always wins, and the file comes
-                    back on the Mac that deleted it.
+                    back on the computer that deleted it.
                   </li>
                   <li>
                     Delete versus restore: the later of the two wins, and a tie
@@ -591,11 +593,11 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
                   <li>
                     A delete counts from when Dotlore sees it. A file deleted while
                     Dotlore is not running counts from the next launch, so keep the
-                    login item on and keep your Macs' clocks set automatically.
+                    login item on and keep your computers' clocks set automatically.
                   </li>
                   <li>
-                    Update Dotlore on every Mac before relying on this: an older
-                    version can still let an older delete win.
+                    Update Dotlore on every computer before relying on this: an
+                    older version can still let an older delete win.
                   </li>
                 </ul>
               </div>
@@ -604,9 +606,7 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
             <details id="trash-and-history" name="rules">
               <summary>
                 Trash and history
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
                 <ul>
@@ -627,15 +627,15 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
                     oldest syncs go first.
                   </li>
                   <li>
-                    Every project also keeps its synced versions on this Mac.
+                    Every project also keeps its synced versions on this computer.
                     Right-click a file → "History…" to bring back an earlier
                     version, or "More" → "Deleted files…" for a file that is gone.
                   </li>
                   <li>
-                    That history is local to this Mac. It is lost by "Wipe cloud
-                    data", by recovering a project, and when a project is removed
-                    and then added or linked again (its staging repo is archived to
-                    recovery).
+                    That history is local to this computer. It is lost by "Wipe
+                    cloud data", by recovering a project, and when a project is
+                    removed and then added or linked again (its staging repo is
+                    archived to recovery).
                   </li>
                 </ul>
               </div>
@@ -644,9 +644,7 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
             <details id="ignore-lists" name="rules">
               <summary>
                 Ignore lists
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
                 <ul>
@@ -665,7 +663,7 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
                     ignores, for one project only.
                   </li>
                   <li>
-                    Update Dotlore on every Mac before using a project ignore
+                    Update Dotlore on every computer before using a project ignore
                     list: older versions ignore the project list or its <code>!</code> lines.
                   </li>
                   <li>
@@ -679,9 +677,7 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
             <details id="sensitive-files" name="rules">
               <summary>
                 Sensitive files
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
                 <ul>
@@ -693,7 +689,8 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
                   </li>
                   <li>
                     Edit the sensitive patterns in Settings → Sensitive, or mark a
-                    single file from its context menu.
+                    single file from its context menu. A "Sensitive" page lists
+                    them for every project.
                   </li>
                   <li>
                     A <code>!</code> line never re-includes a sensitive file.
@@ -703,8 +700,92 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
                   </li>
                   <li>
                     With encryption on, their content is encrypted in the cloud
-                    folder: see
-                    <a href="#encrypting-sensitive-files">Encrypting sensitive files</a>.
+                    folder: see <a href="#encryption-limits">Encryption</a>.
+                  </li>
+                </ul>
+              </div>
+            </details>
+
+            <details id="encryption-limits" name="rules">
+              <summary>
+                Encryption and its limits
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
+              </summary>
+              <div class="accordion-body">
+                <ul>
+                  <li>
+                    Dotlore asks once per cloud folder: during the first-run
+                    setup, or right after updating if you already sync sensitive
+                    files. "Encrypt sensitive files" is the recommended answer;
+                    "Keep unencrypted" (or "Don't encrypt" in Settings →
+                    Encryption) keeps the cloud copy readable.
+                  </li>
+                  <li>
+                    Changing the choice rebuilds the cloud copy of every project.
+                    Files on your computers are not touched.
+                  </li>
+                  <li>
+                    Any of your computers can encrypt without the password; only
+                    the password can decrypt.
+                  </li>
+                  <li>
+                    To bring a sensitive change from another computer into your
+                    files, or to view one in Dotlore, unlock Dotlore with the
+                    password. While it is locked, only those files wait ("Waiting
+                    for unlock"); everything else keeps syncing.
+                  </li>
+                  <li>
+                    You choose when it locks again in Settings → Encryption:
+                    "Until app quits", "On screen lock or sleep" or "After N
+                    minutes idle" ("Lock now" locks at once).
+                  </li>
+                  <li>
+                    <strong>There is no password recovery, and Dotlore cannot
+                    decrypt the cloud copy without the password. The only fix is
+                    to wipe the cloud copy and sync again from your computers with
+                    a new password.</strong> Files on your computers are not
+                    touched by a wipe; any copy that differs between them comes
+                    back as a conflict file.
+                  </li>
+                  <li>
+                    Only content is encrypted: file names, sizes and change
+                    times stay visible to your cloud provider.
+                  </li>
+                  <li>
+                    A computer still on Dotlore 0.9.9 or older keeps uploading
+                    sensitive files unencrypted until it is updated. One on
+                    0.9.10 stops syncing the cloud folder once encryption is on,
+                    until it is updated.
+                  </li>
+                  <li>
+                    A pattern you mark sensitive later leaves its older,
+                    unencrypted history in the cloud until the next wipe.
+                  </li>
+                  <li>
+                    After "Change password…", the old password keeps working on
+                    the cloud copy until the next wipe.
+                  </li>
+                  <li>
+                    The password-locked key is stored in your cloud folder, so a
+                    weak password can be guessed offline: use a long, unique
+                    password.
+                  </li>
+                  <li>
+                    Encryption covers the cloud copy only: everything Dotlore
+                    keeps on your computers (your files, older local history, and
+                    trash copies except those deleted while Dotlore was locked)
+                    is readable by anyone who can use that computer.
+                  </li>
+                  <li>
+                    Anyone who can write to your cloud folder could try to
+                    change the key or turn encryption off. Your other computers
+                    do not follow on their own: each pauses sync until you
+                    approve the change there, with the new password or by
+                    confirming that encryption is off.
+                  </li>
+                  <li>
+                    Encryption does not detect older data being put back by
+                    someone who can write to the cloud folder.
                   </li>
                 </ul>
               </div>
@@ -713,9 +794,7 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
             <details id="size-limits" name="rules">
               <summary>
                 Size limits and symlinks
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
                 <ul>
@@ -734,21 +813,29 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
             <details id="cloud-folder" name="rules">
               <summary>
                 What happens in the cloud folder
-                <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6" />
-                </svg>
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
               </summary>
               <div class="accordion-body">
+                <pre class="tree">&lt;cloud&gt;/dotlore/&lt;project&gt;/
+  manifest.json
+  devices/
+    &lt;this computer&gt;/
+      000001.bundle
+      000002.bundle
+    &lt;other computer&gt;/
+      000001.bundle</pre>
                 <ul>
                   <li>
-                    Each Mac only adds new bundle files to its own folder. Nothing
-                    there is rewritten or deleted.
+                    Each computer only adds new bundle files to its own folder.
+                    Nothing there is rewritten or deleted.
+                    <code>000001.bundle</code> is the full snapshot; later files
+                    hold only the commits since.
                   </li>
                   <li>
                     Settings (patterns, ignore defaults, sensitive patterns, size
                     limits) sync as small write-once snapshots under
-                    <code>&lt;cloud&gt;/dotlore/_settings/</code>, so a new Mac
-                    picks them up.
+                    <code>&lt;cloud&gt;/dotlore/_settings/</code>, so a new
+                    computer picks them up.
                   </li>
                   <li>
                     The one exception is Settings → "Wipe cloud data", which asks
@@ -757,19 +844,19 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
                   <li>
                     After a wipe, everything starts over in a new folder
                     <code>&lt;cloud&gt;/dotlore/e-&lt;id&gt;/</code> (settings in
-                    <code>e-&lt;id&gt;/_settings/</code>), one per wipe, so a Mac
-                    that missed the wipe never brings the old data back: it joins
-                    the new folder instead. Update Dotlore on every Mac first:
-                    versions 0.9.9 and older never see the new folder and keep
-                    writing the old layout.
+                    <code>e-&lt;id&gt;/_settings/</code>), one per wipe, so a
+                    computer that missed the wipe never brings the old data back:
+                    it joins the new folder instead. Update Dotlore on every
+                    computer first: versions 0.9.9 and older never see the new
+                    folder and keep writing the old layout.
                   </li>
                   <li>
-                    Any folder a cloud app syncs to every Mac works; Dotlore never
-                    talks to the cloud service itself. iCloud Drive and every
-                    account under <code>~/Library/CloudStorage</code> (Google
-                    Drive, Dropbox, OneDrive, Box, Proton Drive, …) are listed
-                    automatically. Pick any other folder with "Other…", e.g. a
-                    MEGA sync folder or a legacy <code>~/Dropbox</code>.
+                    Any folder a cloud app syncs to every computer works; Dotlore
+                    never talks to the cloud service itself. iCloud Drive and
+                    every account under <code>~/Library/CloudStorage</code>
+                    (Google Drive, Dropbox, OneDrive, Box, Proton Drive, …) are
+                    listed automatically. Pick any other folder with "Other…",
+                    e.g. a MEGA sync folder or a legacy <code>~/Dropbox</code>.
                   </li>
                   <li>
                     The folder must support hard links: FUSE-style drives such as
@@ -782,32 +869,108 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
                 </ul>
               </div>
             </details>
+
+            <details id="macos-and-windows" name="rules">
+              <summary>
+                macOS and Windows differences
+                <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
+              </summary>
+              <div class="accordion-body">
+                <ul>
+                  <li>
+                    Builds: macOS universal (Apple silicon and Intel), signed and
+                    notarized; Windows 11 x64 and ARM64, not code-signed
+                    (SmartScreen: "More info" → "Run anyway").
+                  </li>
+                  <li>
+                    Windows needs
+                    <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer"
+                      >Git for Windows</a
+                    >. On macOS, the system <code>git</code> is used.
+                  </li>
+                  <li>
+                    The Windows installer is per-user: it installs into
+                    <code>%LOCALAPPDATA%\Dotlore</code> with no admin rights. A
+                    silent <code>/S</code> install also creates a desktop
+                    shortcut, which the uninstaller removes. The uninstaller's
+                    "Delete the application data" removes
+                    <code>%LOCALAPPDATA%\dev.dinhanhthi.dotlore</code>.
+                  </li>
+                  <li>
+                    Start at login: a per-user LaunchAgent on macOS, the per-user
+                    <code>Run</code> registry key on Windows.
+                  </li>
+                  <li>
+                    macOS only: the iCloud upload status ("Synced to cloud"), the
+                    download of iCloud placeholder files, and the native About
+                    panel.
+                  </li>
+                  <li>
+                    The executable bit is kept for your Macs, but cannot be set on
+                    Windows.
+                  </li>
+                  <li>
+                    Names Windows cannot hold (reserved device names such as
+                    <code>CON.md</code>, a <code>:</code> in a name, a trailing dot
+                    or space, names that differ only in case) are reported in the
+                    Notices panel and never written on Windows. They are never
+                    deleted from your other computers.
+                  </li>
+                </ul>
+              </div>
+            </details>
           </div>
-        </section>
-      </div>
-      <footer class="site-footer">
-        <div class="site-footer-inner">
-          MIT · by
-          <a href="https://coprimal.dev" target="_blank" rel="noopener noreferrer"
-            >Coprimal</a
-          >
-          ·
-          <a
-            href="https://github.com/Coprimal/dotlore/releases"
-            target="_blank"
-            rel="noopener noreferrer"
-            >Changelog</a
-          >
-          ·
-          <a href="privacy.html">Privacy</a>
-          ·
-          <a href="llms.txt">llms.txt</a>
         </div>
-      </footer>
+      </section>
+
+      <!-- ───────────── Final CTA ───────────── -->
+      <section class="cta reveal">
+        <div class="wrap">
+          <img class="cta-logo" src="logo.png" alt="" width="96" height="96" />
+          <h2>Take your lore with you.</h2>
+          <div class="actions">
+            <a
+              class="btn btn-primary"
+              href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Download for macOS"
+              title="Download for macOS"
+              ><svg aria-hidden="true"><use href="#i-apple" /></svg>Download for macOS</a
+            >
+            <a
+              class="btn btn-outline"
+              href="https://github.com/Coprimal/dotlore/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="All downloads, including Windows"
+              title="All downloads, including Windows"
+              ><svg aria-hidden="true"><use href="#i-windows" /></svg>All downloads</a
+            >
+          </div>
+        </div>
+      </section>
     </main>
+
+    <footer class="site-footer">
+      <div class="site-footer-inner">
+        MIT · by
+        <a href="https://coprimal.dev" target="_blank" rel="noopener noreferrer">Coprimal</a>
+        ·
+        <a href="https://github.com/Coprimal/dotlore/releases" target="_blank" rel="noopener noreferrer"
+          >Changelog</a
+        >
+        ·
+        <a href="privacy.html">Privacy</a>
+        ·
+        <a href="llms.txt">llms.txt</a>
+      </div>
+    </footer>
+
     <script>
       (() => {
         const root = document.documentElement;
+
         document.getElementById("theme-toggle").addEventListener("click", () => {
           const dark = matchMedia("(prefers-color-scheme: dark)").matches;
           const current = root.dataset.theme || (dark ? "dark" : "light");
@@ -819,6 +982,51 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
             // Private mode — the choice lasts for this page only.
           }
         });
+
+        // Copy the Homebrew command.
+        for (const btn of document.querySelectorAll("[data-copy]")) {
+          btn.addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(btn.dataset.copy);
+              btn.classList.add("done");
+              setTimeout(() => btn.classList.remove("done"), 1400);
+            } catch {
+              // Clipboard blocked — the command stays selectable.
+            }
+          });
+        }
+
+        // Deep links into the fine print (#conflicts, #cloud-folder, …) open their rule.
+        const openFromHash = () => {
+          const id = decodeURIComponent(location.hash.slice(1));
+          const el = id && document.getElementById(id);
+          if (el && el.tagName === "DETAILS") {
+            el.open = true;
+            el.scrollIntoView({ block: "start", behavior: "instant" });
+          }
+        };
+        addEventListener("hashchange", openFromHash);
+        addEventListener("load", openFromHash);
+        openFromHash();
+
+        // Reveal sections as they scroll in.
+        const items = document.querySelectorAll(".reveal");
+        if (!("IntersectionObserver" in window)) {
+          items.forEach((el) => el.classList.add("in"));
+          return;
+        }
+        const io = new IntersectionObserver(
+          (entries) => {
+            for (const e of entries) {
+              if (e.isIntersecting) {
+                e.target.classList.add("in");
+                io.unobserve(e.target);
+              }
+            }
+          },
+          { rootMargin: "0px 0px -10% 0px" }
+        );
+        items.forEach((el) => io.observe(el));
       })();
     </script>
   </body>
