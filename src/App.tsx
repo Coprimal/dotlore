@@ -375,13 +375,17 @@ export function App() {
     return next;
   }, [inTour]);
 
-  const refreshCombined = useCallback(async () => {
+  // `forgetStatus` only on a fresh page and at the tour's end, where no status
+  // push has been seen yet (see `listRoots`). Elsewhere `overlayStatuses`
+  // keeps the last pushed statuses, and an added or removed root changes the
+  // next payload anyway.
+  const refreshCombined = useCallback(async (forgetStatus = false) => {
     // The refresh after the tour reloads everything.
     if (inTour()) return;
     const seq = tourSeqRef.current;
     const generation = ++discoveryGen.current;
     const [local, cloud] = await Promise.all([
-      listRoots().then(
+      listRoots({ forgetStatus }).then(
         (rows): LocalDiscovery => ({ ok: true, rows }),
         (err): LocalDiscovery => ({
           ok: false,
@@ -474,7 +478,7 @@ export function App() {
         await importAgentsWhenReady(providerDir);
       }
       if (cancelled) return;
-      await refreshCombined();
+      await refreshCombined(true);
       if (cancelled) return;
       setState((current) => ({ ...current, loadingRoots: false }));
       setReady(true);
@@ -797,7 +801,7 @@ export function App() {
     })();
   }, [refreshCombined]);
 
-  const refreshRoots = refreshCombined;
+  const refreshRoots = useCallback(() => refreshCombined(), [refreshCombined]);
 
   /**
    * Onboarding's import, once its encryption step is answered; the window
@@ -854,7 +858,7 @@ export function App() {
       current.cycling ? applyCycle(current, false) : current,
     );
     tourRef.current = false;
-    void endTour({ refresh: refreshCombined }).catch(() => {});
+    void endTour({ refresh: () => refreshCombined(true) }).catch(() => {});
   }, [tour, refreshCombined]);
 
   const value = useMemo(

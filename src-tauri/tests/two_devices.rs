@@ -4481,6 +4481,17 @@ fn secret_a_rewipe_with_a_new_password_relocks_the_peer() {
     assert_eq!(joined_id(&s.b), old_id, "B joined before approving");
     assert_eq!(cloud_tree(&s.b), view, "B published before approving");
     assert_eq!(key_recipient(&s.b_key), old_recipient, "B swapped keys");
+    // The notice names the Mac the new epoch claims to come from.
+    let from =
+        s.b.engine
+            .encryption_status()
+            .unwrap()
+            .pending_from
+            .unwrap();
+    assert_eq!(
+        from.name.as_deref(),
+        Some(s.a.engine.cfg.device_name.as_str())
+    );
     // The old password does not approve, and changes nothing.
     let cfg = fs::read(s.b.home.path().join("config.json")).unwrap();
     assert!(

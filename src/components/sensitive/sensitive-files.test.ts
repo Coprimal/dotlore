@@ -46,8 +46,9 @@ describe("loadSensitiveFiles", () => {
     };
     trackedFilesMock.mockImplementation(async (slug) => files[slug]);
 
-    const groups = await loadSensitiveFiles();
+    const { projects: groups, failed } = await loadSensitiveFiles();
 
+    expect(failed).toEqual([]);
     expect(groups).toEqual([
       {
         slug: "zeta",
@@ -64,16 +65,17 @@ describe("loadSensitiveFiles", () => {
     ]);
   });
 
-  it("skips a project whose tracked files fail to load", async () => {
+  it("reports a project whose tracked files fail to load instead of dropping it", async () => {
     listRootsMock.mockResolvedValue([root("broken", "Broken"), root("ok", "Ok")]);
     trackedFilesMock.mockImplementation(async (slug) => {
       if (slug === "broken") throw new Error("root missing");
       return [file("app.env", "secret")];
     });
 
-    const groups = await loadSensitiveFiles();
+    const { projects, failed } = await loadSensitiveFiles();
 
-    expect(groups.map((g) => g.slug)).toEqual(["ok"]);
+    expect(projects.map((g) => g.slug)).toEqual(["ok"]);
+    expect(failed).toEqual([{ slug: "broken", displayName: "Broken", error: "root missing" }]);
   });
 });
 

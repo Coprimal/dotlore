@@ -244,7 +244,7 @@ export type LockPolicy =
 /** The synced `encryption_choice`; `null` = not asked yet on this cloud. */
 export type EncryptionChoice = "plain" | "encrypted";
 
-/** Mirrors `commands::EncryptionStatusDto` (snake_case fields, except `pendingChange`). */
+/** Mirrors `commands::EncryptionStatusDto` (snake_case fields, except `pendingChange` and `pendingFrom`). */
 export type EncryptionStatus = {
   /** The joined epoch is encrypted (format 2). */
   enabled: boolean;
@@ -268,6 +268,20 @@ export type EncryptionStatus = {
    * until then.
    */
   pendingChange?: "rekey" | "downgrade" | null;
+  /**
+   * Who the waiting epoch claims made it: a device name (`null` when no
+   * device of its id is known) and its Unix-seconds `created_at`. Untrusted:
+   * always shown as a claim.
+   */
+  pendingFrom?: PendingFrom | null;
+};
+
+/** Mirrors `engine::PendingFrom`. */
+export type PendingFrom = {
+  name: string | null;
+  created_at: number | null;
+  /** The claim names this Mac, which did not make the change. Display only. */
+  claimsThisMac: boolean;
 };
 
 /** Mirrors `engine::Seen`: the cloud state a choice dialog showed. */

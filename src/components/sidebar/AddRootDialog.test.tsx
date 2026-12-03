@@ -20,6 +20,7 @@ vi.mock("@/components/ui/dialog", () => {
 });
 
 const SLUG_ERROR = "Use lowercase letters, digits and single hyphens";
+const RESERVED_ERROR = "This name is reserved";
 
 function render(defaultSlug: string): string {
   const value = {
@@ -43,5 +44,16 @@ describe("AddRootDialog", () => {
     const good = render("proj-claude");
     expect(good).not.toContain(SLUG_ERROR);
     expect(good).not.toMatch(/<button(?=[^>]*type="submit")[^>]*\sdisabled=""/);
+  });
+
+  it("refuses a reserved epoch name with its own error, but not a near miss", () => {
+    const reserved = render("e-0123456789abcdef");
+    expect(reserved).toContain(RESERVED_ERROR);
+    expect(reserved).not.toContain(SLUG_ERROR);
+    expect(reserved).toMatch(/<button(?=[^>]*type="submit")[^>]*\sdisabled=""/);
+
+    const nearMiss = render("e-abc");
+    expect(nearMiss).not.toContain(RESERVED_ERROR);
+    expect(nearMiss).not.toMatch(/<button(?=[^>]*type="submit")[^>]*\sdisabled=""/);
   });
 });

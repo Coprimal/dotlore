@@ -1,5 +1,11 @@
 import { Lock } from "lucide-react";
-import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 
 import {
   PasswordInput,
@@ -35,6 +41,8 @@ export { requestUnlock };
 
 export type UnlockResult = { open: false } | { open: true; error: string };
 
+type PendingChange = EncryptionStatus["pendingChange"];
+
 /** `approve`: approve another Mac's new encryption password (R1). */
 export type UnlockMode = "unlock" | "approve";
 
@@ -45,14 +53,16 @@ export type UnlockMode = "unlock" | "approve";
  * fail, the approval's error shows unless it was only a wrong password (e.g.
  * "the new epoch is still downloading"). With the old password, Argon2 runs
  * twice, once per wrap; sync is paused while the change waits anyway.
+ * `pendingChange` may be the dialog's still-running read: a submit awaits it
+ * first (autofill + Enter can come before it resolves).
  */
 export function unlockAction(
   mode: UnlockMode,
-  pendingChange?: EncryptionStatus["pendingChange"],
+  pendingChange?: PendingChange | Promise<PendingChange>,
 ): (password: string) => Promise<void> {
   if (mode === "approve") return approveRekey;
-  if (pendingChange !== "rekey") return unlock;
   return async (password) => {
+    if ((await pendingChange) !== "rekey") return unlock(password);
     try {
       await approveRekey(password);
     } catch (approveErr) {
@@ -129,8 +139,9 @@ export function UnlockDialog({
   const [busy, setBusy] = useState(false);
   const [forgotOpen, setForgotOpen] = useState(initialForgotOpen);
   const [wipeOpen, setWipeOpen] = useState(false);
-  const [pendingChange, setPendingChange] =
-    useState<EncryptionStatus["pendingChange"]>(null);
+  const [pendingChange, setPendingChange] = useState<PendingChange>(null);
+  // This open's `encryptionStatus()` read; a submit awaits the same promise.
+  const pendingRead = useRef<Promise<PendingChange> | null>(null);
 
   // The dialog stays mounted: start fresh every time it opens, and drop a
   // typed password however it closes (Cancel, Escape, success).
@@ -148,13 +159,16 @@ export function UnlockDialog({
   useEffect(() => {
     if (approve || !open) return;
     let live = true;
-    void encryptionStatus()
-      .then((status) => {
-        if (live) setPendingChange(status.pendingChange ?? null);
-      })
-      .catch(() => {});
+    const read = encryptionStatus()
+      .then((status) => status.pendingChange ?? null)
+      .catch(() => null);
+    pendingRead.current = read;
+    void read.then((change) => {
+      if (live) setPendingChange(change);
+    });
     return () => {
       live = false;
+      pendingRead.current = null;
     };
   }, [approve, open]);
 
@@ -180,7 +194,10 @@ export function UnlockDialog({
     if (busy || password.length === 0) return;
     setBusy(true);
     setError(null);
-    const result = await submitUnlock(unlockAction(mode, pendingChange), password);
+    const result = await submitUnlock(
+      unlockAction(mode, pendingRead.current ?? pendingChange),
+      password,
+    );
     setBusy(false);
     if (result.open) {
       setError(result.error);
@@ -208,7 +225,9 @@ export function UnlockDialog({
               <DialogDescription>
                 {approve
                   ? "Another Mac changed the encryption password. Enter the new password to keep syncing on this Mac."
-                  : "Enter the encryption password to read and sync sensitive files."}
+                  : pendingChange === "rekey"
+                    ? "Another Mac changed the encryption password. Enter the new password set there to keep syncing; the old password still unlocks this Mac."
+                    : "Enter the encryption password to read and sync sensitive files."}
               </DialogDescription>
             </DialogHeader>
             <div className="flex flex-col gap-2">

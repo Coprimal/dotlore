@@ -115,18 +115,22 @@ export function seenFor(
  * the engine refuses instead of silently overriding it for every Mac. They
  * wait for a merged status, as the engine refuses `seen` before that. The
  * forgot-password wipe encrypts without `seen`, so a locked Mac can still
- * reset.
+ * reset. `escape`: another Mac's change waits for this Mac (R1), so the
+ * paused cloud never reads as merged; the wipe is then the way out, plain or
+ * encrypting, and carries no `seen`.
  */
 export function wipeRequest(
   encrypt: boolean,
   form: PasswordForm,
   status: EncryptionStatus | null,
   compareAndSet: boolean,
+  escape = false,
 ): WipeOptions | null {
   if (encrypt && !passwordGate(form).ok) return null;
-  if (encrypt && !compareAndSet) {
+  if (encrypt && (escape || !compareAndSet)) {
     return { encrypt: true, password: form.password };
   }
+  if (escape) return { encrypt: false };
   if (status === null || !status.settings_merged) return null;
   const seen = { epoch_id: status.epoch_id, choice: status.choice };
   return encrypt
@@ -223,16 +227,19 @@ export function WipeCloudDataAlert({
   const gate = passwordGate(form);
   const seen = seenFor(pinned, status);
   const changed = seen === CLOUD_CHANGED;
+  // This dialog's own latest read, not the host's: a change still waits.
+  const escape = (status?.pendingChange ?? null) !== null;
   const request = wipeRequest(
     encrypt,
     form,
     changed ? null : seen,
     compareAndSet,
+    escape,
   );
   const outdated = status?.outdated_devices ?? [];
   const turnsOff = !encrypt && status?.enabled === true;
   const statusHint =
-    changed && (!encrypt || compareAndSet)
+    changed && !escape && (!encrypt || compareAndSet)
       ? "The cloud changed while this dialog was open — close and reopen it."
       : request !== null || (encrypt && !gate.ok)
         ? null
@@ -274,7 +281,7 @@ export function WipeCloudDataAlert({
           <AlertDialogTitle>Wipe all synced data?</AlertDialogTitle>
           <AlertDialogDescription>
             This deletes everything Dotlore has synced to your cloud folder,
-            for every machine, and rebuilds each project from what it tracks
+            for every Mac, and rebuilds each project from what it tracks
             now. Files in your projects are not touched. Your other Macs
             sync again by themselves once they run an up-to-date Dotlore.
           </AlertDialogDescription>
@@ -301,7 +308,7 @@ export function WipeCloudDataAlert({
           )}
           {encrypt && (
             <>
-              {!compareAndSet && (
+              {(!compareAndSet || escape) && (
                 <p className="text-xs text-size-warning">
                   This replaces the encryption key for every Mac, including a
                   key another Mac set moments ago.

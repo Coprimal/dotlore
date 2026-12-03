@@ -682,6 +682,7 @@ impl Repo {
             list.sort_by_key(|(seq, _)| *seq);
         }
 
+        let regular_file = |p: &str| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
         loop {
             let mut fetched_any = false;
             for (device, list) in &by_device {
@@ -696,10 +697,17 @@ impl Repo {
                         continue;
                     }
                     let Some(path) = path.to_str() else { break };
-                    if !self.git.run(&["bundle", "verify", path])?.status.success() {
+                    // Listed as a regular file, but the cloud folder can swap
+                    // it since: still one (no symlink, no FIFO) right before
+                    // git opens it, or the chain stops here as for a stub.
+                    if !regular_file(path)
+                        || !self.git.run(&["bundle", "verify", path])?.status.success()
+                    {
                         break;
                     }
-                    if !self.git.run(&["fetch", path, &refspec])?.status.success() {
+                    if !regular_file(path)
+                        || !self.git.run(&["fetch", path, &refspec])?.status.success()
+                    {
                         break;
                     }
                     provider_slot(&mut state, &key, &cloud.base)?

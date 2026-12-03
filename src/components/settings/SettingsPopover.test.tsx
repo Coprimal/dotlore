@@ -15,7 +15,11 @@ import {
   SettingsGeneral,
   SettingsSync,
 } from "./SettingsPopover";
-import { choiceAction, selectedOption } from "./EncryptionSettings";
+import {
+  choiceAction,
+  downgradeConfirmed,
+  selectedOption,
+} from "./EncryptionSettings";
 import {
   CLOUD_CHANGED,
   defaultEncrypt,
@@ -884,6 +888,16 @@ describe("Wipe cloud data", () => {
     for (const [name, encrypt, form, status, compareAndSet, want] of cases) {
       expect(wipeRequest(encrypt, form, status, compareAndSet), name).toEqual(want);
     }
+    // Another Mac's change waits (R1): the paused cloud never reads as
+    // merged, so the wipe that is the way out carries no `seen`.
+    const escapes: [string, boolean, PasswordForm, unknown][] = [
+      ["plain escape", false, empty, { encrypt: false }],
+      ["encrypting escape", true, GOOD_FORM, { encrypt: true, password: GOOD_PASSWORD }],
+      ["encrypting escape, gate closed", true, empty, null],
+    ];
+    for (const [name, encrypt, form, want] of escapes) {
+      expect(wipeRequest(encrypt, form, UNMERGED, true, true), name).toEqual(want);
+    }
   });
 
   it("acts on the first merged status since open, and blocks once the cloud moved on", () => {
@@ -922,6 +936,27 @@ describe("Wipe cloud data", () => {
       password: GOOD_PASSWORD,
     });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("wipes plain without seen while another Mac's change waits", async () => {
+    // The paused cloud never reads as merged; this used to hang on "Reading".
+    const { html } = renderAlert(
+      {},
+      {
+        initialStatus: {
+          ...PLAIN_STATUS,
+          enabled: true,
+          settings_merged: false,
+          joining: true,
+          pendingChange: "rekey",
+        },
+      },
+    );
+    expect(html).not.toContain("Reading the cloud folder");
+
+    await clickWipe();
+
+    expect(wipeCloudData).toHaveBeenCalledWith({ encrypt: false });
   });
 
   it("hides the button when there is no provider dir", () => {
@@ -969,6 +1004,19 @@ describe("Encryption choice", () => {
     expect(choiceAction(UNDECIDED, "plain")).toBe("set-plain");
     expect(choiceAction(PLAIN_STATUS, "plain")).toBe("none");
     expect(choiceAction(ENCRYPTED, "encrypt")).toBe("none");
+  });
+
+  it("turns encryption off only once the phrase is typed", () => {
+    const cases: [string, boolean][] = [
+      ["turn off", true],
+      ["  Turn OFF ", true],
+      ["", false],
+      ["turn of", false],
+      ["turn off now", false],
+    ];
+    for (const [typed, want] of cases) {
+      expect(downgradeConfirmed(typed), typed).toBe(want);
+    }
   });
 });
 

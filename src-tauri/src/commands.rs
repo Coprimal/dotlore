@@ -31,9 +31,9 @@ use crate::crypt::{self, IdentityHandle};
 use crate::daemon::{Cmd, SharedEngine};
 use crate::engine::{
     self, AddRootStart, ConflictView, DeletedFile, Engine, EntryKind, EntryView, HistoryVersion,
-    ImportAgentsReport, InspectedEntry, PendingChange, ResolutionSnapshot, ResolveOutcome,
-    RestoreChoice, RestoreResult, RootStatus, Seen, SiblingView, TrackOutcome, TrackedFile,
-    TrackedPlan, TrackedStats, WipeReport, MAX_PREVIEW_BYTES,
+    ImportAgentsReport, InspectedEntry, PendingChange, PendingFrom, ResolutionSnapshot,
+    ResolveOutcome, RestoreChoice, RestoreResult, RootStatus, Seen, SiblingView, TrackOutcome,
+    TrackedFile, TrackedPlan, TrackedStats, WipeReport, MAX_PREVIEW_BYTES,
 };
 use crate::git;
 use crate::mirror;
@@ -177,6 +177,9 @@ pub struct EncryptionStatusDto {
     /// A newer epoch waiting for [`approve_rekey`] or [`confirm_downgrade`].
     #[serde(rename = "pendingChange")]
     pub pending_change: Option<PendingChange>,
+    /// Who the waiting epoch claims made it, and when (never trusted).
+    #[serde(rename = "pendingFrom")]
+    pub pending_from: Option<PendingFrom>,
 }
 
 /// Whether first-run onboarding still has to run.
@@ -242,11 +245,20 @@ fn resolve_in_root(root: &config::Root, rel: &str) -> Result<PathBuf> {
 /// engine mutex: `load_cfg` blocks on the home lock, a daemon cycle holds that
 /// lock for each [`Engine::sync_root`], and a `flock` on the main thread
 /// freezes the window.
+///
+/// `forget_status` is for the App's discovery on a fresh page and at the
+/// tour's end only: these rows are all `Checking`, so the next status goes
+/// out even when unchanged and replaces them. Other readers (the Sensitive
+/// panel, the upgrade prompt) leave the gate alone, or each read would force
+/// one extra status emit.
 #[tauri::command]
-pub async fn list_roots(state: State<'_, AppState>) -> Result<Vec<RootRow>, String> {
-    // These rows are all `Checking`: the next status goes out even when
-    // unchanged, so a new page (or the tour's end) gets the real ones.
-    state.status_gate.forget();
+pub async fn list_roots(
+    state: State<'_, AppState>,
+    forget_status: Option<bool>,
+) -> Result<Vec<RootRow>, String> {
+    if forget_status == Some(true) {
+        state.status_gate.forget();
+    }
     let home = state.home.clone();
     let home_dir = state.home_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1366,6 +1378,62 @@ pub fn builtin_sensitive_patterns() -> Vec<String> {
         .collect()
 }
 
+/// Which secret list matches `rel` in `slug`: the builtin floor (fixed, so
+/// the tree never offers Unmark for it) and the stored list. `builtin_only`
+/// answers the builtin floor alone (`custom` false) without the engine
+/// lock, so a context menu never waits for a sync cycle.
+#[tauri::command]
+pub async fn sensitive_match(
+    state: State<'_, AppState>,
+    slug: String,
+    rel: String,
+    builtin_only: Option<bool>,
+) -> Result<project::SensitiveMatch, String> {
+    if builtin_only == Some(true) {
+        return builtin_match(&slug, &rel);
+    }
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        sensitive_match_in(
+            &engine.lock().unwrap_or_else(PoisonError::into_inner),
+            &slug,
+            &rel,
+        )
+    })
+    .await
+    .map_err(front_msg)?
+}
+
+/// [`sensitive_match`] on a locked engine. `rel` is untrusted: anything but
+/// a plain relative path is refused before it reaches the matcher, which
+/// panics on a rooted path.
+fn sensitive_match_in(
+    engine: &Engine,
+    slug: &str,
+    rel: &str,
+) -> Result<project::SensitiveMatch, String> {
+    if rel.is_empty() || !picker_rel_ok(rel) {
+        return Err(front_msg(format!("unsafe path {rel}")));
+    }
+    if !engine.cfg.roots.iter().any(|r| r.slug == slug) {
+        return Err(front_msg(format!("unknown root {slug}")));
+    }
+    Ok(engine.sensitive_matcher().matched_by(Path::new(rel)))
+}
+
+/// [`sensitive_match`]'s builtin-only answer, from the static builtin
+/// matcher. With no engine to name its roots, `slug` is checked for form
+/// only; `rel` as in [`sensitive_match_in`].
+fn builtin_match(slug: &str, rel: &str) -> Result<project::SensitiveMatch, String> {
+    if rel.is_empty() || !picker_rel_ok(rel) {
+        return Err(front_msg(format!("unsafe path {rel}")));
+    }
+    if !crate::repo::valid_slug(slug) {
+        return Err(front_msg(format!("unknown root {slug}")));
+    }
+    Ok(project::SensitiveMatcher::default_secret().matched_by(Path::new(rel)))
+}
+
 #[tauri::command]
 pub async fn set_sensitive_patterns(
     app: AppHandle,
@@ -2360,6 +2428,7 @@ fn encryption_status_sync(
         enabled_by: info.enabled_by,
         key_cached: info.key_cached,
         pending_change: info.pending_change,
+        pending_from: info.pending_from,
     })
 }
 
@@ -4061,7 +4130,9 @@ mod tests {
 
         // Sticky: no longer Secret by pattern, but its staged blob is still
         // an envelope, so the resolution stays Secret. Opened unlocked: a
-        // sealed side is refused while locked.
+        // sealed side is refused while locked. Unlocked first: a locked Mac
+        // cannot drop the custom `vault.txt` line.
+        unlock_sync(&fx.engine.home.clone(), &key, PASSWORD).unwrap();
         fx.engine
             .set_sensitive_patterns(vec!["*.pem".into()])
             .unwrap();
@@ -4070,9 +4141,54 @@ mod tests {
             None,
             "still Secret by pattern"
         );
-        unlock_sync(&fx.engine.home.clone(), &key, PASSWORD).unwrap();
         let (_, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
         assert!(dto.secret, "a sticky resolution is not marked Secret");
+    }
+
+    /// `sensitive_match` names each list that matches, from the engine's
+    /// stored list, and refuses a rel that is not a plain relative path.
+    #[test]
+    fn sensitive_match_names_the_builtin_and_the_custom_list() {
+        let mut fx = fixture();
+        let slug = fx.slug.clone();
+        fx.engine
+            .set_sensitive_patterns(vec!["/notes/plan.md".into(), "*.key".into()])
+            .unwrap();
+        for (rel, builtin, custom) in [
+            ("certs/server.pem", true, false),
+            ("notes/plan.md", false, true),
+            ("certs/server.key", true, true),
+            ("CLAUDE.md", false, false),
+        ] {
+            assert_eq!(
+                sensitive_match_in(&fx.engine, &slug, rel),
+                Ok(project::SensitiveMatch { builtin, custom }),
+                "{rel}"
+            );
+        }
+        for rel in ["", "/etc/passwd", "../x.key", "a/../b.key", "./a.key"] {
+            assert!(
+                sensitive_match_in(&fx.engine, &slug, rel).is_err(),
+                "{rel:?}"
+            );
+        }
+        assert!(sensitive_match_in(&fx.engine, "nope", "CLAUDE.md").is_err());
+        // The menu's builtin-only answer never takes the engine: the same
+        // builtin column, no custom list, the same refusals.
+        for (rel, builtin) in [("certs/server.pem", true), ("notes/plan.md", false)] {
+            assert_eq!(
+                builtin_match(&slug, rel),
+                Ok(project::SensitiveMatch {
+                    builtin,
+                    custom: false
+                }),
+                "{rel}"
+            );
+        }
+        for rel in ["", "/etc/passwd", "../x.key", "a/../b.key", "./a.key"] {
+            assert!(builtin_match(&slug, rel).is_err(), "{rel:?}");
+        }
+        assert!(builtin_match("../nope", "CLAUDE.md").is_err());
     }
 
     /// A conflict side over the preview cap is held by its size only and
@@ -4483,9 +4599,23 @@ mod tests {
             encryption_status_sync(&mut fx.engine, &IdentityHandle::default()).unwrap();
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json.get("pendingChange"), Some(&serde_json::Value::Null));
+        assert_eq!(json.get("pendingFrom"), Some(&serde_json::Value::Null));
         status.pending_change = Some(PendingChange::Rekey);
+        status.pending_from = Some(PendingFrom {
+            name: Some("Mac B Air".into()),
+            created_at: Some(1_700_000_000),
+            claims_this_mac: false,
+        });
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["pendingChange"], "rekey");
+        assert_eq!(
+            json["pendingFrom"],
+            serde_json::json!({
+                "name": "Mac B Air",
+                "created_at": 1_700_000_000,
+                "claimsThisMac": false
+            })
+        );
     }
 
     /// `settings_merged` stays false while a peer's newest settings file is

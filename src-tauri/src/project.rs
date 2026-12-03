@@ -125,6 +125,13 @@ fn pattern_matcher<S: AsRef<str>>(patterns: &[S]) -> Result<Gitignore> {
     builder.build().context("building sensitive matcher")
 }
 
+/// Which secret list matches a path; see [`SensitiveMatcher::matched_by`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct SensitiveMatch {
+    pub builtin: bool,
+    pub custom: bool,
+}
+
 /// Gitignore-style matcher for secret paths: the builtin `SECRET_PATTERNS`
 /// floor and a custom list, each matched on its own, so a custom `!` line
 /// can never unmark a builtin match. `TOKEN_HINT_PATTERNS` stay builtin.
@@ -149,6 +156,17 @@ impl SensitiveMatcher {
         SensitiveMatcher {
             builtin: builtin_secret(),
             custom: Gitignore::empty(),
+        }
+    }
+
+    /// Which list matches a root-relative path, each on its own: the
+    /// builtin floor, the custom list, or both. [`Self::classify`] calls it
+    /// Secret when either is true.
+    pub fn matched_by(&self, rel: &Path) -> SensitiveMatch {
+        let hit = |m: &Gitignore| m.matched_path_or_any_parents(rel, false).is_ignore();
+        SensitiveMatch {
+            builtin: hit(&self.builtin),
+            custom: hit(&self.custom),
         }
     }
 

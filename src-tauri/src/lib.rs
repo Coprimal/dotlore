@@ -129,6 +129,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::set_default_patterns,
             commands::sensitive_patterns,
             commands::builtin_sensitive_patterns,
+            commands::sensitive_match,
             commands::set_sensitive_patterns,
             commands::pattern_catalogs,
             commands::set_pattern_catalog,

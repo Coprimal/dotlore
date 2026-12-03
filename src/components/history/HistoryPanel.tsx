@@ -27,6 +27,7 @@ import {
   restoreHistory,
 } from "@/lib/ipc";
 import { useRoots } from "@/lib/roots";
+import { relativeTime } from "@/lib/time";
 import {
   isLockedError,
   type DeletedFile,
@@ -38,18 +39,6 @@ import {
 import { cn } from "@/lib/utils";
 
 const NOTICE = "History is kept on this Mac only.";
-
-/** "Just now", "N min ago", "N h ago", "N d ago", then the date. */
-export function relativeTime(secs: number, now: Date): string {
-  const mins = Math.floor((now.getTime() / 1000 - secs) / 60);
-  if (mins < 1) return "Just now";
-  if (mins < 60) return `${mins} min ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours} h ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days} d ago`;
-  return new Date(secs * 1000).toLocaleDateString();
-}
 
 function absoluteTime(secs: number): string {
   return new Date(secs * 1000).toLocaleString();
@@ -239,9 +228,9 @@ function Preview({
     );
   }
   if (content.too_large) {
-    return <Message>{`File too large to preview (${content.bytes_len} bytes)`}</Message>;
+    return <Message>{`File too large to preview (${formatBytes(content.bytes_len)})`}</Message>;
   }
-  if (content.binary) return <Message>{`Binary file — ${content.bytes_len} bytes`}</Message>;
+  if (content.binary) return <Message>{`Binary file — ${formatBytes(content.bytes_len)}`}</Message>;
   if (content.text === null) return <Message>Could not preview this file.</Message>;
   return (
     <ScrollArea className="min-h-0 flex-1">

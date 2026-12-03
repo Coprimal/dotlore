@@ -60,11 +60,13 @@ import {
   setLockPolicy,
 } from "@/lib/ipc";
 import { useRoots, useTaskLabel } from "@/lib/roots";
+import { relativeTime } from "@/lib/time";
 import {
   cloudChangedNotice,
   undecided,
   type EncryptionStatus,
   type LockPolicy,
+  type PendingFrom,
   type SessionPayload,
 } from "@/lib/types";
 
@@ -181,6 +183,30 @@ const PENDING_NOTICES: Record<"rekey" | "downgrade", string> = {
 
 const APPROVE_LABEL = "Unlock with the new password…";
 const DOWNGRADE_LABEL = "Turn encryption off on this Mac";
+const ESCAPE_WIPE_LABEL = "Wipe cloud data…";
+
+/** What the user types to confirm a downgrade. */
+const DOWNGRADE_PHRASE = "turn off";
+
+/** Whether `typed` is the downgrade phrase (trimmed, any case). */
+export function downgradeConfirmed(typed: string): boolean {
+  return typed.trim().toLowerCase() === DOWNGRADE_PHRASE;
+}
+
+/**
+ * The waiting epoch's own claim of where it comes from. Always "claims":
+ * anyone who can write to the cloud folder can put any name and time there.
+ * A claim naming this Mac is false: this Mac never waits for its own change.
+ */
+function pendingClaim(from: PendingFrom | null | undefined): string {
+  const thisMac = from?.claimsThisMac === true;
+  const name = thisMac ? "this Mac" : (from?.name ?? "an unknown Mac");
+  const at = from?.created_at ?? null;
+  const when = at === null ? null : relativeTime(at, new Date());
+  const lower = when === "Just now" ? "just now" : when;
+  const claim = `Claims to come from ${name}${lower === null ? "" : `, ${lower}`}`;
+  return thisMac ? `${claim}, which did not make this change.` : `${claim}.`;
+}
 
 function TipButton({
   label,
@@ -263,27 +289,45 @@ export function EncryptionSettings() {
               {PENDING_NOTICES[pending]}
             </p>
             <p className="text-xs text-muted-foreground">
+              {pendingClaim(status.pendingFrom)}
+            </p>
+            <p className="text-xs text-muted-foreground">
               Did not make this change? Leave it waiting, and wipe the cloud
               data to set your own password again.
             </p>
-            {pending === "rekey" ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {pending === "rekey" ? (
+                <TipButton
+                  label={APPROVE_LABEL}
+                  size="sm"
+                  onClick={() => setApproveOpen(true)}
+                >
+                  {APPROVE_LABEL}
+                </TipButton>
+              ) : (
+                <TipButton
+                  label={DOWNGRADE_LABEL}
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDowngradeOpen(true)}
+                >
+                  {DOWNGRADE_LABEL}
+                </TipButton>
+              )}
               <TipButton
-                label={APPROVE_LABEL}
-                size="sm"
-                onClick={() => setApproveOpen(true)}
-              >
-                {APPROVE_LABEL}
-              </TipButton>
-            ) : (
-              <TipButton
-                label={DOWNGRADE_LABEL}
+                label={ESCAPE_WIPE_LABEL}
                 variant="outline"
                 size="sm"
-                onClick={() => setDowngradeOpen(true)}
+                className="text-destructive hover:text-destructive"
+                disabled={locked || running}
+                onClick={() => {
+                  setWipeEncrypt(true);
+                  setWipeOpen(true);
+                }}
               >
-                {DOWNGRADE_LABEL}
+                {ESCAPE_WIPE_LABEL}
               </TipButton>
-            )}
+            </div>
           </div>
         </section>
       )}
@@ -431,6 +475,7 @@ export function EncryptionSettings() {
         }}
       />
       <ConfirmDowngradeAlert
+        from={status.pendingFrom}
         open={downgradeOpen}
         onOpenChange={(open) => {
           setDowngradeOpen(open);
@@ -441,22 +486,32 @@ export function EncryptionSettings() {
   );
 }
 
-/** Confirm another Mac's switch to no encryption (R1); stays open on an error. */
+/**
+ * Confirm another Mac's switch to no encryption (R1): shows the change's
+ * claimed source, and enables only once [`DOWNGRADE_PHRASE`] is typed.
+ * Stays open on an error.
+ */
 function ConfirmDowngradeAlert({
+  from,
   open,
   onOpenChange,
 }: {
+  from: PendingFrom | null | undefined;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [typed, setTyped] = useState("");
+  const confirmed = downgradeConfirmed(typed);
 
   async function confirm() {
+    if (busy || !confirmed) return;
     setBusy(true);
     setError(null);
     try {
       await confirmDowngrade();
+      setTyped("");
       onOpenChange(false);
     } catch (err) {
       setError(errorMessage(err, "Could not turn encryption off"));
@@ -469,7 +524,10 @@ function ConfirmDowngradeAlert({
     <AlertDialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) setError(null);
+        if (!next) {
+          setError(null);
+          setTyped("");
+        }
         onOpenChange(next);
       }}
     >
@@ -481,6 +539,23 @@ function ConfirmDowngradeAlert({
             files readable through the cloud folder, from this Mac too.
           </AlertDialogDescription>
         </AlertDialogHeader>
+        <div className="flex flex-col gap-2">
+          <p className="text-xs text-muted-foreground">{pendingClaim(from)}</p>
+          <label htmlFor="downgrade-phrase" className="text-xs">
+            Type "{DOWNGRADE_PHRASE}" to confirm
+          </label>
+          <Input
+            id="downgrade-phrase"
+            autoComplete="off"
+            spellCheck={false}
+            value={typed}
+            disabled={busy}
+            onChange={(event) => {
+              setTyped(event.target.value);
+              setError(null);
+            }}
+          />
+        </div>
         {error !== null && <p className="text-xs text-destructive">{error}</p>}
         <AlertDialogFooter>
           <Tooltip>
@@ -494,7 +569,7 @@ function ConfirmDowngradeAlert({
           <TipButton
             label="Turn encryption off"
             variant="destructive"
-            disabled={busy}
+            disabled={busy || !confirmed}
             onClick={() => {
               void confirm();
             }}

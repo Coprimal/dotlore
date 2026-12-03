@@ -1,3 +1,5 @@
+import type { SensitiveMatch } from "@/lib/ipc";
+
 /**
  * Anchored gitignore line for `rel`: glob metacharacters escaped, and each
  * trailing whitespace character wrapped in a one-character `{c}` group so the
@@ -25,47 +27,41 @@ export function withoutSensitivePattern(patterns: string[], pattern: string): st
   return patterns.filter((line) => line.trim() !== wanted);
 }
 
+/** Whether the custom list holds the exact line "Mark as sensitive" adds for `rel`. */
+export function markedPatternListed(rel: string, customPatterns: readonly string[]): boolean {
+  const wanted = sensitivePatternFor(rel).trim();
+  return customPatterns.some((line) => line.trim() === wanted);
+}
+
 /**
  * Unmark is offered only for a path that "Mark as sensitive" marked: the
- * custom list holds the exact line `sensitivePatternFor(rel)` and no builtin
- * pattern matches the path (builtins stay fixed). Another custom line that
- * also matches keeps the file sensitive after Unmark.
+ * custom list holds the exact line `sensitivePatternFor(rel)`, and the
+ * backend's `sensitive_match` says no builtin pattern matches the path
+ * (builtins stay fixed). Another custom line that also matches keeps the
+ * file sensitive after Unmark.
  */
 export function canUnmarkSensitive(
   rel: string,
   customPatterns: readonly string[],
-  builtinPatterns: readonly string[],
+  match: SensitiveMatch,
 ): boolean {
-  const wanted = sensitivePatternFor(rel).trim();
-  if (!customPatterns.some((line) => line.trim() === wanted)) return false;
-  return !builtinMatches(rel, builtinPatterns);
+  return markedPatternListed(rel, customPatterns) && !match.builtin;
 }
 
 /**
- * The backend's builtin check for the shape `SECRET_PATTERNS` has: slash-free
- * lines with `*` / `?` wildcards and `!` negations. Like gitignore's
- * `matched_path_or_any_parents`, the file name is tried first, then each
- * parent folder name; at each level the last matching line wins. Only decides
- * whether a menu item shows: the backend keeps the builtin floor.
+ * The list Mark's Undo writes: `current` without `pattern`, or null when
+ * `current` is no longer exactly the list Mark wrote (`written`). Something
+ * else changed the list since, and an Undo must never remove a line added by
+ * hand in Settings.
  */
-function builtinMatches(rel: string, patterns: readonly string[]): boolean {
-  const lines = patterns.map((line) => {
-    const negated = line.startsWith("!");
-    return { negated, glob: globRegex(negated ? line.slice(1) : line) };
-  });
-  const segments = rel.split("/");
-  for (let level = segments.length - 1; level >= 0; level -= 1) {
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      if (lines[index].glob.test(segments[level])) return !lines[index].negated;
-    }
-  }
-  return false;
-}
-
-function globRegex(glob: string): RegExp {
-  const body = glob
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, "[^/]*")
-    .replace(/\?/g, "[^/]");
-  return new RegExp(`^${body}$`);
+export function undoMarkPatterns(
+  current: readonly string[],
+  written: readonly string[],
+  pattern: string,
+): string[] | null {
+  const same =
+    current.length === written.length &&
+    current.every((line, index) => line.trim() === written[index].trim());
+  if (!same) return null;
+  return withoutSensitivePattern([...current], pattern);
 }

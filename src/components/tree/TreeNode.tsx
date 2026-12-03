@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useRef, useState } from "react";
 
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -97,7 +97,10 @@ type TreeNodeProps = {
   onMarkSensitive?: (rel: string) => void;
   /** Removes the pattern "Mark as sensitive" added; offered for `unmarkableRels` only. */
   onUnmarkSensitive?: (rel: string) => void;
+  /** Candidates (the Mark line is listed); `checkUnmark` decides when the menu opens. */
   unmarkableRels?: ReadonlySet<string>;
+  /** Asks the backend whether Unmark applies to a candidate; false on any doubt. */
+  checkUnmark?: (rel: string) => Promise<boolean>;
   /** Disables both Mark and Unmark (Dotlore is locked). */
   markSensitiveDisabled?: boolean;
   onHistory?: (rel: string) => void;
@@ -132,10 +135,32 @@ export const TreeNode = memo(function TreeNodeRow({
   onMarkSensitive,
   onUnmarkSensitive,
   unmarkableRels,
+  checkUnmark,
   markSensitiveDisabled,
   onHistory,
   tabPath = null,
 }: TreeNodeProps) {
+  // The Unmark check runs when this row's menu opens, never per render: null
+  // while it runs (the item shows "Checking…"), then the backend's answer.
+  const [unmarkAllowed, setUnmarkAllowed] = useState<boolean | null>(null);
+  const unmarkRequest = useRef(0);
+  const unmarkCandidate =
+    !!onUnmarkSensitive &&
+    !!checkUnmark &&
+    node.kind === "file" &&
+    !!unmarkableRels?.has(node.path);
+
+  function onMenuOpenChange(menuOpen: boolean) {
+    if (!menuOpen || !unmarkCandidate || !checkUnmark) return;
+    const request = ++unmarkRequest.current;
+    setUnmarkAllowed(null);
+    void checkUnmark(node.path)
+      .catch(() => false)
+      .then((allowed) => {
+        if (request === unmarkRequest.current) setUnmarkAllowed(allowed);
+      });
+  }
+
   const status = nodeStatus(node, conflictSet);
   const weight = nodeWeight(node, maxFileBytes);
   const selected = node.kind === "file" && selectedRel === node.path;
@@ -172,7 +197,7 @@ export const TreeNode = memo(function TreeNodeRow({
 
   return (
     <>
-      <ContextMenu>
+      <ContextMenu onOpenChange={onMenuOpenChange}>
         <ContextMenuTrigger
           render={
             <div
@@ -267,12 +292,12 @@ export const TreeNode = memo(function TreeNodeRow({
               Mark as sensitive
             </ContextMenuItem>
           ) : null}
-          {onUnmarkSensitive && node.kind === "file" && unmarkableRels?.has(node.path) ? (
+          {onUnmarkSensitive && unmarkCandidate && unmarkAllowed !== false ? (
             <ContextMenuItem
-              disabled={markSensitiveDisabled ?? false}
+              disabled={unmarkAllowed === null || (markSensitiveDisabled ?? false)}
               onClick={() => onUnmarkSensitive(node.path)}
             >
-              Unmark as sensitive
+              {unmarkAllowed === null ? "Checking…" : "Unmark as sensitive"}
             </ContextMenuItem>
           ) : null}
           {target ? (
@@ -327,6 +352,7 @@ export const TreeNode = memo(function TreeNodeRow({
               onMarkSensitive={onMarkSensitive}
               onUnmarkSensitive={onUnmarkSensitive}
               unmarkableRels={unmarkableRels}
+              checkUnmark={checkUnmark}
               markSensitiveDisabled={markSensitiveDisabled}
               onHistory={onHistory}
               tabPath={tabPathWithin(tabPath, child.path)}

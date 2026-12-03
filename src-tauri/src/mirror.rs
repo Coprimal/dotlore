@@ -89,7 +89,7 @@ impl ReincludeGuard {
         Ok(ReincludeGuard {
             never: build_ignore(root, never_text)?,
             builtin: build_ignore(root, &NEVER_REINCLUDE.join("\n"))?,
-            floor: build_ignore(root, &NEVER_FLOOR.join("\n"))?,
+            floor: build_floor(root)?,
             sensitive: sensitive.into(),
         })
     }
@@ -1211,6 +1211,17 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 }
 
 // --- root -> staging ------------------------------------------------------
+
+/// `NEVER_FLOOR`, matched case-insensitively: APFS is, so `/AUTH.json` is
+/// the same file as `/auth.json`. User lists keep git's case-sensitive rule.
+fn build_floor(root: &Path) -> Result<Gitignore> {
+    let mut b = GitignoreBuilder::new(root);
+    b.case_insensitive(true)?;
+    for line in NEVER_FLOOR {
+        b.add_line(None, line)?;
+    }
+    Ok(b.build()?)
+}
 
 pub(crate) fn build_ignore(root: &Path, ignore_text: &str) -> Result<Gitignore> {
     let mut b = GitignoreBuilder::new(root);
@@ -2655,6 +2666,27 @@ mod tests {
         live.sort();
 
         assert_eq!(live, vec![(PathBuf::from("docs/big.log"), 9, true)]);
+    }
+
+    /// APFS is case-insensitive, so `/AUTH.json` is the floor's `/auth.json`:
+    /// the floor blocks a case variant even with an empty never-list.
+    #[test]
+    fn the_floor_blocks_case_variants() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        for rel in ["AUTH.json", ".Credentials.json", "keep.md"] {
+            put(&root.join(rel), "x");
+        }
+
+        to_staging_guarded(
+            &root,
+            &staging,
+            &["AUTH.json", ".Credentials.json", "keep.md"],
+            "",
+            "",
+        );
+
+        assert_eq!(files(&staging), vec!["keep.md".to_string()]);
     }
 
     #[test]

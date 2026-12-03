@@ -1,3 +1,4 @@
+import { errorMessage } from "@/lib/errors";
 import { listRoots, trackedFiles } from "@/lib/ipc";
 import { compareAlpha, compareRoots } from "@/lib/order";
 import type { RootRow, TrackedFile } from "@/lib/types";
@@ -10,24 +11,39 @@ export type SensitiveProject = {
   files: TrackedFile[];
 };
 
+/** A project whose tracked files failed to load, with the raw error. */
+export type SensitiveFailure = {
+  slug: string;
+  displayName: string;
+  error: string;
+};
+
 /**
- * Every project's Secret files, sorted by project name then path.
- * A project whose files fail to load is skipped.
+ * Every project's Secret files, sorted by project name then path, and the
+ * projects whose files failed to load (never dropped silently).
  */
-export async function loadSensitiveFiles(): Promise<SensitiveProject[]> {
+export async function loadSensitiveFiles(): Promise<{
+  projects: SensitiveProject[];
+  failed: SensitiveFailure[];
+}> {
   const roots = [...(await listRoots())].sort(compareRoots);
   const results = await Promise.allSettled(roots.map((row) => trackedFiles(row.slug)));
-  const groups: SensitiveProject[] = [];
+  const projects: SensitiveProject[] = [];
+  const failed: SensitiveFailure[] = [];
   roots.forEach((row, i) => {
     const result = results[i];
-    if (result.status === "rejected") return;
+    if (result.status === "rejected") {
+      const error = errorMessage(result.reason, "Could not list tracked files");
+      failed.push({ slug: row.slug, displayName: row.name, error });
+      return;
+    }
     const files = result.value
       .filter((f) => f.sensitivity === "secret")
       .sort((a, b) => compareAlpha(a.rel, b.rel));
     if (files.length === 0) return;
-    groups.push({ slug: row.slug, displayName: row.name, root: row.path, files });
+    projects.push({ slug: row.slug, displayName: row.name, root: row.path, files });
   });
-  return groups;
+  return { projects, failed };
 }
 
 /**

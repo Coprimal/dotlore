@@ -32,6 +32,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::crypt;
 use crate::git::Git;
+use crate::mirror;
 use crate::project::{self, EntryList};
 use crate::repo::{self, Transaction, Winner};
 
@@ -157,7 +158,7 @@ pub fn resolve(tx: &Transaction, live: &Path, siblings: &[PathBuf], content: &[u
         },
         None => None,
     };
-    write_regular(&path, sealed.as_deref().unwrap_or(content))?;
+    write_regular(&tx.worktree, &path, sealed.as_deref().unwrap_or(content))?;
     for sibling in siblings {
         match parse_sibling(sibling) {
             Some(c) if c.live == live => {}
@@ -456,7 +457,7 @@ fn resolve_one(
             let ours = raw(git, &["cat-file", "blob", &stage_blob(git, path, 2)?])?;
             let theirs = raw(git, &["cat-file", "blob", &stage_blob(git, path, 3)?])?;
             let merged = project::merge(&project::parse(&ours)?, &project::parse(&theirs)?);
-            write_regular(&git.repo.join(path), &merged.to_bytes()?)?;
+            write_regular(&git.repo, &git.repo.join(path), &merged.to_bytes()?)?;
             git.ok(&["add", "--", &spec])?;
             Ok(None)
         }
@@ -471,7 +472,7 @@ fn resolve_one(
             let blob = stage_blob(git, path, lose)?;
             let bytes = raw(git, &["cat-file", "blob", &blob])?;
             let sibling = sibling_name(path, loser_id8, &blob[..BLOB7]);
-            write_regular(&git.repo.join(&sibling), &bytes)?;
+            write_regular(&git.repo, &git.repo.join(&sibling), &bytes)?;
             git.ok(&["add", "--", &spec, &pathspec(&sibling)?])?;
             Ok(Some(path.to_path_buf()))
         }
@@ -681,12 +682,20 @@ fn pathspec(p: &Path) -> Result<String> {
     Ok(format!(":(literal){s}"))
 }
 
-/// Write bytes, refusing anything that is not already a plain file.
+/// Write bytes, refusing anything that is not already a plain file, or a
+/// path with a symlink between `root` and it.
 ///
 /// Live files are sacred and symlinks are never followed: a mode-120000 blob
 /// checked out from another device must not turn a write into a write
-/// somewhere else.
-fn write_regular(path: &Path, bytes: &[u8]) -> Result<()> {
+/// somewhere else. The parent check comes before `create_dir_all`, which
+/// would follow a symlinked directory.
+fn write_regular(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    if mirror::symlink_on_path(root, path.parent().unwrap_or(root)) {
+        bail!(
+            "refusing to write {}: a symlink on its path",
+            path.display()
+        );
+    }
     if let Ok(md) = fs::symlink_metadata(path) {
         if !md.file_type().is_file() {
             bail!("refusing to write {}: not a regular file", path.display());
@@ -712,6 +721,24 @@ mod tests {
     const BASE: &[u8] = b"one\ntwo\nthree\n";
     const A_TEXT: &[u8] = b"A-line\ntwo\nthree\n";
     const B_TEXT: &[u8] = b"B-line\ntwo\nthree\n";
+
+    /// A symlinked directory between the worktree and the file is refused,
+    /// never followed: the bytes (and any missing parents) would land
+    /// wherever the link points.
+    #[test]
+    fn write_regular_refuses_a_symlinked_parent() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+
+        assert!(write_regular(&root, &root.join("sub/f.md"), b"x").is_err());
+        assert!(write_regular(&root, &root.join("sub/new/f.md"), b"x").is_err());
+        assert!(!outside.join("f.md").exists());
+        assert!(!outside.join("new").exists());
+    }
 
     // --- fixtures ---------------------------------------------------------
 

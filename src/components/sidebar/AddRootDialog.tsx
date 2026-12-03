@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useRoots } from "@/lib/roots";
-import { isValidSlug } from "@/lib/slug";
+import { isReservedSlug, isValidSlug } from "@/lib/slug";
 
 type AddRootDialogProps = {
   path: string;
@@ -37,7 +37,9 @@ export function AddRootDialog({
   }, [open, defaultSlug]);
 
   const trimmed = slug.trim();
-  const valid = isValidSlug(trimmed);
+  const wellFormed = isValidSlug(trimmed);
+  const reserved = wellFormed && isReservedSlug(trimmed);
+  const valid = wellFormed && !reserved;
 
   function submit() {
     if (!valid || closing) return;
@@ -83,8 +85,9 @@ export function AddRootDialog({
             </p>
             {valid ? null : (
               <p id="add-root-slug-error" className="text-xs text-destructive">
-                Use lowercase letters, digits and single hyphens, with no hyphen at the
-                start or end.
+                {reserved
+                  ? "This name is reserved. Pick another cloud name."
+                  : "Use lowercase letters, digits and single hyphens, with no hyphen at the start or end."}
               </p>
             )}
           </div>

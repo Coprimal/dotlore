@@ -25,7 +25,9 @@ import {
 } from "@/components/tree/QuickResolveDialog";
 import {
   canUnmarkSensitive,
+  markedPatternListed,
   sensitivePatternFor,
+  undoMarkPatterns,
   withoutSensitivePattern,
   withSensitivePattern,
 } from "@/components/tree/sensitive-pattern";
@@ -58,10 +60,10 @@ import {
 } from "@/lib/conflicts";
 import { errorMessage, friendlyError } from "@/lib/errors";
 import {
-  builtinSensitivePatterns,
   conflicts as fetchConflicts,
   listEntries,
   maxFileMb,
+  sensitiveMatch,
   sensitivePatterns,
   setSensitivePatterns,
   syncNow,
@@ -474,42 +476,66 @@ export function FileTree() {
     refetch();
   }, [refetch]);
 
-  // The global sensitive list and the builtin floor, for the Unmark item.
+  // The global sensitive list, for the Unmark item.
   const [customPatterns, setCustomPatterns] = useState<string[]>([]);
-  // `null` until the builtin list loads: no path offers Unmark before then.
-  const [builtinPatterns, setBuiltinPatterns] = useState<string[] | null>(null);
   const keepPatterns = useCallback((next: string[]) => {
     setCustomPatterns((current) => (sameLines(current, next) ? current : next));
   }, []);
-  // A toast's Undo runs after later renders: it reads these through refs.
+  // A toast's Undo runs after later renders, and a row's menu check must stay
+  // a stable prop: they read these through refs.
   const lockedRef = useRef(locked);
   lockedRef.current = locked;
   const refetchRef = useRef(refetch);
   refetchRef.current = refetch;
+  const customPatternsRef = useRef(customPatterns);
+  customPatternsRef.current = customPatterns;
+  const slugRef = useRef(selectedSlug);
+  slugRef.current = selectedSlug;
 
-  /** Fresh read, then remove; true when `pattern` was in the list. */
-  const removePattern = useCallback(
-    async (pattern: string): Promise<boolean> => {
-      const current = await sensitivePatterns();
-      const next = withoutSensitivePattern(current, pattern);
-      if (next === current) return false;
+  /** Write `next`, then show it: the list, the tree, and no stale Mark toast for `pattern`. */
+  const writePatterns = useCallback(
+    async (next: string[], pattern: string) => {
       await setSensitivePatterns(next);
       toast.close(markedToastId(pattern));
       keepPatterns(next);
       refetchRef.current();
-      return true;
     },
     [keepPatterns],
   );
 
+  // Asked when a candidate row's menu opens: the builtin floor is the
+  // backend's, so the tree never copies its matcher.
+  const checkUnmark = useCallback(async (rel: string): Promise<boolean> => {
+    const slug = slugRef.current;
+    if (slug === null) return false;
+    const match = await sensitiveMatch(slug, rel, true);
+    return canUnmarkSensitive(rel, customPatternsRef.current, match);
+  }, []);
+
   const unmarkSensitive = useCallback(
     (rel: string) => {
       if (lockedRef.current) return;
-      void removePattern(sensitivePatternFor(rel)).catch(() => {
+      const slug = slugRef.current;
+      void (async () => {
+        const pattern = sensitivePatternFor(rel);
+        const current = await sensitivePatterns();
+        const next = withoutSensitivePattern(current, pattern);
+        if (next === current) return;
+        await writePatterns(next, pattern);
+        if (slug === null) return;
+        const match = await sensitiveMatch(slug, rel);
+        if (match.builtin || match.custom) {
+          toast.add({
+            title: "Still sensitive: another pattern in Settings → Sensitive matches this file.",
+            type: "warning",
+            timeout: 8000,
+          });
+        }
+      })().catch(() => {
         // a setter failure is reported by setSensitivePatterns; a getter failure leaves the list unchanged
       });
     },
-    [removePattern],
+    [writePatterns],
   );
 
   const markSensitive = useCallback(
@@ -544,8 +570,21 @@ export function FileTree() {
                 });
                 return;
               }
-              void removePattern(pattern).catch(() => {
-                // reported by setSensitivePatterns
+              void (async () => {
+                // Only while the list is still exactly what Mark wrote: any
+                // edit since (a line added in Settings) leaves the list alone.
+                const undone = undoMarkPatterns(await sensitivePatterns(), next, pattern);
+                if (undone === null) {
+                  toast.add({
+                    title: "The sensitive list changed since; use Unmark as sensitive instead.",
+                    type: "warning",
+                    timeout: 8000,
+                  });
+                  return;
+                }
+                await writePatterns(undone, pattern);
+              })().catch(() => {
+                // a setter failure is reported by setSensitivePatterns; a getter failure leaves the list unchanged
               });
             },
           },
@@ -554,7 +593,7 @@ export function FileTree() {
         // a setter failure is reported by setSensitivePatterns; a getter failure leaves the list unchanged
       });
     },
-    [keepPatterns, removePattern],
+    [keepPatterns, writePatterns],
   );
 
   useEffect(() => {
@@ -577,12 +616,6 @@ export function FileTree() {
     })();
     // `root?.rev`: a cycle can change files while the status stays Synced.
   }, [loadTree, commitTree, statusKey, root?.rev, selectedSlug, root?.linked, seedingItem]);
-
-  useEffect(() => {
-    void (async () => setBuiltinPatterns(await builtinSensitivePatterns()))().catch(() => {
-      // getter failed; no path offers Unmark
-    });
-  }, []);
 
   // Another device or Settings can change the global list: re-read it when the
   // root's `rev` moves (it hashes the sensitive patterns), not on every status push.
@@ -609,19 +642,19 @@ export function FileTree() {
 
   const tree = useMemo(() => (awaiting ? [] : buildTree(files)), [awaiting, files]);
   const sensitivityByRel = useMemo(() => fileSensitivityMap(files), [files]);
-  const unmarkableRels = useMemo(() => {
-    const builtins = builtinPatterns;
-    if (builtins === null) return new Set<string>();
-    return new Set(
-      files
-        .filter(
-          (file) =>
-            file.sensitivity === "secret" &&
-            canUnmarkSensitive(file.rel, customPatterns, builtins),
-        )
-        .map((file) => file.rel),
-    );
-  }, [files, customPatterns, builtinPatterns]);
+  // Candidates only, with no IPC: a row asks the backend when its menu opens.
+  const unmarkableRels = useMemo(
+    () =>
+      new Set(
+        files
+          .filter(
+            (file) =>
+              file.sensitivity === "secret" && markedPatternListed(file.rel, customPatterns),
+          )
+          .map((file) => file.rel),
+      ),
+    [files, customPatterns],
+  );
   const hasSecret = useMemo(
     () => files.some((file) => file.sensitivity === "secret"),
     [files],
@@ -873,6 +906,7 @@ export function FileTree() {
                 onMarkSensitive={markSensitive}
                 onUnmarkSensitive={unmarkSensitive}
                 unmarkableRels={unmarkableRels}
+                checkUnmark={checkUnmark}
                 markSensitiveDisabled={locked}
                 onHistory={onHistory}
                 rootPath={root.path}

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   canUnmarkSensitive,
   sensitivePatternFor,
+  undoMarkPatterns,
   withSensitivePattern,
   withoutSensitivePattern,
 } from "./sensitive-pattern";
@@ -60,25 +61,40 @@ describe("withoutSensitivePattern", () => {
 });
 
 describe("canUnmarkSensitive", () => {
-  const builtins = [".env", "*.key", "secrets*", "!secrets*.md"];
+  const notBuiltin = { builtin: false, custom: true };
 
-  it("is eligible when the custom list holds the pattern Mark as sensitive made for the path", () => {
+  it("is eligible when the exact Mark line is listed and the backend says no builtin matches", () => {
     for (const rel of ["notes/plan.md", "secrets.md", "a b "]) {
-      expect(canUnmarkSensitive(rel, ["*.pem", sensitivePatternFor(rel)], builtins), rel).toBe(
+      expect(canUnmarkSensitive(rel, ["*.pem", sensitivePatternFor(rel)], notBuiltin), rel).toBe(
         true,
       );
     }
   });
 
-  it("is not eligible when a builtin also matches the path, by name or by a parent folder", () => {
-    for (const rel of [".env", "certs/server.key", "secrets/plan.md"]) {
-      expect(canUnmarkSensitive(rel, [sensitivePatternFor(rel)], builtins), rel).toBe(false);
-    }
+  it("is not eligible when the backend says a builtin matches the path", () => {
+    const rel = "certs/server.key";
+    expect(
+      canUnmarkSensitive(rel, [sensitivePatternFor(rel)], { builtin: true, custom: true }),
+    ).toBe(false);
   });
 
   it("is not eligible when only an unrelated custom pattern matches", () => {
-    expect(canUnmarkSensitive("notes/plan.md", ["*.md", "/notes/", "/plan.md"], builtins)).toBe(
+    expect(canUnmarkSensitive("notes/plan.md", ["*.md", "/notes/", "/plan.md"], notBuiltin)).toBe(
       false,
     );
+  });
+});
+
+describe("undoMarkPatterns", () => {
+  const before = ["*.key", "secrets*"];
+  const written = [...before, "/notes/plan.md"];
+
+  it("drops the marked line when the list is still the one Mark wrote", () => {
+    expect(undoMarkPatterns(written, written, "/notes/plan.md")).toEqual(before);
+  });
+
+  it("refuses when the list changed since, so a line added in Settings is never removed", () => {
+    expect(undoMarkPatterns([...written, "*.md"], written, "/notes/plan.md")).toBeNull();
+    expect(undoMarkPatterns(before, written, "/notes/plan.md")).toBeNull();
   });
 });

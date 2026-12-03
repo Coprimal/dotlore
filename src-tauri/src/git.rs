@@ -107,6 +107,10 @@ impl Git {
             let _ = child.wait();
             return Ok((out, true));
         }
+        // A failed read leaves the child running; `wait` must not block on it.
+        if read.is_err() {
+            let _ = child.kill();
+        }
         let status = child.wait()?;
         read.with_context(|| format!("reading git {args:?}"))?;
         if !status.success() {

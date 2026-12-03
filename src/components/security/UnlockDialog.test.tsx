@@ -128,6 +128,24 @@ describe("submitUnlock", () => {
     expect(unlock).toHaveBeenCalledWith("the old password");
   });
 
+  it("waits for the dialog's pending-change read before routing a submit", async () => {
+    // Autofill + Enter can submit before `encryptionStatus()` has resolved.
+    unlock.mockClear();
+    approveRekey.mockClear();
+    let resolve: (change: "rekey" | null) => void = () => {};
+    const pending = new Promise<"rekey" | null>((r) => {
+      resolve = r;
+    });
+    const result = submitUnlock(unlockAction("unlock", pending), "the new password");
+    await Promise.resolve();
+    expect(approveRekey).not.toHaveBeenCalled();
+    expect(unlock).not.toHaveBeenCalled();
+    resolve("rekey");
+    await expect(result).resolves.toEqual({ open: false });
+    expect(approveRekey).toHaveBeenCalledWith("the new password");
+    expect(unlock).not.toHaveBeenCalled();
+  });
+
   it("shows why the approval failed when the unlock fails too", async () => {
     approveRekey.mockRejectedValueOnce("the new epoch is still downloading");
     unlock.mockRejectedValueOnce("Wrong password");

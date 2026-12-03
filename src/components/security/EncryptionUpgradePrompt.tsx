@@ -199,7 +199,7 @@ export function EncryptionUpgradePrompt({
     };
     const demoAtStart = isDemoMode();
     const value = loadSensitiveFiles().then(
-      (projects) => {
+      ({ projects }) => {
         if (demoAtStart || isDemoMode()) forget();
         return projects.length > 0;
       },

@@ -14,7 +14,12 @@ import { listEntries, reportError } from "@/lib/ipc";
 import { useRoots } from "@/lib/roots";
 import type { EntryView } from "@/lib/types";
 
-import { loadSensitiveFiles, sensitiveReloadKey, type SensitiveProject } from "./sensitive-files";
+import {
+  loadSensitiveFiles,
+  sensitiveReloadKey,
+  type SensitiveFailure,
+  type SensitiveProject,
+} from "./sensitive-files";
 import { SensitiveTree, type SensitiveSelection } from "./SensitiveTree";
 
 const NOTICE = "Files that match your sensitive patterns, in every project.";
@@ -93,24 +98,66 @@ function LoadError({ message, onRetry }: { message: string; onRetry: () => void 
             </p>
           )}
         </div>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                aria-label="Retry"
-                onClick={onRetry}
-              />
-            }
-          >
-            Retry
-          </TooltipTrigger>
-          <TooltipContent>Retry</TooltipContent>
-        </Tooltip>
+        <RetryButton onRetry={onRetry} />
       </div>
     </Centered>
+  );
+}
+
+function RetryButton({ disabled, onRetry }: { disabled?: boolean; onRetry: () => void }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="shrink-0"
+            aria-label="Retry"
+            disabled={disabled}
+            onClick={onRetry}
+          />
+        }
+      >
+        Retry
+      </TooltipTrigger>
+      <TooltipContent>Retry</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** One line per project whose files failed to load, so none is dropped silently. */
+function FailedProjects({
+  failed,
+  retrying,
+  onRetry,
+}: {
+  failed: SensitiveFailure[];
+  retrying: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <div role="alert" className="flex items-start gap-3">
+      <ul className="flex max-h-40 min-w-0 flex-1 flex-col gap-2 overflow-y-auto">
+        {failed.map((project) => {
+          const { title, detail } = friendlyError(project.error);
+          return (
+            <li key={project.slug} className="flex min-w-0 flex-col gap-0.5">
+              <p className="text-sm text-foreground">
+                Could not read {project.displayName}: {title}
+              </p>
+              {detail !== title && (
+                <p className="max-w-full font-path text-xs break-words whitespace-pre-wrap text-muted-foreground select-text">
+                  {detail}
+                </p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      <RetryButton disabled={retrying} onRetry={onRetry} />
+    </div>
   );
 }
 
@@ -126,22 +173,30 @@ export function SensitivePanel() {
   const [untrack, setUntrack] = useState<{ slug: string; entry: EntryView } | null>(null);
   /** Shown only while nothing has loaded; a later failure keeps the last list. */
   const [loadError, setLoadError] = useState<string | null>(null);
+  /** Projects whose files failed to load in the last load. */
+  const [failed, setFailed] = useState<SensitiveFailure[]>([]);
+  /** A load is in flight: the per-project Retry is disabled at once. */
+  const [reloading, setReloading] = useState(false);
 
   // Clears the error before its first await, so a Retry shows the skeleton at once.
   const reload = useCallback(async () => {
     setLoadError(null);
+    setReloading(true);
     try {
-      const list = await loadSensitiveFiles();
+      const { projects: list, failed: failures } = await loadSensitiveFiles();
       const lists = await Promise.all(
         list.map((project) => listEntries(project.slug).catch((): EntryView[] => [])),
       );
       setProjects(list);
+      setFailed(failures);
       setEntries(Object.fromEntries(list.map((project, i) => [project.slug, lists[i]])));
       setSelection((current) => (exists(list, current) ? current : null));
     } catch (cause) {
       const message = errorMessage(cause, "Could not list sensitive files");
       reportError(message);
       setLoadError(message);
+    } finally {
+      setReloading(false);
     }
   }, []);
 
@@ -156,6 +211,9 @@ export function SensitivePanel() {
   }
 
   const empty = projects !== null && projects.length === 0;
+  const failedLines = (
+    <FailedProjects failed={failed} retrying={reloading} onRetry={() => void reload()} />
+  );
   const anyHeld =
     projects?.some((project) => project.files.some((file) => file.state === "Held")) ?? false;
 
@@ -194,6 +252,11 @@ export function SensitivePanel() {
         ) : (
           <SensitiveSkeleton />
         )
+      ) : empty && failed.length > 0 ? (
+        // Nothing found because a project failed is not "No sensitive files".
+        <Centered>
+          <div className="w-full max-w-xl">{failedLines}</div>
+        </Centered>
       ) : empty ? (
         <Centered>
           <div className="flex flex-col gap-1 text-center">
@@ -204,39 +267,44 @@ export function SensitivePanel() {
           </div>
         </Centered>
       ) : (
-        <div className="flex min-h-0 flex-1">
-          <div className="flex w-96 shrink-0 flex-col border-r border-border">
-            <ScrollArea horizontal className="min-h-0 flex-1">
-              <div className="w-max min-w-full p-2">
-                <SensitiveTree
-                  projects={projects}
-                  encrypted={status?.enabled === true}
-                  selection={selection}
-                  onSelect={setSelection}
-                  canUntrack={(slug, rel) => targetOf(slug, rel) !== null}
-                  untrackDisabled={locked}
-                  onUntrack={(slug, rel) => {
-                    const entry = targetOf(slug, rel);
-                    if (entry) setUntrack({ slug, entry });
-                  }}
+        <div className="flex min-h-0 flex-1 flex-col">
+          {failed.length > 0 ? (
+            <div className="shrink-0 border-b border-border px-6 py-3">{failedLines}</div>
+          ) : null}
+          <div className="flex min-h-0 flex-1">
+            <div className="flex w-96 shrink-0 flex-col border-r border-border">
+              <ScrollArea horizontal className="min-h-0 flex-1">
+                <div className="w-max min-w-full p-2">
+                  <SensitiveTree
+                    projects={projects}
+                    encrypted={status?.enabled === true}
+                    selection={selection}
+                    onSelect={setSelection}
+                    canUntrack={(slug, rel) => targetOf(slug, rel) !== null}
+                    untrackDisabled={locked}
+                    onUntrack={(slug, rel) => {
+                      const entry = targetOf(slug, rel);
+                      if (entry) setUntrack({ slug, entry });
+                    }}
+                  />
+                </div>
+              </ScrollArea>
+            </div>
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {selection ? (
+                <FileViewer
+                  key={`${selection.slug}/${selection.rel}`}
+                  slug={selection.slug}
+                  rel={selection.rel}
                 />
-              </div>
-            </ScrollArea>
-          </div>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            {selection ? (
-              <FileViewer
-                key={`${selection.slug}/${selection.rel}`}
-                slug={selection.slug}
-                rel={selection.rel}
-              />
-            ) : (
-              <Centered>
-                <p className="text-center text-muted-foreground">
-                  Select a file to see it here.
-                </p>
-              </Centered>
-            )}
+              ) : (
+                <Centered>
+                  <p className="text-center text-muted-foreground">
+                    Select a file to see it here.
+                  </p>
+                </Centered>
+              )}
+            </div>
           </div>
         </div>
       )}
