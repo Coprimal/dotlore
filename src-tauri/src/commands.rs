@@ -747,8 +747,12 @@ fn open_folder(dir: &Path) -> Result<(), String> {
 
 /// The opener plugin, with no child process: on Windows a folder goes to
 /// `SHOpenFolderAndSelectItems`, with `ShellExecuteExW` as the fallback.
-#[cfg(not(target_os = "macos"))]
+/// Only a directory: the shell would open (or run) a file.
+#[cfg(windows)]
 fn open_folder(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
     tauri_plugin_opener::open_path(dir, None::<&str>)
         .map_err(|e| format!("Could not open {}: {e}", dir.display()))
 }
@@ -1082,6 +1086,10 @@ pub async fn set_lock_policy(state: State<'_, AppState>, policy: LockPolicy) -> 
     if state.session.policy() != policy {
         state.session.touch();
         state.session.set_policy(policy);
+        // A dead screen-lock observer would leave `on_screen_lock` doing
+        // nothing for the rest of the run: lock now and say so.
+        #[cfg(windows)]
+        crate::session_win::policy_changed();
     }
     Ok(())
 }

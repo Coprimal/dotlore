@@ -347,7 +347,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
         ID_CHECK_UPDATES => updater::check_now(app),
         #[cfg(target_os = "macos")]
         ID_ABOUT => about::show(app),
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         ID_ABOUT => show_about(app),
         ID_SETTINGS => {
             if app.get_webview_window(WINDOW).is_none() {
@@ -378,7 +378,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
 
 /// `about.rs` is AppKit's About panel. Elsewhere: a plain message with the
 /// name and version, through the dialog plugin's non-blocking form.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn show_about(app: &AppHandle) {
     use tauri_plugin_dialog::DialogExt;
 

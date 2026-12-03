@@ -26,6 +26,8 @@ mod login_win;
 mod nofollow;
 #[cfg(target_os = "macos")]
 mod session_mac;
+#[cfg(windows)]
+mod session_win;
 mod state;
 mod tray;
 mod updater;
@@ -51,13 +53,34 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
     }
     // Held, not dropped: the binding keeps the file — and the lock — alive for
     // as long as the process, and `App::run` never returns.
+    #[cfg(not(windows))]
     let _instance = single_instance(&home);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // First, so a second copy hands over to this one's window and exits
+    // before anything else starts; the `app.lock` check follows in `setup`.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        // Posted, not run here: the callback runs inside the other copy's
+        // `SendMessageW`, and `show_window` may build a whole webview. From
+        // another thread, since `run_on_main_thread` runs a task inline
+        // when it is already on the main thread.
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            let task = handle.clone();
+            let _ = handle.run_on_main_thread(move || second_launch(&task));
+        });
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            #[cfg(windows)]
+            if let Some(file) = single_instance(&home) {
+                let _ = INSTANCE_LOCK.set(file);
+            }
+
             // Regular (the Tauri default) shows the Dock icon while the window
             // is open; closing it drops to Accessory, leaving only the
             // menu-bar item, and `show_window` brings the icon back.
@@ -80,6 +103,8 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             app.state::<AppState>().start_runtime(app.handle());
             #[cfg(target_os = "macos")]
             session_mac::install(app);
+            #[cfg(windows)]
+            session_win::install(app);
             #[cfg(target_os = "macos")]
             about::install(app)?;
             // The tray listens for `dotlore://update` before the first check runs.
@@ -207,6 +232,16 @@ pub(crate) fn show_window(app: &AppHandle) {
     let _ = window.set_focus();
 }
 
+/// Another launch of the app: bring the running copy's window back, out of
+/// the taskbar if it was minimized.
+#[cfg(windows)]
+fn second_launch(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.unminimize();
+    }
+    show_window(app);
+}
+
 fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let config = app
         .config()
@@ -243,6 +278,11 @@ fn load(home: &Path) -> Result<Config> {
     let _guard = config::lock(home)?;
     Config::load(home)
 }
+
+/// The `app.lock` file [`single_instance`] holds on Windows, kept — and the
+/// lock with it — for the life of the process.
+#[cfg(windows)]
+static INSTANCE_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
 
 /// One menu-bar app per home — or this copy leaves quietly.
 ///

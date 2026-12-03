@@ -71,7 +71,18 @@ export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS="-C link-arg=/IGNORE:4099"
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C link-arg=/IGNORE:4099"
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+# Set once the copy into the guest starts; from then on every exit, `set -e`
+# included, removes this run's staged folder and zip from the guest.
+guest_dirty=0
+cleanup() {
+  if [ "$guest_dirty" -eq 1 ]; then
+    echo "==> removing $stage_name and $stage_name.zip from $VM_NAME:Downloads"
+    vmpal exec "$VM_ID" --cwd "$downloads" -- powershell.exe -NoProfile -NonInteractive -Command \
+      "Remove-Item -LiteralPath '$stage_name','$stage_name.zip' -Recurse -Force -ErrorAction SilentlyContinue" || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
 
 # --- build ------------------------------------------------------------------
 echo "==> cargo xwin test --no-run --target $target"
@@ -122,6 +133,7 @@ echo "==> cleaning $downloads\\dotlore-tests* in $VM_NAME"
 vmpal exec "$VM_ID" --cwd "$downloads" -- powershell.exe -NoProfile -NonInteractive -Command \
   'Remove-Item -Path dotlore-tests* -Recurse -Force -ErrorAction SilentlyContinue'
 echo "==> copying $stage_name.zip to $VM_NAME:Downloads"
+guest_dirty=1
 vmpal cp "$zip" "$VM_ID:Downloads"
 vmpal exec "$VM_ID" --cwd "$downloads" -- tar.exe -xf "$stage_name.zip"
 
@@ -135,4 +147,6 @@ for exe in "${suites[@]}"; do
   echo "==> $exe exited with $rc"
   [ "$rc" -eq 0 ] || status="$rc"
 done
+
+# The EXIT trap removes the staged folder and its zip from the guest.
 exit "$status"

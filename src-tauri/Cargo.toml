@@ -63,15 +63,22 @@ objc2-foundation = { version = "0.3.0", default-features = false, features = [
 ] }
 
 [target.'cfg(windows)'.dependencies]
+# A second launch hands over to the running copy's window (lib.rs).
+tauri-plugin-single-instance = "2"
 windows-sys = { version = "0.59", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Time",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]

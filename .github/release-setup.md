@@ -81,7 +81,7 @@ security find-identity -v -p codesigning
 
 `scripts/build.sh` passes the identity to the bundler as an explicit `--config`
 override rather than relying on whether the environment variable outranks
-`bundle.macOS.signingIdentity` in `tauri.conf.json` — that precedence is
+`bundle.macOS.signingIdentity` in `tauri.macos.conf.json` — that precedence is
 undocumented, and getting it wrong ships an ad-hoc-signed bundle that Gatekeeper
 blocks on every user's Mac.
 
