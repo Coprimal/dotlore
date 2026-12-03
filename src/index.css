@@ -199,6 +199,26 @@
   transition-timing-function: var(--ease-out);
 }
 
+/* Loading placeholders and spinners: invisible for the first 150 ms, so a fast
+   load never flashes them, then a short fade in. With reduced motion they
+   appear at once after the same 150 ms. The hidden state comes only from the
+   keyframe, so an element whose animation does not run stays visible. Do not
+   put it on an element that sets its own `animation` (`animate-spin`,
+   `animate-pulse`): wrap that element instead. */
+@keyframes appear-delayed {
+  from {
+    opacity: 0;
+  }
+}
+
+@utility appear-delayed {
+  animation: appear-delayed 150ms ease 150ms both;
+
+  @media (prefers-reduced-motion: reduce) {
+    animation-duration: 1ms;
+  }
+}
+
 /* The 15px root puts icons at fractional pixels (size-4 = 15px, h-11 =
    41.25px). Rotating the <svg> box makes WebKit re-snap its bounds each frame,
    so spinners wobble. Rotate the drawing about the viewBox center instead: the

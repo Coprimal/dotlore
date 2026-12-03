@@ -1,6 +1,6 @@
 [package]
 name = "dotlore"
-version = "0.10.1"
+version = "0.10.2"
 edition = "2021"
 
 [workspace]
@@ -80,6 +80,12 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Time",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[features]
+# Bench-only: `dotlore-bench: …` lines on stderr that scripts/bench-idle.sh
+# counts (encryption_status calls, status emits, daemon cycles). Off in every
+# normal build.
+bench-counters = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

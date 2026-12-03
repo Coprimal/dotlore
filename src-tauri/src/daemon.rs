@@ -61,7 +61,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::engine::{Engine, RootStatus, WatchGen};
 use crate::project::{EntryList, ProjectFile};
-use crate::repo::Repo;
+use crate::repo::{self, Fingerprint, Repo};
 
 /// Floor: a cycle runs at least this often even with no watch events.
 pub const POLL: Duration = Duration::from_secs(30);
@@ -101,6 +101,10 @@ struct RootFilter {
 }
 
 type Filters = HashMap<PathBuf, RootFilter>;
+
+/// Per slug, the root path and staging fingerprint a [`RootFilter`] was
+/// read under, so [`watch_filters`] reads it again only once they move.
+type FilterMemo = HashMap<String, (PathBuf, Fingerprint, RootFilter)>;
 
 /// One compiled [`RootFilter`]: canonical root, slug, ignore matcher and
 /// include-list.
@@ -223,6 +227,7 @@ pub fn run(
     let mut watcher: Option<RecommendedWatcher> = None;
     let mut live = Live::default();
     let gens = Gens::default();
+    let mut memo = FilterMemo::new();
     // Anchors of the two debounce deadlines; `None` means nothing is pending.
     let mut first: Option<Instant> = None;
     let mut last: Option<Instant> = None;
@@ -230,7 +235,7 @@ pub fn run(
     // The `Config` the caller built the engine from may already be stale, so
     // the watch set comes from the cycle rather than the other way round.
     on_cycle(true);
-    let (status, wanted, filters, base) = cycle(&engine, &mut on_root, &gens, &live);
+    let (status, wanted, filters, base) = cycle(&engine, &mut on_root, &gens, &live, &mut memo);
     rebuild(
         &tx,
         &wanted,
@@ -297,7 +302,7 @@ pub fn run(
             clear_marks(&engine);
         }
         on_cycle(true);
-        let (status, wanted, filters, base) = cycle(&engine, &mut |_| {}, &gens, &live);
+        let (status, wanted, filters, base) = cycle(&engine, &mut |_| {}, &gens, &live, &mut memo);
         if wanted != live.paths || filters != filtering {
             if wanted != built_for || filters != filtering {
                 clear_marks(&engine);
@@ -440,6 +445,7 @@ fn cycle(
     on_root: &mut impl FnMut(&[(String, RootStatus)]),
     gens: &Gens,
     live: &Live,
+    memo: &mut FilterMemo,
 ) -> Cycle {
     // A panic elsewhere cannot leave the engine half-written: every entry
     // point reloads config from disk under the home lock, so there is no
@@ -487,7 +493,7 @@ fn cycle(
     });
     let e = lock();
     let wanted = wanted_paths(&e);
-    let filters = watch_filters(&e);
+    let filters = watch_filters(&e, memo);
     (status, wanted, filters, e.cloud.base.clone())
 }
 
@@ -527,12 +533,27 @@ fn watch_pair(
 /// with that empty text: nothing stops the user tracking both `~/.claude` and
 /// a directory inside it, and the inner root's answer must not be the only one
 /// consulted for a path the outer root tracks whole.
-fn watch_filters(e: &Engine) -> Filters {
+///
+/// A root's filter comes from `memo` while its staging fingerprint (which
+/// stats every file the filter is read from) is unchanged; the stats are
+/// taken before the reads, so a change during them moves the next one.
+fn watch_filters(e: &Engine, memo: &mut FilterMemo) -> Filters {
     let mut out = Filters::new();
+    memo.retain(|slug, _| e.cfg.roots.iter().any(|r| r.slug == *slug));
     for r in &e.cfg.roots {
         let Ok(canon) = crate::portable::canonicalize(&r.path) else {
             continue;
         };
+        let print = repo::staging_print(&e.home.join("repos").join(&r.slug));
+        match memo.get(&r.slug) {
+            Some((path, was, filter)) if *path == r.path && *was == print => {
+                out.insert(canon, filter.clone());
+                continue;
+            }
+            _ => {
+                memo.remove(&r.slug);
+            }
+        }
         let opened = Repo::open(
             &e.home,
             &r.slug,
@@ -546,14 +567,13 @@ fn watch_filters(e: &Engine) -> Filters {
         let Ok(file) = repo.project_file() else {
             continue;
         };
-        out.insert(
-            canon,
-            RootFilter {
-                slug: r.slug.clone(),
-                ignore: repo.ignore_text(&e.home_dir),
-                tracked: Some(file),
-            },
-        );
+        let filter = RootFilter {
+            slug: r.slug.clone(),
+            ignore: repo.ignore_text(&e.home_dir),
+            tracked: Some(file),
+        };
+        memo.insert(r.slug.clone(), (r.path.clone(), print, filter.clone()));
+        out.insert(canon, filter);
     }
     out
 }
@@ -1052,9 +1072,15 @@ mod tests {
             .unwrap();
 
         let gens = Gens::default();
-        cycle(&engine, &mut |_| {}, &gens, &Live::default())
-            .0
-            .unwrap();
+        cycle(
+            &engine,
+            &mut |_| {},
+            &gens,
+            &Live::default(),
+            &mut FilterMemo::new(),
+        )
+        .0
+        .unwrap();
         assert_eq!(Config::load(home.path()).unwrap().max_file_mb, Some(7));
         // Imported settings change what every root mirrors.
         assert_eq!(gens.lock().unwrap().all, 1, "no root may watcher-skip");
@@ -1063,7 +1089,13 @@ mod tests {
         let mut cfg = Config::load(home.path()).unwrap();
         cfg.provider_dir = None;
         cfg.save(home.path()).unwrap();
-        let _ = cycle(&engine, &mut |_| {}, &gens, &Live::default());
+        let _ = cycle(
+            &engine,
+            &mut |_| {},
+            &gens,
+            &Live::default(),
+            &mut FilterMemo::new(),
+        );
         assert_eq!(gens.lock().unwrap().all, 2, "an Err also dirties all");
     }
 
@@ -1115,9 +1147,15 @@ mod tests {
         // The failure is real: the republish cannot create its dir.
         assert!(engine.lock().unwrap().sync_settings().is_err());
 
-        let status = cycle(&engine, &mut |_| {}, &Gens::default(), &Live::default())
-            .0
-            .unwrap();
+        let status = cycle(
+            &engine,
+            &mut |_| {},
+            &Gens::default(),
+            &Live::default(),
+            &mut FilterMemo::new(),
+        )
+        .0
+        .unwrap();
         assert_eq!(status, vec![("a".to_string(), RootStatus::Synced)]);
     }
 
@@ -1248,13 +1286,25 @@ mod tests {
 
         let mut e = engine.lock().unwrap();
         e.sync_all().unwrap();
-        let filters = watch_filters(&e);
+        let mut memo = FilterMemo::new();
+        let canon = crate::portable::canonicalize(root.path()).unwrap();
+        let filters = watch_filters(&e, &mut memo);
         assert_eq!(
-            filters
-                .get(&crate::portable::canonicalize(root.path()).unwrap())
-                .map(|f| f.ignore.as_str()),
+            filters.get(&canon).map(|f| f.ignore.as_str()),
             Some(crate::project::DEFAULT_NEVER_IGNORE),
             "a project root is missing from the filter map: {filters:?}"
+        );
+
+        // A remembered filter follows a change to the staged never-list.
+        let ignore = home
+            .path()
+            .join("repos/proj")
+            .join(crate::project::IGNORE_FILE);
+        fs::write(&ignore, "/other/\n").unwrap();
+        let filters = watch_filters(&e, &mut memo);
+        assert_eq!(
+            filters.get(&canon).map(|f| f.ignore.clone()),
+            Some(repo::join_ignore("/other/\n", ""))
         );
     }
 
@@ -1432,7 +1482,15 @@ mod tests {
             since: Instant::now().checked_sub(QUIET),
         };
         let run = |live: &Live, on_root: &mut dyn FnMut()| {
-            let status = cycle(&engine, &mut |_| on_root(), &gens, live).0.unwrap();
+            let status = cycle(
+                &engine,
+                &mut |_| on_root(),
+                &gens,
+                live,
+                &mut FilterMemo::new(),
+            )
+            .0
+            .unwrap();
             assert_eq!(status, vec![("a".to_string(), RootStatus::Synced)]);
             engine.lock().unwrap().last_cycle_watch_skipped("a")
         };
@@ -1586,7 +1644,9 @@ mod tests {
         const SKIP: (bool, bool) = (true, false);
         const WATCH: (bool, bool) = (true, true);
         let run = || {
-            let status = cycle(&engine, &mut |_| {}, &gens, &live).0.unwrap();
+            let status = cycle(&engine, &mut |_| {}, &gens, &live, &mut FilterMemo::new())
+                .0
+                .unwrap();
             assert!(status.iter().all(|(_, s)| *s == RootStatus::Synced));
             assert_eq!(status.len(), 2);
             let e = engine.lock().unwrap();
@@ -1772,7 +1832,7 @@ mod tests {
 
         let mut e = engine.lock().unwrap();
         e.sync_all().unwrap();
-        let filters = watch_filters(&e);
+        let filters = watch_filters(&e, &mut FilterMemo::new());
         let m = build_matchers(&filters);
         let canon = crate::portable::canonicalize(root.path()).unwrap();
         assert!(

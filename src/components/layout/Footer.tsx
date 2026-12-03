@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, LockKeyhole, RefreshCw } from "lucide-react";
 
 import { useEncryptionSession } from "@/components/settings/EncryptionSettings";
@@ -10,14 +10,20 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { uniqueConflictRels } from "@/lib/conflicts";
+import { visibleSyncError } from "@/lib/errors";
 import { cloudUpload, conflicts as fetchConflicts, syncNow } from "@/lib/ipc";
 import { thisComputer } from "@/lib/os";
 import { useRoots, useSyncing, useTaskLabel, type SeedingRoot } from "@/lib/roots";
-import type { RootRow, RootStatus, UploadState } from "@/lib/types";
+import {
+  requestUnlockDialog,
+  type RootRow,
+  type RootStatus,
+  type UploadState,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 type Aggregate = {
-  glyph: "dot" | "warn" | "spin" | "error";
+  glyph: "dot" | "warn" | "spin" | "error" | "held";
   color: string;
   text: string;
 };
@@ -32,19 +38,14 @@ function conflictCount(status: RootStatus): number {
   return status.kind === "Conflicts" ? status.detail : 0;
 }
 
-/**
- * First run has no sync runtime until a cloud folder is chosen.
- * Onboarding already asks for that folder, so this is not a footer error.
- */
-const NO_RUNTIME_YET = "no sync runtime is running — pick a provider folder first";
-
-function visibleFooterError(
-  providerDir: string | null,
-  error: string | null,
-): string | null {
-  if (providerDir === null && error === NO_RUNTIME_YET) return null;
-  return error;
+/** "1 change waiting for unlock", "N changes waiting for unlock". */
+function heldLabel(held: number): string {
+  return `${held} ${held === 1 ? "change" : "changes"} waiting for unlock`;
 }
+
+const LOCKED_LABEL = "Encryption is on — locked. Unlock Dotlore";
+const PREV_FILE_LABEL = "Previous conflicted file";
+const NEXT_FILE_LABEL = "Next conflicted file";
 
 const UNKNOWN_UPLOAD: UploadState = { kind: "Unknown" };
 const UPLOAD_POLL_MS = 5000;
@@ -84,6 +85,8 @@ export function aggregateStatus(
   error: string | null,
   upload: UploadState = UNKNOWN_UPLOAD,
   cycling = false,
+  /** Encryption is on and locked: held changes wait for an unlock. */
+  locked = false,
 ): Aggregate {
   if (roots.some((r) => r.status.kind === "GitMissing")) {
     return { glyph: "error", color: "bg-status-error", text: "git not found" };
@@ -129,6 +132,11 @@ export function aggregateStatus(
   if (roots.some((r) => r.status.kind === "Pending")) {
     return { glyph: "dot", color: "bg-status-pending", text: "Waiting for cloud files" };
   }
+  // Unlocked, a held change waits for something else (the unlock pass says why).
+  const held = locked ? roots.reduce((n, r) => n + (r.held ?? 0), 0) : 0;
+  if (held > 0) {
+    return { glyph: "held", color: "text-status-sensitive", text: heldLabel(held) };
+  }
   // The last "Synced" is stale while a daemon cycle runs, and clicks wait on it.
   if (cycling) {
     return { glyph: "spin", color: "", text: "Syncing…" };
@@ -165,9 +173,18 @@ export function Footer() {
   const syncing = useSyncing();
   const taskLabel = useTaskLabel();
   const encryption = useEncryptionSession();
-  const footerError = visibleFooterError(providerDir, error);
+  const footerError = visibleSyncError(providerDir, error);
+  const encryptionLocked = Boolean(encryption?.encryption_on && !encryption.unlocked);
   const [upload, setUpload] = useState<UploadState>(UNKNOWN_UPLOAD);
-  const localStatus = aggregateStatus(providerDir, roots, commandErrors.length, footerError);
+  const localStatus = aggregateStatus(
+    providerDir,
+    roots,
+    commandErrors.length,
+    footerError,
+    UNKNOWN_UPLOAD,
+    false,
+    encryptionLocked,
+  );
   const shouldPollUpload = providerDir !== null && localStatus.text === "Synced";
   const status = aggregateStatus(
     providerDir,
@@ -176,6 +193,7 @@ export function Footer() {
     footerError,
     shouldPollUpload ? upload : UNKNOWN_UPLOAD,
     cycling,
+    encryptionLocked,
   );
   const tracked = Object.values(trackedBySlug);
   const filesTracked = tracked.reduce((n, stats) => n + stats.files, 0);
@@ -205,17 +223,29 @@ export function Footer() {
     };
   }, [inResolver, selectedSlug, statusKey]);
 
+  // A root's rev moves when this Mac published (or merged) a new `main`.
+  const revKey = roots.map((row) => `${row.slug}\0${row.rev ?? ""}`).join("\n");
+  /** The rev key of the last answer, and whether it said uploading. */
+  const probedRef = useRef<{ key: string; uploading: boolean } | null>(null);
+
   useEffect(() => {
     if (!shouldPollUpload) {
+      probedRef.current = null;
       setUpload(UNKNOWN_UPLOAD);
       return;
     }
     // The probe takes the home lock a cycle holds, so it waits the cycle out.
     if (cycling) return;
-    // `allRoots` gets a new identity on every daemon status push, so a cycle
-    // that published a new bundle asks the provider again.
-    return pollUpload(cloudUpload, setUpload);
-  }, [shouldPollUpload, cycling, allRoots]);
+    // Ask the provider again only after a publish, or to resume an upload
+    // poll (or a probe) the cycle cancelled; an unchanged push or cycle end
+    // asks nothing.
+    const last = probedRef.current;
+    if (last?.key === revKey && !last.uploading) return;
+    return pollUpload(cloudUpload, (state) => {
+      probedRef.current = { key: revKey, uploading: state.kind === "Uploading" };
+      setUpload(state);
+    });
+  }, [shouldPollUpload, cycling, revKey]);
 
   const navRels =
     !resolvingRel
@@ -268,41 +298,73 @@ export function Footer() {
             <span className="truncate">Working…</span>
           </>
         ) : status.glyph === "warn" ? (
-          <Button
-            variant="ghost"
-            size="xs"
-            className="-ml-1.5 min-w-0 gap-2 px-1.5 font-normal"
-            aria-label={`${status.text} — show them`}
-            onClick={showConflicts}
-          >
-            <span className={cn("shrink-0 leading-none", status.color)} aria-hidden>
-              ▲
-            </span>
-            <span className="truncate">{status.text}</span>
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="-ml-1.5 min-w-0 gap-2 px-1.5 font-normal"
+                  aria-label={`${status.text} — show them`}
+                  onClick={showConflicts}
+                />
+              }
+            >
+              <span className={cn("shrink-0 leading-none", status.color)} aria-hidden>
+                ▲
+              </span>
+              <span className="truncate">{status.text}</span>
+            </TooltipTrigger>
+            <TooltipContent>{`${status.text} — show them`}</TooltipContent>
+          </Tooltip>
+        ) : status.glyph === "held" ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="-ml-1.5 min-w-0 gap-2 px-1.5 font-normal"
+                  aria-label={`${status.text} — unlock Dotlore`}
+                  onClick={requestUnlockDialog}
+                />
+              }
+            >
+              <LockKeyhole aria-hidden className={cn("size-3.5 shrink-0", status.color)} />
+              <span className="truncate">{status.text}</span>
+            </TooltipTrigger>
+            <TooltipContent>{`${status.text} — unlock Dotlore`}</TooltipContent>
+          </Tooltip>
         ) : status.glyph === "spin" ? (
           <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />
         ) : status.glyph === "error" ? (
-          <Button
-            variant="ghost"
-            size="xs"
-            className="-ml-1.5 min-w-0 gap-2.5 px-1.5 font-normal"
-            aria-label={`${status.text} — show details`}
-            onClick={showErrors}
-          >
-            <span
-              className={cn("size-2.5 shrink-0 rounded-full", status.color)}
-              aria-hidden
-            />
-            <span className="truncate">{status.text}</span>
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="-ml-1.5 min-w-0 gap-2.5 px-1.5 font-normal"
+                  aria-label={`${status.text} — show details`}
+                  onClick={showErrors}
+                />
+              }
+            >
+              <span
+                className={cn("size-2.5 shrink-0 rounded-full", status.color)}
+                aria-hidden
+              />
+              <span className="truncate">{status.text}</span>
+            </TooltipTrigger>
+            <TooltipContent>{`${status.text} — show details`}</TooltipContent>
+          </Tooltip>
         ) : (
           <span
             className={cn("size-2.5 shrink-0 rounded-full", status.color)}
             aria-hidden
           />
         )}
-        {!taskLabel && seeding.length === 0 && !loadingRoots && !busy && status.glyph !== "warn" && status.glyph !== "error" && (
+        {!taskLabel && seeding.length === 0 && !loadingRoots && !busy && status.glyph !== "warn" && status.glyph !== "error" && status.glyph !== "held" && (
           <span className="truncate">{status.text}</span>
         )}
         <Tooltip>
@@ -331,56 +393,85 @@ export function Footer() {
           <TooltipContent>Sync now</TooltipContent>
         </Tooltip>
         {footerError !== null && (
-          <span className="min-w-0 truncate text-destructive">{footerError}</span>
+          <span className="min-w-0 truncate text-destructive" title={footerError}>
+            {footerError}
+          </span>
         )}
       </div>
       {resolvingRel && selectedSlug ? (
         <div className="flex shrink-0 items-center gap-2 tabular-nums">
-          <Button
-            variant="ghost"
-            size="xs"
-            className="text-muted-foreground"
-            disabled={!canStep}
-            aria-label="Previous conflict"
-            onClick={() => stepConflict(-1)}
-          >
-            ←
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="text-muted-foreground"
+                  disabled={!canStep}
+                  aria-label={PREV_FILE_LABEL}
+                  onClick={() => stepConflict(-1)}
+                />
+              }
+            >
+              ←
+            </TooltipTrigger>
+            <TooltipContent>{PREV_FILE_LABEL}</TooltipContent>
+          </Tooltip>
           <span>
             {resolverI} of {resolverN} conflicts
           </span>
-          <Button
-            variant="ghost"
-            size="xs"
-            className="text-muted-foreground"
-            disabled={!canStep}
-            aria-label="Next conflict"
-            onClick={() => stepConflict(1)}
-          >
-            →
-          </Button>
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  className="text-muted-foreground"
+                  disabled={!canStep}
+                  aria-label={NEXT_FILE_LABEL}
+                  onClick={() => stepConflict(1)}
+                />
+              }
+            >
+              →
+            </TooltipTrigger>
+            <TooltipContent>{NEXT_FILE_LABEL}</TooltipContent>
+          </Tooltip>
         </div>
       ) : (
         <div className="shrink-0 tabular-nums">
           {roots.length === allRoots.length
-            ? `${roots.length} roots`
-            : `${roots.length} of ${allRoots.length} roots linked`}{" "}
+            ? `${roots.length} ${roots.length === 1 ? "project" : "projects"}`
+            : `${roots.length} of ${allRoots.length} ${allRoots.length === 1 ? "project" : "projects"} linked`}{" "}
           · {filesTracked} files tracked ·{" "}
           {formatBytes(bytesTracked)} · {conflicts} conflicts
         </div>
       )}
-      {encryption?.encryption_on && (
+      {encryptionLocked ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                className="shrink-0"
+                aria-label={LOCKED_LABEL}
+                onClick={requestUnlockDialog}
+              />
+            }
+          >
+            <LockKeyhole aria-hidden className="size-3.5 text-status-sensitive" />
+          </TooltipTrigger>
+          <TooltipContent>{LOCKED_LABEL}</TooltipContent>
+        </Tooltip>
+      ) : encryption?.encryption_on ? (
         <Tooltip>
           <TooltipTrigger
             render={
               <span
                 role="img"
                 className="inline-flex shrink-0"
-                aria-label={
-                  encryption.unlocked
-                    ? `Encryption is on — unlocked on ${thisComputer()}`
-                    : "Encryption is on — locked"
-                }
+                aria-label={`Encryption is on — unlocked on ${thisComputer()}`}
               />
             }
           >
@@ -388,13 +479,10 @@ export function Footer() {
           </TooltipTrigger>
           <TooltipContent>
             Encryption is on: sensitive files are encrypted before they go into
-            the cloud folder.{" "}
-            {encryption.unlocked
-              ? `Unlocked on ${thisComputer()}.`
-              : "Locked: unlock Dotlore to receive or view sensitive changes."}
+            the cloud folder. Unlocked on {thisComputer()}.
           </TooltipContent>
         </Tooltip>
-      )}
+      ) : null}
     </footer>
   );
 }

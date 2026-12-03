@@ -10,7 +10,17 @@ import {
   type RootsContextValue,
 } from "@/lib/roots";
 
-import { submitUnlock, UnlockDialog } from "./UnlockDialog";
+import { submitUnlock, unlockAction, UnlockDialog } from "./UnlockDialog";
+
+const { unlock, approveRekey } = vi.hoisted(() => ({
+  unlock: vi.fn(async (_password: string) => {}),
+  approveRekey: vi.fn(async (_password: string) => {}),
+}));
+
+vi.mock("@/lib/ipc", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/ipc")>("@/lib/ipc");
+  return { ...actual, unlock, approveRekey };
+});
 
 // A closed dialog renders nothing; flatten the primitives so their text shows.
 // `UnlockDialog`'s own shell is a `Dialog` (always flattened). The
@@ -85,6 +95,71 @@ describe("submitUnlock", () => {
       { open: false },
     );
     expect(unlock).toHaveBeenCalledWith("correct horse battery");
+  });
+
+  it("approves the re-key with the typed password in approve mode", async () => {
+    unlock.mockClear();
+    approveRekey.mockClear();
+    await expect(
+      submitUnlock(unlockAction("approve"), "the new password"),
+    ).resolves.toEqual({ open: false });
+    expect(approveRekey).toHaveBeenCalledWith("the new password");
+    expect(unlock).not.toHaveBeenCalled();
+  });
+
+  it("approves the re-key from plain unlock while a re-key is pending", async () => {
+    // The old epoch's wrap would refuse the new password as wrong.
+    unlock.mockClear();
+    approveRekey.mockClear();
+    await expect(
+      submitUnlock(unlockAction("unlock", "rekey"), "the new password"),
+    ).resolves.toEqual({ open: false });
+    expect(approveRekey).toHaveBeenCalledWith("the new password");
+    expect(unlock).not.toHaveBeenCalled();
+  });
+
+  it("still unlocks with the old password while a re-key is pending", async () => {
+    unlock.mockClear();
+    approveRekey.mockClear();
+    approveRekey.mockRejectedValueOnce(new Error("wrong password"));
+    await expect(
+      submitUnlock(unlockAction("unlock", "rekey"), "the old password"),
+    ).resolves.toEqual({ open: false });
+    expect(unlock).toHaveBeenCalledWith("the old password");
+  });
+
+  it("waits for the dialog's pending-change read before routing a submit", async () => {
+    // Autofill + Enter can submit before `encryptionStatus()` has resolved.
+    unlock.mockClear();
+    approveRekey.mockClear();
+    let resolve: (change: "rekey" | null) => void = () => {};
+    const pending = new Promise<"rekey" | null>((r) => {
+      resolve = r;
+    });
+    const result = submitUnlock(unlockAction("unlock", pending), "the new password");
+    await Promise.resolve();
+    expect(approveRekey).not.toHaveBeenCalled();
+    expect(unlock).not.toHaveBeenCalled();
+    resolve("rekey");
+    await expect(result).resolves.toEqual({ open: false });
+    expect(approveRekey).toHaveBeenCalledWith("the new password");
+    expect(unlock).not.toHaveBeenCalled();
+  });
+
+  it("shows why the approval failed when the unlock fails too", async () => {
+    approveRekey.mockRejectedValueOnce("the new epoch is still downloading");
+    unlock.mockRejectedValueOnce("Wrong password");
+    await expect(
+      submitUnlock(unlockAction("unlock", "rekey"), "the new password"),
+    ).resolves.toEqual({
+      open: true,
+      error: "the new epoch is still downloading",
+    });
+    approveRekey.mockRejectedValueOnce("wrong password");
+    unlock.mockRejectedValueOnce("Wrong password");
+    await expect(
+      submitUnlock(unlockAction("unlock", "rekey"), "a typo"),
+    ).resolves.toEqual({ open: true, error: "Wrong password" });
   });
 });
 

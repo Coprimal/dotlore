@@ -108,7 +108,7 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
 - No password recovery (see above).
 - The password-locked key is stored in your cloud folder, so a weak password can be guessed offline: use a long, unique password.
 - Encryption covers the cloud copy only: everything Dotlore keeps on your Macs (your files, older local history, and trash copies except those deleted while Dotlore was locked) is readable by anyone who can use that Mac.
-- Anyone who can write to your cloud folder could turn encryption off or change the key. Your other Macs then show a notice naming the Mac the change claims to come from, but the Mac it names may show none, and with a single Mac you may not be told at all.
+- Anyone who can write to your cloud folder could try to change the key or turn encryption off. Your other Macs do not follow such a change on their own. Each one pauses sync until you approve the change there: enter the new password for a new key, or confirm that encryption is off. This also happens after you wipe with encryption on, since every encrypted wipe makes a new key. A Mac that joins the cloud folder for the first time trusts the key it finds.
 - Encryption does not detect older data being put back by someone who can write to the cloud folder.
 
 ## 🚀 Development
@@ -143,6 +143,8 @@ DOTLORE_TARGET=x86_64-pc-windows-msvc pnpm build   # → <target>/x86_64-pc-wind
 ```
 
 `<target>` is `/Volumes/Thi2TB/cargo-target/dotlore` with the SSD config, or `src-tauri/target` without it.
+
+For a local test build, `pnpm build --bundles app` builds only `Dotlore.app`. It skips the DMG, whose script opens and resizes a Finder window on every build. Without the signing key, the build still ends with an error after the `.app` is written.
 
 To build the signed and notarized release bundle without typing any secret (they come from the Keychain), run `pnpm release --expect-version <version> --build-only`. `pnpm release --expect-version <version>` also tags and publishes the release from this Mac. Setup and runbook: [`.github/release-setup.md`](.github/release-setup.md).
 

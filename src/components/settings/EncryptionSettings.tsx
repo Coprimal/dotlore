@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { UnlockDialog } from "@/components/security/UnlockDialog";
 import {
   passwordGate,
   PasswordFields,
@@ -14,6 +15,15 @@ import {
   WipeCloudDataAlert,
   type PasswordForm,
 } from "@/components/settings/WipeCloudDataAlert";
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -39,28 +49,32 @@ import {
 import { errorMessage } from "@/lib/errors";
 import {
   changePassword,
+  confirmDowngrade,
   dismissEncryptionNotice,
   encryptionStatus,
+  listenCycle,
   listenSession,
-  listenStatus,
   lock,
   reportError,
   setEncryptionChoice,
   setLockPolicy,
 } from "@/lib/ipc";
-import { computers, thisComputer } from "@/lib/os";
+import { computer, computers, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
+import { relativeTime } from "@/lib/time";
 import {
   cloudChangedNotice,
   undecided,
   type EncryptionStatus,
   type LockPolicy,
+  type PendingFrom,
   type SessionPayload,
 } from "@/lib/types";
 
 /**
- * `encryption_status`, read on mount and again on every `dotlore://status`
- * and `dotlore://session` push. `null` until the first read lands.
+ * `encryption_status`, read on mount and again at the end of every daemon
+ * cycle (an unchanged `dotlore://status` is not sent again) and on every
+ * `dotlore://session` push. `null` until the first read lands.
  */
 export function useEncryptionStatus(): [EncryptionStatus | null, () => void] {
   const [status, setStatus] = useState<EncryptionStatus | null>(null);
@@ -75,10 +89,12 @@ export function useEncryptionStatus(): [EncryptionStatus | null, () => void] {
 
   useEffect(() => {
     refresh();
-    const unStatus = listenStatus(() => refresh());
+    const unCycle = listenCycle((running) => {
+      if (!running) refresh();
+    });
     const unSession = listenSession(() => refresh());
     return () => {
-      void unStatus.then((fn) => fn());
+      void unCycle.then((fn) => fn());
       void unSession.then((fn) => fn());
     };
   }, [refresh]);
@@ -158,6 +174,41 @@ const POLICY_LABELS: Record<LockPolicy["kind"], string> = {
 
 const DEFAULT_IDLE_MINUTES = 15;
 
+/** What another Mac changed, waiting for this Mac (R1); same meaning as `PendingChange::message`. */
+const PENDING_NOTICES: Record<"rekey" | "downgrade", string> = {
+  rekey:
+    `Another ${computer()} changed the encryption password. Sync is paused on ${thisComputer()} until you enter the new password.`,
+  downgrade:
+    `Another ${computer()} turned encryption off. Sync is paused on ${thisComputer()} until you confirm. Sensitive files are then stored readable in the cloud folder.`,
+};
+
+const APPROVE_LABEL = "Unlock with the new password…";
+const DOWNGRADE_LABEL = `Turn encryption off on ${thisComputer()}`;
+const ESCAPE_WIPE_LABEL = "Wipe cloud data…";
+
+/** What the user types to confirm a downgrade. */
+const DOWNGRADE_PHRASE = "turn off";
+
+/** Whether `typed` is the downgrade phrase (trimmed, any case). */
+export function downgradeConfirmed(typed: string): boolean {
+  return typed.trim().toLowerCase() === DOWNGRADE_PHRASE;
+}
+
+/**
+ * The waiting epoch's own claim of where it comes from. Always "claims":
+ * anyone who can write to the cloud folder can put any name and time there.
+ * A claim naming this Mac is false: this Mac never waits for its own change.
+ */
+function pendingClaim(from: PendingFrom | null | undefined): string {
+  const thisMac = from?.claimsThisMac === true;
+  const name = thisMac ? thisComputer() : (from?.name ?? `an unknown ${computer()}`);
+  const at = from?.created_at ?? null;
+  const when = at === null ? null : relativeTime(at, new Date());
+  const lower = when === "Just now" ? "just now" : when;
+  const claim = `Claims to come from ${name}${lower === null ? "" : `, ${lower}`}`;
+  return thisMac ? `${claim}, which did not make this change.` : `${claim}.`;
+}
+
 function TipButton({
   label,
   children,
@@ -185,6 +236,8 @@ export function EncryptionSettings() {
   const [wipeEncrypt, setWipeEncrypt] = useState(true);
   const [changeOpen, setChangeOpen] = useState(false);
   const [changeKey, setChangeKey] = useState(0);
+  const [approveOpen, setApproveOpen] = useState(false);
+  const [downgradeOpen, setDowngradeOpen] = useState(false);
 
   if (providerDir === null) {
     return (
@@ -200,9 +253,12 @@ export function EncryptionSettings() {
     );
   }
 
-  const reading = !status.settings_merged || status.joining;
+  // A waiting change keeps `joining` true: the notice says why, not "Reading".
+  const pending = status.pendingChange ?? null;
+  const reading =
+    pending === null && (!status.settings_merged || status.joining);
   const selected = selectedOption(status);
-  const choiceDisabled = reading || locked || running;
+  const choiceDisabled = reading || pending !== null || locked || running;
 
   function choose(option: "encrypt" | "plain") {
     if (status === null || choiceDisabled) return;
@@ -227,6 +283,55 @@ export function EncryptionSettings() {
 
   return (
     <div className="flex flex-col divide-y divide-border/60 *:py-4 *:first:pt-0 *:last:pb-0">
+      {pending !== null && (
+        <section>
+          <div className="flex flex-col items-start gap-3 rounded-2xl bg-muted/40 p-3 ring-1 ring-foreground/5">
+            <p className="text-xs text-size-warning">
+              {PENDING_NOTICES[pending]}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {pendingClaim(status.pendingFrom)}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Did not make this change? Leave it waiting, and wipe the cloud
+              data to set your own password again.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              {pending === "rekey" ? (
+                <TipButton
+                  label={APPROVE_LABEL}
+                  size="sm"
+                  onClick={() => setApproveOpen(true)}
+                >
+                  {APPROVE_LABEL}
+                </TipButton>
+              ) : (
+                <TipButton
+                  label={DOWNGRADE_LABEL}
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setDowngradeOpen(true)}
+                >
+                  {DOWNGRADE_LABEL}
+                </TipButton>
+              )}
+              <TipButton
+                label={ESCAPE_WIPE_LABEL}
+                variant="outline"
+                size="sm"
+                className="text-destructive hover:text-destructive"
+                disabled={locked || running}
+                onClick={() => {
+                  setWipeEncrypt(true);
+                  setWipeOpen(true);
+                }}
+              >
+                {ESCAPE_WIPE_LABEL}
+              </TipButton>
+            </div>
+          </div>
+        </section>
+      )}
       {status.notice !== null && (
         <section>
           <div className="flex items-start justify-between gap-3 rounded-2xl bg-muted/40 p-3 ring-1 ring-foreground/5">
@@ -337,7 +442,7 @@ export function EncryptionSettings() {
               label="Change password…"
               variant="outline"
               size="sm"
-              disabled={locked}
+              disabled={locked || pending !== null}
               onClick={() => {
                 setChangeKey((key) => key + 1);
                 setChangeOpen(true);
@@ -362,7 +467,118 @@ export function EncryptionSettings() {
         open={changeOpen}
         onOpenChange={setChangeOpen}
       />
+      <UnlockDialog
+        mode="approve"
+        open={approveOpen}
+        onOpenChange={(open) => {
+          setApproveOpen(open);
+          if (!open) refresh();
+        }}
+      />
+      <ConfirmDowngradeAlert
+        from={status.pendingFrom}
+        open={downgradeOpen}
+        onOpenChange={(open) => {
+          setDowngradeOpen(open);
+          if (!open) refresh();
+        }}
+      />
     </div>
+  );
+}
+
+/**
+ * Confirm another Mac's switch to no encryption (R1): shows the change's
+ * claimed source, and enables only once [`DOWNGRADE_PHRASE`] is typed.
+ * Stays open on an error.
+ */
+function ConfirmDowngradeAlert({
+  from,
+  open,
+  onOpenChange,
+}: {
+  from: PendingFrom | null | undefined;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [typed, setTyped] = useState("");
+  const confirmed = downgradeConfirmed(typed);
+
+  async function confirm() {
+    if (busy || !confirmed) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await confirmDowngrade();
+      setTyped("");
+      onOpenChange(false);
+    } catch (err) {
+      setError(errorMessage(err, "Could not turn encryption off"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) {
+          setError(null);
+          setTyped("");
+        }
+        onOpenChange(next);
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{`Turn encryption off on ${thisComputer()}?`}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {`Another ${computer()} turned encryption off. Dotlore then syncs sensitive files readable through the cloud folder, from ${thisComputer()} too.`}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <div className="flex flex-col gap-2">
+          <p className="text-xs text-muted-foreground">{pendingClaim(from)}</p>
+          <label htmlFor="downgrade-phrase" className="text-xs">
+            Type "{DOWNGRADE_PHRASE}" to confirm
+          </label>
+          <Input
+            id="downgrade-phrase"
+            autoComplete="off"
+            spellCheck={false}
+            value={typed}
+            disabled={busy}
+            onChange={(event) => {
+              setTyped(event.target.value);
+              setError(null);
+            }}
+          />
+        </div>
+        {error !== null && <p className="text-xs text-destructive">{error}</p>}
+        <AlertDialogFooter>
+          <Tooltip>
+            <TooltipTrigger
+              render={<AlertDialogCancel aria-label="Cancel" disabled={busy} />}
+            >
+              Cancel
+            </TooltipTrigger>
+            <TooltipContent>Cancel</TooltipContent>
+          </Tooltip>
+          <TipButton
+            label="Turn encryption off"
+            variant="destructive"
+            disabled={busy || !confirmed}
+            onClick={() => {
+              void confirm();
+            }}
+          >
+            Turn encryption off
+          </TipButton>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 

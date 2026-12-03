@@ -1,4 +1,4 @@
-import { Loader2, Star, Unlink } from "lucide-react";
+import { Link, Loader2, Star } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { KeepAllMenuItems } from "@/components/tree/KeepAllMenuItems";
@@ -19,6 +19,7 @@ import {
 import type { KeepAllChoice } from "@/lib/conflicts";
 import type { ConflictView, RootStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { thisComputer } from "@/lib/os";
 
 function statusDotClass(kind: RootStatus["kind"]): string {
   switch (kind) {
@@ -37,16 +38,26 @@ function statusDotClass(kind: RootStatus["kind"]): string {
   }
 }
 
+const LINK_LABEL = "Link to a local folder";
+
 type SidebarItemProps = {
   id?: string;
   label: string;
   title?: string;
   selected?: boolean;
   statusKind?: RootStatus["kind"];
+  /** Tooltip and accessible name of the status dot. */
+  statusLabel?: string;
+  /** The row's key in the sidebar's roving tabindex (see `Sidebar`). */
+  rowKey?: string;
+  /** This row is the sidebar's one Tab stop. */
+  tabbable?: boolean;
   leading?: ReactNode;
   conflictCount?: number;
   /** A plain count badge, for nav rows. */
   count?: number;
+  /** Tooltip and accessible name for the count badge. */
+  countLabel?: string;
   starred?: boolean;
   linked?: boolean;
   /** A link to a local folder is in progress for this row. */
@@ -77,9 +88,13 @@ export function SidebarItem({
   title,
   selected = false,
   statusKind,
+  statusLabel,
+  rowKey,
+  tabbable = false,
   leading,
   conflictCount = 0,
   count = 0,
+  countLabel,
   starred = false,
   linked,
   linking = false,
@@ -98,6 +113,7 @@ export function SidebarItem({
   writeDisabled = false,
   dimmed = false,
 }: SidebarItemProps) {
+  const conflictLabel = `${conflictCount} ${conflictCount === 1 ? "conflict" : "conflicts"}`;
   const row = (
     <div
       id={id}
@@ -111,6 +127,9 @@ export function SidebarItem({
       <button
         type="button"
         title={title}
+        data-sidebar-row={rowKey}
+        tabIndex={rowKey === undefined ? undefined : tabbable ? 0 : -1}
+        aria-current={selected ? "true" : undefined}
         onClick={onClick}
         className={cn(
           "flex min-w-0 flex-1 items-center gap-2 text-left text-sidebar-foreground",
@@ -118,38 +137,54 @@ export function SidebarItem({
         )}
       >
         {statusKind ? (
-          <span
-            aria-hidden
-            className={cn("size-2.5 shrink-0 rounded-full", statusDotClass(statusKind))}
-          />
+          <StatusDot kind={statusKind} label={statusLabel ?? statusKind} />
         ) : (
           leading
         )}
         <span className="min-w-0 flex-1 truncate text-sm">{label}</span>
       </button>
       {conflictCount > 0 && (
-        <button
-          type="button"
-          aria-label={`${conflictCount} ${conflictCount === 1 ? "conflict" : "conflicts"}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            (onConflictClick ?? onClick)();
-          }}
-          className="shrink-0"
-        >
-          <Badge
-            variant="secondary"
-            className="h-5 min-w-5 px-1.5 text-xs tabular-nums"
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={conflictLabel}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  (onConflictClick ?? onClick)();
+                }}
+                className="shrink-0"
+              />
+            }
           >
-            {conflictCount}
+            <Badge
+              variant="secondary"
+              className="h-5 min-w-5 px-1.5 text-xs tabular-nums"
+            >
+              {conflictCount}
+            </Badge>
+          </TooltipTrigger>
+          <TooltipContent>{conflictLabel}</TooltipContent>
+        </Tooltip>
+      )}
+      {count > 0 &&
+        (countLabel ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={<span role="img" className="inline-flex shrink-0" aria-label={countLabel} />}
+            >
+              <Badge variant="secondary" className="h-5 min-w-5 px-1.5 text-xs tabular-nums">
+                {count}
+              </Badge>
+            </TooltipTrigger>
+            <TooltipContent>{countLabel}</TooltipContent>
+          </Tooltip>
+        ) : (
+          <Badge variant="secondary" className="h-5 min-w-5 shrink-0 px-1.5 text-xs tabular-nums">
+            {count}
           </Badge>
-        </button>
-      )}
-      {count > 0 && (
-        <Badge variant="secondary" className="h-5 min-w-5 shrink-0 px-1.5 text-xs tabular-nums">
-          {count}
-        </Badge>
-      )}
+        ))}
       {onToggleStar && (
         <HoverOnly visible={starred}>
           <RowAction
@@ -166,23 +201,30 @@ export function SidebarItem({
         </HoverOnly>
       )}
       {linked === false && onLink && (
-        <button
-          type="button"
-          aria-label="Link to a local folder"
-          aria-busy={linking || undefined}
-          disabled={writeDisabled || linking}
-          onClick={(event) => {
-            event.stopPropagation();
-            onLink();
-          }}
-          className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
-        >
-          {linking ? (
-            <Loader2 aria-hidden className="size-3.5 animate-spin" />
-          ) : (
-            <Unlink aria-hidden className="size-3.5" />
-          )}
-        </button>
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <button
+                type="button"
+                aria-label={LINK_LABEL}
+                aria-busy={linking || undefined}
+                disabled={writeDisabled || linking}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onLink();
+                }}
+                className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground"
+              />
+            }
+          >
+            {linking ? (
+              <Loader2 aria-hidden className="size-3.5 animate-spin" />
+            ) : (
+              <Link aria-hidden className="size-3.5" />
+            )}
+          </TooltipTrigger>
+          <TooltipContent>{LINK_LABEL}</TooltipContent>
+        </Tooltip>
       )}
     </div>
   );
@@ -210,7 +252,7 @@ export function SidebarItem({
       <ContextMenuTrigger render={<div className="w-full" />}>{row}</ContextMenuTrigger>
       <ContextMenuContent className="min-w-40">
         {keepAll === "loading" ? (
-          <ContextMenuItem disabled>Keep all from this machine</ContextMenuItem>
+          <ContextMenuItem disabled>{`Keep all from ${thisComputer()}`}</ContextMenuItem>
         ) : keepMenu ? (
           <KeepAllMenuItems
             menu={keepMenu}
@@ -243,6 +285,26 @@ export function SidebarItem({
         ) : null}
       </ContextMenuContent>
     </ContextMenu>
+  );
+}
+
+/** The dot with its text, so the status is not told by colour alone. */
+function StatusDot({ kind, label }: { kind: RootStatus["kind"]; label: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        // Empty title: the row's native path title does not show over the tooltip.
+        render={
+          <span role="img" className="inline-flex shrink-0" aria-label={label} title="" />
+        }
+      >
+        <span
+          aria-hidden
+          className={cn("size-2.5 shrink-0 rounded-full", statusDotClass(kind))}
+        />
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   );
 }
 

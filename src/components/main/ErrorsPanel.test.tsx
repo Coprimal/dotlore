@@ -57,21 +57,30 @@ function row(slug: string, status: RootRow["status"], linked = true): RootRow {
   return { slug, path: `/p/${slug}`, name: slug, is_agent: false, linked, status };
 }
 
-function render(roots: RootRow[], commandErrors: ErrorLogEntry[] = []): string {
+function render(
+  roots: RootRow[],
+  commandErrors: ErrorLogEntry[] = [],
+  error: string | null = null,
+): string {
   clicks.clear();
   return renderToStaticMarkup(
-    <RootsContext.Provider value={renderValue(roots, commandErrors)}>
+    <RootsContext.Provider value={renderValue(roots, commandErrors, error)}>
       <ErrorsPanel />
     </RootsContext.Provider>,
   );
 }
 
 /** The fixture `render` passes. */
-function renderValue(roots: RootRow[] = [], commandErrors: ErrorLogEntry[] = []): RootsContextValue {
+function renderValue(
+  roots: RootRow[] = [],
+  commandErrors: ErrorLogEntry[] = [],
+  error: string | null = null,
+): RootsContextValue {
   return {
     ...emptyRootsState,
     providerDir: "/cloud",
     roots,
+    error,
     selectRoot: () => {},
     selectFile: () => {},
     openResolver: () => {},
@@ -178,6 +187,15 @@ describe("errors panel", () => {
     expect(html.indexOf(">Projects<")).toBeLessThan(html.indexOf("Recent errors"));
   });
 
+  it("lists the global sync error with its raw text in a disclosure", () => {
+    const raw = "provider folder /cloud is missing";
+    const html = render([], [], raw);
+    expect(html).toContain("Cloud folder not found");
+    expect(html).toContain("<details");
+    expect(html).toContain(raw);
+    expect(html).not.toContain("No errors.");
+  });
+
   it("says No errors. when both are empty", () => {
     const html = render([], []);
     expect(html).toContain("No errors.");
@@ -189,7 +207,7 @@ describe("errors panel", () => {
     render([], failures);
     const dismiss = clicks.get("Dismiss");
     expect(dismiss).toHaveLength(2);
-    dismiss?.[1]?.();
+    dismiss?.[1]?.({ nativeEvent: new Event("click") });
     expect(dismissError).toHaveBeenCalledExactlyOnceWith(3);
   });
 

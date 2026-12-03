@@ -29,14 +29,15 @@ use crate::crypt::{self, IdentityHandle};
 use crate::daemon::{Cmd, SharedEngine};
 use crate::engine::{
     self, AddRootStart, ConflictView, DeletedFile, Engine, EntryKind, EntryView, HistoryVersion,
-    ImportAgentsReport, InspectedEntry, ResolutionSnapshot, ResolveOutcome, RestoreChoice,
-    RestoreResult, RootStatus, Seen, SiblingView, TrackOutcome, TrackedFile, WipeReport,
+    ImportAgentsReport, InspectedEntry, PendingChange, PendingFrom, ResolutionSnapshot,
+    ResolveOutcome, RestoreChoice, RestoreResult, RootStatus, Seen, SiblingView, TrackOutcome,
+    TrackedFile, TrackedPlan, TrackedStats, WipeReport, MAX_PREVIEW_BYTES,
 };
 use crate::git;
 use crate::mirror;
-#[cfg(unix)]
-use crate::nofollow::O_NOFOLLOW;
 use crate::nofollow::{is_unsafe_open, open_child, open_dir_nofollow, read_dir_fd};
+#[cfg(unix)]
+use crate::nofollow::{O_NOFOLLOW, O_NONBLOCK};
 use crate::project;
 use crate::repo;
 use crate::trash::{self, TrashProject};
@@ -45,7 +46,7 @@ use crate::trash::{self, TrashProject};
 use crate::login_item;
 #[cfg(windows)]
 use crate::login_win as login_item;
-use crate::state::{app_notices, load_cfg, AppState, RootRow, Session, StatusPayload};
+use crate::state::{app_notices, load_cfg, AppState, OpenView, RootRow, Session, StatusPayload};
 use crate::tray::one_line;
 use crate::updater;
 
@@ -62,9 +63,6 @@ const CLOUD_STORAGE: &str = "Library/CloudStorage";
 /// Where Google Drive for desktop mounts its drive by default on Windows.
 #[cfg(windows)]
 const GOOGLE_DRIVE: &str = r"G:\My Drive";
-
-/// Files larger than this are not loaded into the webview.
-const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
 /// What a content command returns while encryption is on, Dotlore is
 /// locked and the content is Secret, sticky or sealed (README design rule
@@ -188,6 +186,12 @@ pub struct EncryptionStatusDto {
     pub epoch_id: Option<String>,
     pub enabled_by: Option<String>,
     pub key_cached: bool,
+    /// A newer epoch waiting for [`approve_rekey`] or [`confirm_downgrade`].
+    #[serde(rename = "pendingChange")]
+    pub pending_change: Option<PendingChange>,
+    /// Who the waiting epoch claims made it, and when (never trusted).
+    #[serde(rename = "pendingFrom")]
+    pub pending_from: Option<PendingFrom>,
 }
 
 /// Whether first-run onboarding still has to run.
@@ -253,8 +257,20 @@ fn resolve_in_root(root: &config::Root, rel: &str) -> Result<PathBuf> {
 /// engine mutex: `load_cfg` blocks on the home lock, a daemon cycle holds that
 /// lock for each [`Engine::sync_root`], and a `flock` on the main thread
 /// freezes the window.
+///
+/// `forget_status` is for the App's discovery on a fresh page and at the
+/// tour's end only: these rows are all `Checking`, so the next status goes
+/// out even when unchanged and replaces them. Other readers (the Sensitive
+/// panel, the upgrade prompt) leave the gate alone, or each read would force
+/// one extra status emit.
 #[tauri::command]
-pub async fn list_roots(state: State<'_, AppState>) -> Result<Vec<RootRow>, String> {
+pub async fn list_roots(
+    state: State<'_, AppState>,
+    forget_status: Option<bool>,
+) -> Result<Vec<RootRow>, String> {
+    if forget_status == Some(true) {
+        state.status_gate.forget();
+    }
     let home = state.home.clone();
     let home_dir = state.home_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -269,6 +285,8 @@ pub async fn list_roots(state: State<'_, AppState>) -> Result<Vec<RootRow>, Stri
     .map_err(front_msg)?
 }
 
+/// The engine mutex is held only while [`Engine::tracked_plan`] reads the
+/// inputs; the live walk and `git ls-files` run after it is released.
 #[tauri::command]
 pub async fn tracked_files(
     state: State<'_, AppState>,
@@ -276,14 +294,37 @@ pub async fn tracked_files(
 ) -> Result<Vec<TrackedFile>, String> {
     let engine = state.shared_engine()?;
     tauri::async_runtime::spawn_blocking(move || {
-        engine
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .tracked_files(&slug)
+        tracked_plan(&engine, &slug)?
+            .files()
             .map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// [`tracked_files`]'s count and byte total, without the file list.
+#[tauri::command]
+pub async fn tracked_stats(
+    state: State<'_, AppState>,
+    slug: String,
+) -> Result<TrackedStats, String> {
+    let engine = state.shared_engine()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        tracked_plan(&engine, &slug)?
+            .stats()
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `slug`'s [`TrackedPlan`]. The engine guard drops when this returns.
+fn tracked_plan(engine: &SharedEngine, slug: &str) -> Result<TrackedPlan, String> {
+    engine
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tracked_plan(slug)
+        .map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
@@ -390,7 +431,15 @@ pub async fn resolve_binary(
     let snap = state
         .get_snapshot(&slug, &rel)
         .ok_or_else(|| "open the conflict first".to_string())?;
-    let content = binary_content(&snap, &keep, sibling.as_deref())?;
+    let engine = state.shared_engine().map_err(front_msg)?;
+    let session = state.session.clone();
+    let held = snap.clone();
+    let content = tauri::async_runtime::spawn_blocking(move || {
+        let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
+        binary_content(&mut e, &session.identity, &held, &keep, sibling.as_deref())
+    })
+    .await
+    .map_err(front_msg)??;
     // Resolving a live path clears every sibling of that path; the chosen
     // content is the one survivor.
     let discarded: Vec<PathBuf> = snap.siblings.iter().map(|s| s.path.clone()).collect();
@@ -986,6 +1035,7 @@ pub async fn wipe_cloud_data(
     password: Option<String>,
     seen: Option<Seen>,
 ) -> Result<WipeReportDto, String> {
+    let password = password.map(zeroize::Zeroizing::new);
     let engine = state.shared_engine().map_err(front_msg)?;
     let report = tauri::async_runtime::spawn_blocking(move || {
         let mut e = engine.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1012,6 +1062,8 @@ pub async fn wipe_cloud_data(
 /// Encryption state for the UI; see [`EncryptionStatusDto`].
 #[tauri::command]
 pub async fn encryption_status(state: State<'_, AppState>) -> Result<EncryptionStatusDto, String> {
+    #[cfg(feature = "bench-counters")]
+    eprintln!("dotlore-bench: encryption_status");
     let engine = state.shared_engine().map_err(front_msg)?;
     let identity = state.session.identity.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -1028,9 +1080,52 @@ pub async fn encryption_status(state: State<'_, AppState>) -> Result<EncryptionS
 /// takes the engine mutex. The password is never logged.
 #[tauri::command]
 pub async fn unlock(app: AppHandle, password: String) -> Result<(), String> {
+    let password = zeroize::Zeroizing::new(password);
     tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().unlock(&app, &password))
         .await
         .map_err(front_msg)?
+}
+
+/// Approve another Mac's re-key (R1) with the new `password`: the engine
+/// trusts the new key, rejoins and installs it. Slow (Argon2), so off the
+/// main thread. A wrong password changes nothing. Never logged.
+#[tauri::command]
+pub async fn approve_rekey(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<(), String> {
+    let password = zeroize::Zeroizing::new(password);
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .approve_rekey(&password)
+            .map_err(front_err)
+    })
+    .await
+    .map_err(front_msg)??;
+    // The engine installed the new key.
+    state.session.sync(&app);
+    notify(&app, &state)
+}
+
+/// Accept another Mac's switch to a plain epoch (R1) and rejoin it.
+#[tauri::command]
+pub async fn confirm_downgrade(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .confirm_downgrade()
+            .map_err(front_err)
+    })
+    .await
+    .map_err(front_msg)??;
+    state.session.sync(&app);
+    notify(&app, &state)
 }
 
 /// Forget the key now.
@@ -1047,6 +1142,7 @@ pub async fn change_password(
     old: String,
     new: String,
 ) -> Result<(), String> {
+    let (old, new) = (zeroize::Zeroizing::new(old), zeroize::Zeroizing::new(new));
     let engine = state.shared_engine().map_err(front_msg)?;
     tauri::async_runtime::spawn_blocking(move || {
         engine
@@ -1317,6 +1413,71 @@ pub async fn sensitive_patterns(state: State<'_, AppState>) -> Result<Vec<String
     })
     .await
     .map_err(front_msg)
+}
+
+/// The builtin `SECRET_PATTERNS`, Secret whatever the custom list says.
+#[tauri::command]
+pub fn builtin_sensitive_patterns() -> Vec<String> {
+    project::SECRET_PATTERNS
+        .iter()
+        .map(|p| p.to_string())
+        .collect()
+}
+
+/// Which secret list matches `rel` in `slug`: the builtin floor (fixed, so
+/// the tree never offers Unmark for it) and the stored list. `builtin_only`
+/// answers the builtin floor alone (`custom` false) without the engine
+/// lock, so a context menu never waits for a sync cycle.
+#[tauri::command]
+pub async fn sensitive_match(
+    state: State<'_, AppState>,
+    slug: String,
+    rel: String,
+    builtin_only: Option<bool>,
+) -> Result<project::SensitiveMatch, String> {
+    if builtin_only == Some(true) {
+        return builtin_match(&slug, &rel);
+    }
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        sensitive_match_in(
+            &engine.lock().unwrap_or_else(PoisonError::into_inner),
+            &slug,
+            &rel,
+        )
+    })
+    .await
+    .map_err(front_msg)?
+}
+
+/// [`sensitive_match`] on a locked engine. `rel` is untrusted: anything but
+/// a plain relative path is refused before it reaches the matcher, which
+/// panics on a rooted path.
+fn sensitive_match_in(
+    engine: &Engine,
+    slug: &str,
+    rel: &str,
+) -> Result<project::SensitiveMatch, String> {
+    if rel.is_empty() || !picker_rel_ok(rel) {
+        return Err(front_msg(format!("unsafe path {rel}")));
+    }
+    if !engine.cfg.roots.iter().any(|r| r.slug == slug) {
+        return Err(front_msg(format!("unknown root {slug}")));
+    }
+    Ok(engine.sensitive_matcher().matched_by(Path::new(rel)))
+}
+
+/// [`sensitive_match`]'s builtin-only answer, from the static builtin
+/// matcher. With no engine to name its roots, `slug` is checked for form
+/// only; `rel` as in [`sensitive_match_in`].
+fn builtin_match(slug: &str, rel: &str) -> Result<project::SensitiveMatch, String> {
+    if rel.is_empty() || !picker_rel_ok(rel) {
+        return Err(front_msg(format!("unsafe path {rel}")));
+    }
+    if !crate::repo::valid_slug(slug) {
+        return Err(front_msg(format!("unknown root {slug}")));
+    }
+    Ok(project::SensitiveMatcher::default_secret().matched_by(Path::new(rel)))
 }
 
 #[tauri::command]
@@ -1694,10 +1855,14 @@ pub fn login_item_enabled(state: State<'_, AppState>) -> bool {
     login_item::is_enabled(&state.home_dir)
 }
 
+/// Off the main thread: `launchctl` can take a while.
 #[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
-pub fn set_login_item(state: State<'_, AppState>, on: bool) -> Result<(), String> {
-    login_item::set(&state.home_dir, on).map_err(front_err)
+pub async fn set_login_item(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    let home_dir = state.home_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || login_item::set(&home_dir, on).map_err(front_err))
+        .await
+        .map_err(front_msg)?
 }
 
 /// No login item outside macOS and Windows: always off, and turning it on
@@ -1725,6 +1890,16 @@ pub fn take_open_settings(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 pub fn take_open_unlock(state: State<'_, AppState>) -> bool {
     state.open_unlock.swap(false, Ordering::SeqCst)
+}
+
+/// The view, once, after a tray status row built the window.
+#[tauri::command]
+pub fn take_open_view(state: State<'_, AppState>) -> Option<OpenView> {
+    state
+        .open_view
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
 }
 
 /// The version the last update check found, if any.
@@ -1784,20 +1959,41 @@ async fn apply_resolution(
     Ok(result)
 }
 
-/// Bytes of the chosen side, taken from the held snapshot.
+/// Bytes of the chosen side, taken from the held snapshot. A side it holds
+/// by size only ([`SiblingView::too_large`]) is read whole from its pinned
+/// blob.
 fn binary_content(
+    engine: &mut Engine,
+    identity: &IdentityHandle,
     snap: &ResolutionSnapshot,
     keep: &str,
     sibling: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    match (keep, sibling) {
-        ("live", None) => Ok(snap.live_bytes.clone()),
-        ("live", Some(_)) => Err(front_msg("sibling only applies with keep other")),
-        ("other", s) => Ok(pick_other(snap, s)?.bytes.clone()),
-        (other, _) => Err(front_msg(format!(
-            "keep must be live or other, not {other}"
-        ))),
+    let (rel, blob, bytes, too_large) = match (keep, sibling) {
+        ("live", None) => (
+            &snap.live,
+            &snap.live_blob,
+            &snap.live_bytes,
+            snap.live_too_large,
+        ),
+        ("live", Some(_)) => return Err(front_msg("sibling only applies with keep other")),
+        ("other", s) => {
+            let side = pick_other(snap, s)?;
+            (&side.path, &side.blob, &side.bytes, side.too_large)
+        }
+        (other, _) => {
+            return Err(front_msg(format!(
+                "keep must be live or other, not {other}"
+            )))
+        }
+    };
+    if too_large.is_none() {
+        return Ok(bytes.clone());
     }
+    let gate = Gate::load(&engine.home, identity, &snap.slug)?;
+    engine
+        .conflict_blob(&snap.slug, rel, blob)
+        .map_err(|e| gate.content_err(e))
 }
 
 fn pick_other<'a>(
@@ -1829,6 +2025,9 @@ fn pick_other<'a>(
 /// Emit the current config as status and ask the daemon to reload.
 fn notify(app: &AppHandle, state: &AppState) -> Result<(), String> {
     let _ = app.emit("dotlore://status", status_payload(state));
+    // Sent around the gate: the reload's payload must replace these rows
+    // even when it equals the last cycle's.
+    state.status_gate.forget();
     state.send(Cmd::Reload).map_err(front_msg)
 }
 
@@ -1958,13 +2157,20 @@ fn background_disk() {
     }
 }
 
-/// Valid UTF-8 on every side, or the whole resolution is binary.
+/// Valid UTF-8 on every side and none over the preview cap, or the whole
+/// resolution is binary.
 fn binary_mode(snap: &ResolutionSnapshot) -> bool {
-    std::str::from_utf8(&snap.live_bytes).is_err()
+    snap.live_too_large.is_some()
+        || std::str::from_utf8(&snap.live_bytes).is_err()
         || snap
             .siblings
             .iter()
-            .any(|s| std::str::from_utf8(&s.bytes).is_err())
+            .any(|s| s.too_large.is_some() || std::str::from_utf8(&s.bytes).is_err())
+}
+
+/// A side's size: the real one for a side held by size only.
+fn side_len(bytes: &[u8], too_large: Option<u64>) -> usize {
+    too_large.map_or(bytes.len(), |n| n as usize)
 }
 
 fn utf8_text(bytes: &[u8], binary: bool) -> Option<String> {
@@ -1980,7 +2186,7 @@ fn sibling_dto(view: &SiblingView, me: &str, binary: bool) -> SiblingDto {
         device_name: view.loser_name.clone(),
         is_me: view.loser_id8 == me,
         text: utf8_text(&view.bytes, binary),
-        bytes_len: view.bytes.len(),
+        bytes_len: side_len(&view.bytes, view.too_large),
     }
 }
 
@@ -2003,7 +2209,7 @@ pub(crate) fn resolution_dto(
         live: crate::portable::git_rel(&snap.live),
         live_text: utf8_text(&snap.live_bytes, binary),
         binary,
-        live_bytes_len: snap.live_bytes.len(),
+        live_bytes_len: side_len(&snap.live_bytes, snap.live_too_large),
         siblings: snap
             .siblings
             .iter()
@@ -2357,6 +2563,8 @@ fn encryption_status_sync(
         epoch_id: info.epoch_id,
         enabled_by: info.enabled_by,
         key_cached: info.key_cached,
+        pending_change: info.pending_change,
+        pending_from: info.pending_from,
     })
 }
 
@@ -2778,13 +2986,25 @@ fn note_use(session: &Session, home: &Path, slug: &str, rel: &str) {
 }
 
 /// The webview's view of a file: at most [`MAX_PREVIEW_BYTES`], text only
-/// when it is valid UTF-8.
+/// when it is valid UTF-8. Only a regular file is read: the open cannot
+/// block on a FIFO, and its handle is checked before any read.
 fn preview(path: &Path) -> Result<FileContent, String> {
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NONBLOCK);
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(front_msg("not a regular file"));
+    }
     if meta.len() > MAX_PREVIEW_BYTES {
         return Ok(preview_bytes(meta.len(), None));
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    crate::nofollow::set_blocking(&file).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     Ok(preview_bytes(bytes.len() as u64, Some(bytes)))
 }
 
@@ -3166,7 +3386,7 @@ mod tests {
                 .sensitivity
         };
         assert_eq!(sensitivity("x.secret"), Some(project::Sensitivity::Secret));
-        assert_eq!(sensitivity(".env"), None);
+        assert_eq!(sensitivity(".env"), Some(project::Sensitivity::Secret));
     }
 
     #[test]
@@ -3946,9 +4166,10 @@ mod tests {
     const LOCKED: &str = "locked: unlock Dotlore to continue";
     const PASSWORD: &str = "fake test password one";
     const NEW_PASSWORD: &str = "fake test password two";
-    /// Secret by the builtin sensitive patterns, under the tracked `sub/` so
+    /// Secret only by the custom pattern [`secret_fixture`] sets (not by a
+    /// builtin, so the sticky test can drop it), under the tracked `sub/` so
     /// a wipe's re-seed from the patterns keeps it.
-    const SECRET: &str = "sub/auth.json";
+    const SECRET: &str = "sub/vault.txt";
     const TRASH_DAY: &str = "2026-10-13";
     const TRASH_PASS: &str = "120000";
 
@@ -3961,6 +4182,9 @@ mod tests {
     /// identity handle of its own (`None` in it means locked).
     fn secret_fixture() -> (Fx, IdentityHandle) {
         let mut fx = fixture();
+        fx.engine
+            .set_sensitive_patterns(vec!["vault.txt".into()])
+            .unwrap();
         fx.engine
             .set_default_patterns(vec!["CLAUDE.md".into(), "sub/".into()])
             .unwrap();
@@ -4143,11 +4367,17 @@ mod tests {
 
         // Sticky: no longer Secret by pattern, but its staged blob is still
         // an envelope, so the resolution stays Secret. Opened unlocked: a
-        // sealed side is refused while locked.
+        // sealed side is refused while locked. Unlocked first: a locked Mac
+        // cannot drop the custom `vault.txt` line.
+        unlock_sync(&fx.engine.home.clone(), &key, PASSWORD).unwrap();
         fx.engine
             .set_sensitive_patterns(vec!["*.pem".into()])
             .unwrap();
-        unlock_sync(&fx.engine.home.clone(), &key, PASSWORD).unwrap();
+        assert_eq!(
+            fx.engine.sensitive_matcher().classify(Path::new(SECRET)),
+            None,
+            "still Secret by pattern"
+        );
         let (_, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
         assert!(dto.secret, "a sticky resolution is not marked Secret");
     }
@@ -4175,6 +4405,102 @@ mod tests {
         );
         let plain = read_tracked_file(&home, &key, &slug, "sub/deep/plain.md").unwrap();
         assert_eq!(plain.text.as_deref(), Some("plain\n"));
+    }
+
+    /// `sensitive_match` names each list that matches, from the engine's
+    /// stored list, and refuses a rel that is not a plain relative path.
+    #[test]
+    fn sensitive_match_names_the_builtin_and_the_custom_list() {
+        let mut fx = fixture();
+        let slug = fx.slug.clone();
+        fx.engine
+            .set_sensitive_patterns(vec!["/notes/plan.md".into(), "*.key".into()])
+            .unwrap();
+        for (rel, builtin, custom) in [
+            ("certs/server.pem", true, false),
+            ("notes/plan.md", false, true),
+            ("certs/server.key", true, true),
+            ("CLAUDE.md", false, false),
+        ] {
+            assert_eq!(
+                sensitive_match_in(&fx.engine, &slug, rel),
+                Ok(project::SensitiveMatch { builtin, custom }),
+                "{rel}"
+            );
+        }
+        for rel in ["", "/etc/passwd", "../x.key", "a/../b.key", "./a.key"] {
+            assert!(
+                sensitive_match_in(&fx.engine, &slug, rel).is_err(),
+                "{rel:?}"
+            );
+        }
+        assert!(sensitive_match_in(&fx.engine, "nope", "CLAUDE.md").is_err());
+        // The menu's builtin-only answer never takes the engine: the same
+        // builtin column, no custom list, the same refusals.
+        for (rel, builtin) in [("certs/server.pem", true), ("notes/plan.md", false)] {
+            assert_eq!(
+                builtin_match(&slug, rel),
+                Ok(project::SensitiveMatch {
+                    builtin,
+                    custom: false
+                }),
+                "{rel}"
+            );
+        }
+        for rel in ["", "/etc/passwd", "../x.key", "a/../b.key", "./a.key"] {
+            assert!(builtin_match(&slug, rel).is_err(), "{rel:?}");
+        }
+        assert!(builtin_match("../nope", "CLAUDE.md").is_err());
+    }
+
+    /// A conflict side over the preview cap is held by its size only and
+    /// resolves as binary; one exactly at the cap is still text.
+    #[test]
+    fn a_conflict_side_over_the_preview_cap_is_binary() {
+        let mut fx = fixture();
+        let key = IdentityHandle::default();
+        let slug = fx.slug.clone();
+        let cap = MAX_PREVIEW_BYTES as usize;
+        let plant = |fx: &Fx, len: usize| {
+            let sibling = "CLAUDE.conflict-bbbbbbbb-abc1234.md";
+            let staging = fx.engine.home.join("repos").join(&fx.slug);
+            fs::write(staging.join(sibling), vec![b'a'; len]).unwrap();
+            let git = staging_git(fx);
+            git.ok(&["add", "-A"]).unwrap();
+            git.ok(&["commit", "-m", "conflict"]).unwrap();
+        };
+
+        plant(&fx, cap);
+        let (_, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, "CLAUDE.md").unwrap();
+        assert!(!dto.binary, "a side at the cap is not text");
+        assert_eq!(dto.siblings[0].bytes_len, cap);
+        assert_eq!(dto.siblings[0].text.as_deref().map(str::len), Some(cap));
+
+        // Just over the cap (read whole, then measured), and far over it
+        // (never read whole).
+        let mut snap = None;
+        for len in [cap + 1, 2 * cap] {
+            plant(&fx, len);
+            let (s, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, "CLAUDE.md").unwrap();
+            assert!(dto.binary, "a side of {len} bytes is not binary");
+            assert!(dto.live_text.is_none() && dto.siblings[0].text.is_none());
+            assert_eq!(dto.siblings[0].bytes_len, len, "not the real size");
+            assert_eq!(dto.live_bytes_len, b"one\n".len());
+            snap = Some(s);
+        }
+        let snap = snap.unwrap();
+
+        // Keeping it writes all of it, not the empty bytes the snapshot held.
+        let content = binary_content(&mut fx.engine, &key, &snap, "other", None).unwrap();
+        assert_eq!(content, vec![b'a'; 2 * cap]);
+        let discard: Vec<PathBuf> = snap.siblings.iter().map(|s| s.path.clone()).collect();
+        let out =
+            apply_resolution_sync(&mut fx.engine, &key, &slug, &snap, &discard, &content).unwrap();
+        assert!(matches!(out, ResolveOutcome::Applied(_)), "{out:?}");
+        assert_eq!(
+            fs::read(fx.root.path().join("CLAUDE.md")).unwrap(),
+            vec![b'a'; 2 * cap]
+        );
     }
 
     #[test]
@@ -4525,6 +4851,33 @@ mod tests {
         let status = encryption_status_sync(&mut fx.engine, &key).unwrap();
         assert_eq!(status.outdated_devices, vec!["Mac B Air".to_string()]);
         assert_eq!(status.notice, None);
+    }
+
+    /// The UI reads the waiting change as `pendingChange` (R1).
+    #[test]
+    fn pending_change_serializes_for_the_ui() {
+        let mut fx = fixture();
+        let mut status =
+            encryption_status_sync(&mut fx.engine, &IdentityHandle::default()).unwrap();
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json.get("pendingChange"), Some(&serde_json::Value::Null));
+        assert_eq!(json.get("pendingFrom"), Some(&serde_json::Value::Null));
+        status.pending_change = Some(PendingChange::Rekey);
+        status.pending_from = Some(PendingFrom {
+            name: Some("Mac B Air".into()),
+            created_at: Some(1_700_000_000),
+            claims_this_mac: false,
+        });
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["pendingChange"], "rekey");
+        assert_eq!(
+            json["pendingFrom"],
+            serde_json::json!({
+                "name": "Mac B Air",
+                "created_at": 1_700_000_000,
+                "claimsThisMac": false
+            })
+        );
     }
 
     /// `settings_merged` stays false while a peer's newest settings file is

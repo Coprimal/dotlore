@@ -1,5 +1,5 @@
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { EllipsisVertical, Star, Trash2 } from "lucide-react";
+import { EllipsisVertical, History as HistoryIcon, Star } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { RemoveRootAlert } from "@/components/sidebar/RemoveRootAlert";
@@ -92,38 +92,11 @@ function RemoveRootControl({
       {children(() => setRemoveOpen(true), removeDisabled)}
       <RemoveRootAlert
         slug={root?.slug ?? null}
-        name={root?.name ?? "this root"}
+        name={root?.name ?? "this project"}
         open={removeOpen}
         onOpenChange={setRemoveOpen}
       />
     </>
-  );
-}
-
-export function RemoveRootButton() {
-  return (
-    <RemoveRootControl>
-      {(openRemove, disabled) => (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                disabled={disabled}
-                aria-label="Remove from Dotlore"
-                onClick={openRemove}
-                className="text-muted-foreground hover:text-destructive"
-              />
-            }
-          >
-            <Trash2 aria-hidden />
-          </TooltipTrigger>
-          <TooltipContent>Remove from Dotlore</TooltipContent>
-        </Tooltip>
-      )}
-    </RemoveRootControl>
   );
 }
 
@@ -132,15 +105,16 @@ export function RootOverflowMenu() {
   const { refreshRoots } = useRoots();
   const [menuOpen, setMenuOpen] = useState(false);
   const [ignoreOpen, setIgnoreOpen] = useState(false);
+  const [unlinkOpen, setUnlinkOpen] = useState(false);
   const [unlinking, setUnlinking] = useState(false);
   const unlinkDisabled = removeDisabled || unlinking || !root?.linked;
 
   /** Held through the refresh: a second remove on the unlinked row would hide it. */
-  async function unlink() {
-    if (!root || unlinkDisabled) return;
+  async function unlink(slug: string) {
+    if (unlinkDisabled) return;
     setUnlinking(true);
     try {
-      if ((await removeRoot(root.slug)) === BLOCKED) return;
+      if ((await removeRoot(slug)) === BLOCKED) return;
       await refreshRoots();
     } catch {
       // Banner is set by `runTask()`.
@@ -183,7 +157,7 @@ export function RootOverflowMenu() {
               <TooltipContent>More</TooltipContent>
             </Tooltip>
             <DropdownMenuContent align="end" sideOffset={6}>
-              <DropdownMenuItem disabled={unlinkDisabled} onClick={() => void unlink()}>
+              <DropdownMenuItem disabled={unlinkDisabled} onClick={() => setUnlinkOpen(true)}>
                 Unlink
               </DropdownMenuItem>
               <DropdownMenuItem
@@ -218,19 +192,62 @@ export function RootOverflowMenu() {
             open={ignoreOpen}
             onOpenChange={setIgnoreOpen}
           />
+          <RemoveRootAlert
+            variant="unlink"
+            slug={root?.slug ?? null}
+            name={root?.name ?? "this project"}
+            open={unlinkOpen}
+            onOpenChange={setUnlinkOpen}
+            onUnlink={unlink}
+          />
         </>
       )}
     </RemoveRootControl>
   );
 }
 
-/** File panel header: reveal the file, then the project star and remove controls. */
-export function FileHeaderActions({ path }: { path: string | null }) {
+/** Opens the History panel for the shown file, as the tree's context menu does. */
+function FileHistoryButton({ slug, rel }: { slug: string; rel: string }) {
+  const { roots, showHistory } = useRoots();
+  const linked = roots.some((row) => row.slug === slug && row.linked);
+
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            disabled={!linked}
+            aria-label="History"
+            onClick={() => showHistory(slug, rel)}
+            className="text-muted-foreground"
+          />
+        }
+      >
+        <HistoryIcon aria-hidden />
+      </TooltipTrigger>
+      <TooltipContent>History</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** File panel header: reveal the file, its history, then the project star. */
+export function FileHeaderActions({
+  path,
+  slug,
+  rel,
+}: {
+  path: string | null;
+  slug: string;
+  rel: string;
+}) {
   return (
     <div className="flex shrink-0 items-center gap-0.5">
       <RevealInFinderButton path={path} />
+      <FileHistoryButton slug={slug} rel={rel} />
       <StarRootButton />
-      <RemoveRootButton />
     </div>
   );
 }

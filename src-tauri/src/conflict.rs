@@ -30,6 +30,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::crypt;
 use crate::git::Git;
+use crate::mirror;
 use crate::portable::{self, Excluded};
 use crate::project::{self, EntryList};
 use crate::repo::{self, Transaction, Winner};
@@ -198,7 +199,7 @@ pub fn resolve(tx: &Transaction, live: &Path, siblings: &[PathBuf], content: &[u
         },
         None => None,
     };
-    write_regular(&path, sealed.as_deref().unwrap_or(content))?;
+    write_regular(&tx.worktree, &path, sealed.as_deref().unwrap_or(content))?;
     for sibling in siblings {
         match parse_sibling(sibling) {
             Some(c) if c.live == live => {}
@@ -213,7 +214,10 @@ pub fn resolve(tx: &Transaction, live: &Path, siblings: &[PathBuf], content: &[u
             }
         }
     }
-    tx.git.ok(&["add", "--", &live_spec])?;
+    // A mode-120000 entry written over keeps its mode on `add`. Unstaged,
+    // the path is untracked: `-f`, so a copied `.gitignore` cannot drop it.
+    repo::unstage_overwritten_links(&tx.git, &tx.worktree, std::slice::from_ref(&live_spec))?;
+    tx.git.ok(&["add", "-f", "--", &live_spec])?;
     tx.git
         .ok(&["commit", "-m", &format!("resolve {}", live.display())])?;
     Ok(())
@@ -533,7 +537,7 @@ fn resolve_one(
             let ours = raw(git, &["cat-file", "blob", &stage_blob(git, path, 2)?])?;
             let theirs = raw(git, &["cat-file", "blob", &stage_blob(git, path, 3)?])?;
             let merged = project::merge(&project::parse(&ours)?, &project::parse(&theirs)?);
-            write_regular(&git.repo.join(path), &merged.to_bytes()?)?;
+            write_regular(&git.repo, &git.repo.join(path), &merged.to_bytes()?)?;
             git.ok(&["add", "--", &spec])?;
             Ok(None)
         }
@@ -555,7 +559,7 @@ fn resolve_one(
                 git.ok(&["add", "--", &spec])?;
             } else {
                 let bytes = raw(git, &["cat-file", "blob", &blob])?;
-                write_regular(&git.repo.join(&sibling), &bytes)?;
+                write_regular(&git.repo, &git.repo.join(&sibling), &bytes)?;
                 git.ok(&["add", "--", &spec, &pathspec(&sibling)?])?;
             }
             keep_mode(git, path, mode)?;
@@ -626,7 +630,7 @@ fn resolve_unheld(
             match utf8_rel(&sibling).filter(|_| !unheld.keeps_out_sibling(&sibling)) {
                 Some(rel) => {
                     let bytes = raw(git, &["cat-file", "blob", &lost])?;
-                    write_regular(&git.repo.join(&rel), &bytes)?;
+                    write_regular(&git.repo, &git.repo.join(&rel), &bytes)?;
                     git.ok(&["add", "--", &pathspec(&rel)?])?;
                 }
                 None => add_index_only(git, "100644", &lost, &sibling)?,
@@ -1017,12 +1021,20 @@ fn pathspec(p: &Path) -> Result<String> {
     Ok(format!(":(literal){s}"))
 }
 
-/// Write bytes, refusing anything that is not already a plain file.
+/// Write bytes, refusing anything that is not already a plain file, or a
+/// path with a symlink between `root` and it.
 ///
 /// Live files are sacred and symlinks are never followed: a mode-120000 blob
 /// checked out from another device must not turn a write into a write
-/// somewhere else.
-fn write_regular(path: &Path, bytes: &[u8]) -> Result<()> {
+/// somewhere else. The parent check comes before `create_dir_all`, which
+/// would follow a symlinked directory.
+fn write_regular(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    if mirror::symlink_on_path(root, path.parent().unwrap_or(root)) {
+        bail!(
+            "refusing to write {}: a symlink on its path",
+            path.display()
+        );
+    }
     if let Ok(md) = fs::symlink_metadata(path) {
         if !md.file_type().is_file() {
             bail!("refusing to write {}: not a regular file", path.display());
@@ -1048,6 +1060,24 @@ mod tests {
     const BASE: &[u8] = b"one\ntwo\nthree\n";
     const A_TEXT: &[u8] = b"A-line\ntwo\nthree\n";
     const B_TEXT: &[u8] = b"B-line\ntwo\nthree\n";
+
+    /// A symlinked directory between the worktree and the file is refused,
+    /// never followed: the bytes (and any missing parents) would land
+    /// wherever the link points.
+    #[test]
+    fn write_regular_refuses_a_symlinked_parent() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("root");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        crate::nofollow::dir_link(&root.join("sub"), &outside);
+
+        assert!(write_regular(&root, &root.join("sub/f.md"), b"x").is_err());
+        assert!(write_regular(&root, &root.join("sub/new/f.md"), b"x").is_err());
+        assert!(!outside.join("f.md").exists());
+        assert!(!outside.join("new").exists());
+    }
 
     // --- fixtures ---------------------------------------------------------
 
@@ -2092,6 +2122,8 @@ mod tests {
         let home = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let repo = Repo::init(home.path(), "proj-claude", root.path(), "Mac A Pro", ID_A).unwrap();
+        // A staging repo checked out by an older build, before `core.symlinks=false`.
+        repo.git.ok(&["config", "core.symlinks", "true"]).unwrap();
         write(&repo.staging, "elsewhere.json", b"untouched");
         std::os::unix::fs::symlink("elsewhere.json", repo.staging.join("settings.json")).unwrap();
         repo.git.ok(&["add", "-A"]).unwrap();
@@ -2110,6 +2142,40 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    /// Under `core.symlinks=false` a mode-120000 entry is checked out as a
+    /// plain file, and `git add` would keep the link mode over the chosen
+    /// text, which receivers then drop: the resolve commits a regular file.
+    #[test]
+    fn resolve_over_a_symlink_entry_commits_a_regular_file() {
+        let home = TempDir::new().unwrap();
+        let root = TempDir::new().unwrap();
+        let repo = Repo::init(home.path(), "proj-claude", root.path(), "Mac A Pro", ID_A).unwrap();
+        write(home.path(), "link-text", b"elsewhere.json");
+        let src = home.path().join("link-text");
+        let oid = repo
+            .git
+            .ok(&["hash-object", "-w", "--", src.to_str().unwrap()])
+            .unwrap();
+        let info = format!("120000,{oid},settings.json");
+        repo.git
+            .ok(&["update-index", "--add", "--cacheinfo", &info])
+            .unwrap();
+        // A `.gitignore` copied in from the tracked root governs that
+        // project's repo, never ours: the regular file is staged anyway.
+        write(&repo.staging, ".gitignore", b"*.json\n");
+        repo.git.ok(&["add", "-f", "--", ".gitignore"]).unwrap();
+        repo.git.ok(&["commit", "-m", "seed"]).unwrap();
+
+        let tx = repo.begin_tx(PK, "HEAD", resolve_index).unwrap();
+        resolve(&tx, Path::new("settings.json"), &[], b"merged").unwrap();
+
+        let tree = tx
+            .git
+            .ok(&["ls-tree", "HEAD", "--", "settings.json"])
+            .unwrap();
+        assert!(tree.starts_with("100644 blob "), "{tree}");
     }
 
     /// With a sealing codec, the chosen text of a Secret path is committed

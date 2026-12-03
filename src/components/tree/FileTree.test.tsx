@@ -6,34 +6,42 @@ import { RootOverflowMenu } from "@/components/layout/RootActions";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { emptyRootsState, RootsContext, type RootsContextValue } from "@/lib/roots";
 import { buildTree, filterTree } from "@/lib/tree";
-import type { ConflictView, RootRow } from "@/lib/types";
+import type { ConflictView, RootRow, TrackedFile } from "@/lib/types";
 
 import { pickerStateAfterIdentityChange } from "./picker";
 import {
   FileTree,
   fileSensitivityMap,
+  loadTreeData,
   memoizedScopedViews,
   projectSizeLabel,
   quickResolveIsDisabled,
   quickTargetForScope,
   scopedViews,
-  showAgentEmptyHint,
+  showEmptyTreeHint,
   treeEmptyMessage,
   treeAwaitingLoad,
   treeDialogsAfterRootChange,
+  treeFooterCount,
+  TreeLoadError,
   treeLoadMatches,
 } from "./FileTree";
 
 type MenuItemProps = { children?: ReactNode; disabled?: boolean; onClick?: () => void };
 
-const { menuItems, removeRoot } = vi.hoisted(() => ({
+const { menuItems, removeRoot, trackedFiles } = vi.hoisted(() => ({
   menuItems: [] as MenuItemProps[],
   removeRoot: vi.fn(async () => {}),
+  trackedFiles: vi.fn(async (): Promise<TrackedFile[]> => []),
 }));
 
 vi.mock("@/lib/ipc", async () => ({
   ...(await vi.importActual<typeof import("@/lib/ipc")>("@/lib/ipc")),
   removeRoot,
+  trackedFiles,
+  listEntries: vi.fn(async () => []),
+  conflicts: vi.fn(async () => []),
+  maxFileMb: vi.fn(async () => 50),
 }));
 
 // Renders dropdown content inline (a closed base-ui menu renders nothing) and
@@ -258,6 +266,25 @@ describe("FileTree header", () => {
   });
 });
 
+describe("FileTree load failure", () => {
+  it("shows an error row with Retry, not 0 files, when trackedFiles rejects", async () => {
+    trackedFiles.mockRejectedValueOnce("Permission denied (os error 13)");
+    const loaded = await loadTreeData("dotlore");
+    expect(loaded.error).toBe("Permission denied (os error 13)");
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <TreeLoadError message={loaded.error ?? ""} onRetry={() => {}} />
+        <span>{treeFooterCount(loaded.files, loaded.error)}</span>
+      </TooltipProvider>,
+    );
+    expect(html).toContain("Permission denied. Dotlore can&#x27;t read or write");
+    // The raw text is visible and selectable, not only a hover `title`.
+    expect(html).toContain(">Permission denied (os error 13)<");
+    expect(html).toContain('aria-label="Retry"');
+    expect(html).not.toContain("0 files");
+  });
+});
+
 describe("FileTree More menu", () => {
   function deletedFilesItem(): MenuItemProps | undefined {
     return menuItems.find((props) => props.children === "Deleted files…");
@@ -277,14 +304,14 @@ describe("FileTree More menu", () => {
     return menuItems.find((props) => props.children === "Unlink");
   }
 
-  it("unlinks a linked project from Unlink, just above Remove", () => {
+  it("asks before unlinking from Unlink, just above Remove", () => {
     removeRoot.mockClear();
     renderMenu(linked);
     const labels = menuItems.map((props) => props.children);
     expect(labels.indexOf("Unlink")).toBe(labels.indexOf("Remove") - 1);
     expect(unlinkItem()?.disabled).toBe(false);
     unlinkItem()?.onClick?.();
-    expect(removeRoot).toHaveBeenCalledExactlyOnceWith("dotlore");
+    expect(removeRoot).not.toHaveBeenCalled();
   });
 
   it("disables Unlink on an unlinked row", () => {
@@ -328,18 +355,19 @@ describe("treeEmptyMessage", () => {
   });
 });
 
-describe("FileTree agent empty hint", () => {
+describe("FileTree empty hint", () => {
   const agent: RootRow = { ...linked, is_agent: true };
 
-  it("shows the hint for a linked agent with no matching files", () => {
-    expect(showAgentEmptyHint(agent, 0, false)).toBe(true);
+  it("shows the hint for a linked agent or project with no tracked files", () => {
+    expect(showEmptyTreeHint(agent, 0, false, null)).toBe(true);
+    expect(showEmptyTreeHint(linked, 0, false, null)).toBe(true);
   });
 
-  it("hides the hint for projects, unlinked agents, searches, and agents with files", () => {
-    expect(showAgentEmptyHint(linked, 0, false)).toBe(false);
-    expect(showAgentEmptyHint({ ...agent, linked: false }, 0, false)).toBe(false);
-    expect(showAgentEmptyHint(agent, 0, true)).toBe(false);
-    expect(showAgentEmptyHint(agent, 3, false)).toBe(false);
+  it("hides the hint for unlinked roots, searches, roots with files, and failed loads", () => {
+    expect(showEmptyTreeHint({ ...agent, linked: false }, 0, false, null)).toBe(false);
+    expect(showEmptyTreeHint(agent, 0, true, null)).toBe(false);
+    expect(showEmptyTreeHint(agent, 3, false, null)).toBe(false);
+    expect(showEmptyTreeHint(linked, 0, false, "Permission denied")).toBe(false);
   });
 });
 

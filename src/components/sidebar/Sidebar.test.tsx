@@ -164,6 +164,19 @@ describe("Sidebar Errors row", () => {
     expect(html).not.toContain(">Errors<");
     expect(html).not.toContain("text-status-error");
   });
+
+  it("shows for a global sync error alone, but not the first-run one", () => {
+    const { html } = renderSidebar({
+      providerDir: "/cloud",
+      error: "provider folder /cloud is missing",
+    });
+    expect(html).toMatch(/>Errors<[\s\S]*?>1</);
+    const firstRun = renderSidebar({
+      providerDir: null,
+      error: "no sync runtime is running — pick a provider folder first",
+    });
+    expect(firstRun.html).not.toContain(">Errors<");
+  });
 });
 
 describe("Sidebar Trash row", () => {
@@ -492,7 +505,7 @@ describe("Sidebar keep-all", () => {
     expect(html).toContain('aria-label="3 conflicts"');
     expect(html).not.toContain('aria-label="Go to location"');
     expect(html).not.toContain('aria-label="Remove"');
-    expect(html).not.toContain("Keep all from this machine for");
+    expect(html).not.toContain("Keep all from this Mac for");
     expect(menuOpenHandlers).toHaveLength(1);
     menuOpenHandlers[0]?.(true);
     expect(conflicts).toHaveBeenCalledTimes(1);

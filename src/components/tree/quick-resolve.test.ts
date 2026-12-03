@@ -67,12 +67,12 @@ const dto: ResolutionDto = {
 
 describe("quickResolveItems", () => {
   it("labels the live item as this machine", () => {
-    expect(quickResolveItems([studio]).live.label).toBe("Keep all from this machine");
+    expect(quickResolveItems([studio]).live.label).toBe("Keep all from this Mac");
   });
 
   it("names a single cloud device in its keep-all label", () => {
     expect(quickResolveItems([studio, studioAgain])).toEqual({
-      live: { label: "Keep all from this machine" },
+      live: { label: "Keep all from this Mac" },
       cloudMenuLabel: "Keep all from another device",
       cloud: [
         {
@@ -86,7 +86,7 @@ describe("quickResolveItems", () => {
 
   it("lists one submenu item per cloud device", () => {
     expect(quickResolveItems([studio, laptop])).toEqual({
-      live: { label: "Keep all from this machine" },
+      live: { label: "Keep all from this Mac" },
       cloudMenuLabel: "Keep all from another device",
       cloud: [
         {
@@ -171,9 +171,9 @@ describe("quickResolveCopy", () => {
         scopeCount: 1,
       }),
     ).toEqual({
-      title: "Keep all from this machine for CLAUDE.md?",
+      title: "Keep all from this Mac for CLAUDE.md?",
       description: "Discards all 2 versions from other devices.",
-      action: "Keep all from this machine",
+      action: "Keep all from this Mac",
     });
   });
 
@@ -187,9 +187,9 @@ describe("quickResolveCopy", () => {
         scopeCount: 1,
       }),
     ).toEqual({
-      title: "Keep all from this machine for CLAUDE.md?",
+      title: "Keep all from this Mac for CLAUDE.md?",
       description: "Discards the version from the other device.",
-      action: "Keep all from this machine",
+      action: "Keep all from this Mac",
     });
   });
 
@@ -230,7 +230,7 @@ describe("quickResolveCopy", () => {
     ).toEqual({
       title: "Keep all from laptop for CLAUDE.md?",
       description:
-        "This machine's version and any other device versions of this file are discarded.",
+        "This Mac's version and any other device versions of this file are discarded.",
       action: "Keep all from laptop",
     });
   });
@@ -244,7 +244,7 @@ describe("quickResolveCopy", () => {
       scopeCount: 1,
     });
     expect(copy.title).toBe("Keep all from studio for CLAUDE.md?");
-    expect(copy.description).toBe("This machine's version is discarded.");
+    expect(copy.description).toBe("This Mac's version is discarded.");
     expect(copy.action).toBe("Keep all from studio");
   });
 
@@ -258,7 +258,7 @@ describe("quickResolveCopy", () => {
         batchSize: 1,
         scopeCount: 1,
       }).description,
-    ).toBe("This machine's version is discarded.");
+    ).toBe("This Mac's version is discarded.");
   });
 
   it("describes a multi-file keep from this machine", () => {
@@ -269,9 +269,9 @@ describe("quickResolveCopy", () => {
         scopeCount: 3,
       }),
     ).toEqual({
-      title: "Keep all from this machine for 3 files?",
+      title: "Keep all from this Mac for 3 files?",
       description: "Discards every other device's version of these 3 files.",
-      action: "Keep all from this machine",
+      action: "Keep all from this Mac",
     });
   });
 
@@ -286,7 +286,7 @@ describe("quickResolveCopy", () => {
     ).toEqual({
       title: "Keep all from studio for 2 files?",
       description:
-        "Resolves 2 files that have a version from studio. Each of those files is fully resolved, so this machine's version and every other device's version of that file are discarded. The other 3 conflicted files stay unresolved.",
+        "Resolves 2 files that have a version from studio. Each of those files is fully resolved, so this Mac's version and every other device's version of that file are discarded. The other 3 conflicted files stay unresolved.",
       action: "Keep all from studio",
     });
   });
@@ -302,7 +302,7 @@ describe("quickResolveCopy", () => {
     ).toEqual({
       title: "Keep all from studio for 4 files?",
       description:
-        "Resolves all 4 conflicted files. Each file is fully resolved: this machine's version and every other device's version of that file are discarded.",
+        "Resolves all 4 conflicted files. Each file is fully resolved: this Mac's version and every other device's version of that file are discarded.",
       action: "Keep all from studio",
     });
   });
@@ -318,7 +318,7 @@ describe("quickResolveCopy", () => {
     });
     expect(one).toEqual({
       title: "Keep all synced versions for LOCAL.md?",
-      description: "This machine's version is discarded.",
+      description: "This Mac's version is discarded.",
       action: "Keep all synced versions",
     });
 
@@ -330,11 +330,11 @@ describe("quickResolveCopy", () => {
     });
     expect(partial.title).toBe("Keep all synced versions for 2 files?");
     expect(partial.description).toBe(
-      "Resolves 2 files that have a synced version from another device. Each of those files is fully resolved, so this machine's version and every other device's version of that file are discarded. The other 3 conflicted files stay unresolved.",
+      "Resolves 2 files that have a synced version from another device. Each of those files is fully resolved, so this Mac's version and every other device's version of that file are discarded. The other 3 conflicted files stay unresolved.",
     );
   });
 
-  it("never says Mac", () => {
+  it("never says machine", () => {
     const texts = [
       quickResolveCopy({
         keep: "live",
@@ -387,7 +387,7 @@ describe("quickResolveCopy", () => {
         scopeCount: 2,
       }),
     ].flatMap((copy) => Object.values(copy));
-    for (const text of texts) expect(text).not.toMatch(/\bMac\b/);
+    for (const text of texts) expect(text).not.toMatch(/\bmachine\b/i);
   });
 });
 
@@ -463,9 +463,9 @@ describe("quickResolveTargetCopy", () => {
         ],
       }),
     ).toEqual({
-      title: "Keep all from this machine for LOCAL.md?",
+      title: "Keep all from this Mac for LOCAL.md?",
       description: "Discards the version from the other device.",
-      action: "Keep all from this machine",
+      action: "Keep all from this Mac",
     });
   });
 
@@ -479,7 +479,7 @@ describe("quickResolveTargetCopy", () => {
       }),
     ).toEqual({
       title: "Keep all synced versions for LOCAL.md?",
-      description: "This machine's version is discarded.",
+      description: "This Mac's version is discarded.",
       action: "Keep all synced versions",
     });
   });
@@ -498,7 +498,7 @@ describe("quickResolveTargetCopy", () => {
     ).toEqual({
       title: "Keep all from studio for 2 files?",
       description:
-        "Resolves 2 files that have a version from studio. Each of those files is fully resolved, so this machine's version and every other device's version of that file are discarded. The other 3 conflicted files stay unresolved.",
+        "Resolves 2 files that have a version from studio. Each of those files is fully resolved, so this Mac's version and every other device's version of that file are discarded. The other 3 conflicted files stay unresolved.",
       action: "Keep all from studio",
     });
   });

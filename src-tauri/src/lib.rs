@@ -117,6 +117,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
         .invoke_handler(tauri::generate_handler![
             commands::list_roots,
             commands::tracked_files,
+            commands::tracked_stats,
             commands::read_file,
             commands::conflicts,
             commands::open_resolution,
@@ -150,6 +151,8 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::wipe_cloud_data,
             commands::encryption_status,
             commands::unlock,
+            commands::approve_rekey,
+            commands::confirm_downgrade,
             commands::lock,
             commands::change_password,
             commands::dismiss_encryption_notice,
@@ -167,6 +170,8 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::default_patterns,
             commands::set_default_patterns,
             commands::sensitive_patterns,
+            commands::builtin_sensitive_patterns,
+            commands::sensitive_match,
             commands::set_sensitive_patterns,
             commands::pattern_catalogs,
             commands::set_pattern_catalog,
@@ -193,6 +198,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::prompt_update,
             commands::take_open_settings,
             commands::take_open_unlock,
+            commands::take_open_view,
         ])
         .build(tauri::generate_context!())
         .expect("error while running Dotlore")

@@ -15,7 +15,11 @@ import {
   SettingsGeneral,
   SettingsSync,
 } from "./SettingsPopover";
-import { choiceAction, selectedOption } from "./EncryptionSettings";
+import {
+  choiceAction,
+  downgradeConfirmed,
+  selectedOption,
+} from "./EncryptionSettings";
 import {
   CLOUD_CHANGED,
   defaultEncrypt,
@@ -36,6 +40,7 @@ const {
   seedLists,
   syncEffects,
   sensitivePatterns,
+  builtinSensitivePatterns,
   setSensitivePatterns,
   inputs,
   deviceName,
@@ -71,6 +76,9 @@ const {
   seedLists: new Map<string, { lines: string[]; onCommit: (lines: string[]) => void }>(),
   syncEffects: { on: false },
   sensitivePatterns: vi.fn((): Promise<string[]> => Promise.resolve([])),
+  builtinSensitivePatterns: vi.fn(
+    (): Promise<string[]> => Promise.resolve([]),
+  ),
   setSensitivePatterns: vi.fn(
     async (_patterns: string[]): Promise<void> => {},
   ),
@@ -197,7 +205,7 @@ vi.mock("@/lib/ipc", () => ({
   changePassword: () => Promise.resolve(),
   setEncryptionChoice: () => Promise.resolve(),
   dismissEncryptionNotice: () => Promise.resolve(),
-  listenStatus: () => Promise.resolve(() => {}),
+  listenCycle: () => Promise.resolve(() => {}),
   listenSession: () => Promise.resolve(() => {}),
   reportError,
   WIPE_LABEL: "Wiping cloud data…",
@@ -228,6 +236,7 @@ vi.mock("@/lib/ipc", () => ({
   patternCatalogs: () => Promise.resolve([]),
   setPatternCatalog: () => Promise.resolve(),
   sensitivePatterns,
+  builtinSensitivePatterns,
   setSensitivePatterns,
   deviceName,
   setDeviceName,
@@ -495,6 +504,8 @@ describe("SettingsSensitive", () => {
     setSensitivePatterns.mockResolvedValue(undefined);
     let served = false;
     // A synchronous thenable, served once, so the load lands during render.
+    builtinSensitivePatterns.mockReset();
+    builtinSensitivePatterns.mockResolvedValue([]);
     sensitivePatterns.mockReset();
     sensitivePatterns.mockImplementation(
       () =>
@@ -523,9 +534,33 @@ describe("SettingsSensitive", () => {
     expect(html).toContain('id="sensitive-patterns"');
     expect(html).toContain('placeholder="e.g. *.pem"');
     expect(html).toContain(
-      "Files matching these names are marked sensitive and need confirmation before tracking. Lines starting with ! are exceptions.",
+      "Files matching these names are marked sensitive and need confirmation before tracking. A line starting with ! makes an exception to your custom lines only; built-in lines always apply.",
     );
     for (const line of loaded) expect(html).toContain(`Remove ${line}`);
+  });
+
+  it("locks the builtin lines and keeps Remove on custom ones", () => {
+    let served = false;
+    builtinSensitivePatterns.mockImplementation(
+      () =>
+        ({
+          then(done: (lines: string[]) => void) {
+            if (!served) {
+              served = true;
+              done(["*.pem", "!credentials*.md"]);
+            }
+            return { catch() {} };
+          },
+        }) as unknown as Promise<string[]>,
+    );
+    const html = wrap(<SettingsSensitive />);
+    expect(html).not.toContain("Remove *.pem");
+    expect(html).not.toContain("Remove !credentials*.md");
+    expect(html).toContain('aria-label="Built in: always sensitive"');
+    expect(html).toContain(
+      'aria-label="Built in exception: not sensitive unless a custom line matches"',
+    );
+    expect(html).toContain("Remove id_rsa");
   });
 
   it("saves the new list when a line is added", async () => {
@@ -853,6 +888,16 @@ describe("Wipe cloud data", () => {
     for (const [name, encrypt, form, status, compareAndSet, want] of cases) {
       expect(wipeRequest(encrypt, form, status, compareAndSet), name).toEqual(want);
     }
+    // Another Mac's change waits (R1): the paused cloud never reads as
+    // merged, so the wipe that is the way out carries no `seen`.
+    const escapes: [string, boolean, PasswordForm, unknown][] = [
+      ["plain escape", false, empty, { encrypt: false }],
+      ["encrypting escape", true, GOOD_FORM, { encrypt: true, password: GOOD_PASSWORD }],
+      ["encrypting escape, gate closed", true, empty, null],
+    ];
+    for (const [name, encrypt, form, want] of escapes) {
+      expect(wipeRequest(encrypt, form, UNMERGED, true, true), name).toEqual(want);
+    }
   });
 
   it("acts on the first merged status since open, and blocks once the cloud moved on", () => {
@@ -891,6 +936,27 @@ describe("Wipe cloud data", () => {
       password: GOOD_PASSWORD,
     });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("wipes plain without seen while another Mac's change waits", async () => {
+    // The paused cloud never reads as merged; this used to hang on "Reading".
+    const { html } = renderAlert(
+      {},
+      {
+        initialStatus: {
+          ...PLAIN_STATUS,
+          enabled: true,
+          settings_merged: false,
+          joining: true,
+          pendingChange: "rekey",
+        },
+      },
+    );
+    expect(html).not.toContain("Reading the cloud folder");
+
+    await clickWipe();
+
+    expect(wipeCloudData).toHaveBeenCalledWith({ encrypt: false });
   });
 
   it("hides the button when there is no provider dir", () => {
@@ -938,6 +1004,19 @@ describe("Encryption choice", () => {
     expect(choiceAction(UNDECIDED, "plain")).toBe("set-plain");
     expect(choiceAction(PLAIN_STATUS, "plain")).toBe("none");
     expect(choiceAction(ENCRYPTED, "encrypt")).toBe("none");
+  });
+
+  it("turns encryption off only once the phrase is typed", () => {
+    const cases: [string, boolean][] = [
+      ["turn off", true],
+      ["  Turn OFF ", true],
+      ["", false],
+      ["turn of", false],
+      ["turn off now", false],
+    ];
+    for (const [typed, want] of cases) {
+      expect(downgradeConfirmed(typed), typed).toBe(want);
+    }
   });
 });
 

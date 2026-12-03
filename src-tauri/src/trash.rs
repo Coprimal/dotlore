@@ -8,9 +8,14 @@
 //! reaches this module from the webview is untrusted, so each one is checked
 //! against that exact shape and no path built here ever follows a symlink.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -172,8 +177,18 @@ pub struct TrashProject {
 /// the slug/day/pass checks and anything neither a plain file nor a folder
 /// are skipped, and so are passes and projects left with no files. Equal-length
 /// files are byte-compared when at most `cap` bytes; larger ones are `Unknown`.
+/// A compare's verdict is kept while neither file changes (see [`Stamp`]), so
+/// a listing re-reads only the pairs that changed since the last one.
 pub fn list(home: &Path, roots: &[Root], cap: u64) -> Result<Vec<TrashProject>> {
     let trash = home.join("trash");
+    let mut known = VERDICTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut memo = Memo {
+        old: &known,
+        kept: BTreeMap::new(),
+        now: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+    };
     match fs::symlink_metadata(&trash) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e).with_context(|| format!("stat {}", trash.display())),
@@ -205,7 +220,7 @@ pub fn list(home: &Path, roots: &[Root], cap: u64) -> Result<Vec<TrashProject>> 
                 let files = found
                     .into_iter()
                     .map(|(rel, bytes, path)| TrashFile {
-                        status: root.map(|r| status(&r.path, &rel, &path, bytes, cap)),
+                        status: root.map(|r| status(&r.path, &rel, &path, bytes, cap, &mut memo)),
                         rel,
                         bytes,
                     })
@@ -229,6 +244,10 @@ pub fn list(home: &Path, roots: &[Root], cap: u64) -> Result<Vec<TrashProject>> 
         });
     }
     projects.sort_by(|a, b| a.slug.cmp(&b.slug));
+    // Other homes' verdicts stay; this one's keep only what it still holds.
+    let mut kept = memo.kept;
+    known.retain(|path, _| !path.starts_with(&trash));
+    known.append(&mut kept);
     Ok(projects)
 }
 
@@ -312,11 +331,92 @@ fn pass_key<'a>(
     (day != "undated", day, (time.len(), time), (n.len(), n))
 }
 
+/// What tells one file's bytes apart without reading them. A write in place
+/// moves `ctime` (which, unlike `mtime`, nothing can set back), a replace
+/// moves `ino`. Trash copies get a fresh mtime and a sync rewrites the live
+/// file after its copy, so mtime order alone says nothing about equal bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Stamp {
+    dev: u64,
+    ino: u128,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+/// A file changed within this many seconds of a listing may change again
+/// within the same timestamp tick (1 s on HFS+, 2 s on FAT) without moving
+/// its stamp, so its verdict is not kept.
+const RACY_SECS: i64 = 2;
+
+impl Stamp {
+    /// The stamp of the file at `path`, whose `lstat` is `md`.
+    #[cfg(unix)]
+    fn of(_path: &Path, md: &fs::Metadata) -> Option<Self> {
+        Some(Stamp {
+            dev: md.dev(),
+            ino: u128::from(md.ino()),
+            len: md.len(),
+            mtime: (md.mtime(), md.mtime_nsec()),
+            ctime: (md.ctime(), md.ctime_nsec()),
+        })
+    }
+
+    /// Windows: read from the file's own handle (the `ChangeTime` stands in
+    /// for `ctime`). `None` where it gives no key (a reparse point, FAT):
+    /// the bytes are then compared every time and no verdict is kept.
+    #[cfg(windows)]
+    fn of(path: &Path, _md: &fs::Metadata) -> Option<Self> {
+        let s = crate::nofollow::path_stat(path).ok()?;
+        let split = |ns: i128| {
+            (
+                ns.div_euclid(1_000_000_000) as i64,
+                ns.rem_euclid(1_000_000_000) as i64,
+            )
+        };
+        Some(Stamp {
+            dev: s.volume,
+            ino: s.id,
+            len: s.size,
+            mtime: split(s.mtime_ns),
+            ctime: split(s.ctime_ns),
+        })
+    }
+
+    fn settled(&self, now: i64) -> bool {
+        now.saturating_sub(self.ctime.0.max(self.mtime.0)) >= RACY_SECS
+    }
+}
+
+/// Byte-compare verdicts by trash copy path, with the stamps of the live
+/// file and of the copy they were read at.
+type Verdicts = BTreeMap<PathBuf, (Stamp, Stamp, TrashStatus)>;
+
+/// The verdicts of the last [`list`] of each home.
+static VERDICTS: Mutex<Verdicts> = Mutex::new(BTreeMap::new());
+
+/// One [`list`]'s view of [`VERDICTS`]: what it may reuse, what it keeps.
+struct Memo<'a> {
+    old: &'a Verdicts,
+    kept: Verdicts,
+    /// Unix seconds at the start of the listing.
+    now: i64,
+}
+
 /// Compare a trash copy with `<root>/<rel>` without following any symlink.
 /// Every failure is `Unknown`: one unreadable file never fails the listing.
-fn status(root: &Path, rel: &str, trash: &Path, bytes: u64, cap: u64) -> TrashStatus {
+/// `Same` only ever comes from equal bytes, read now or at the same stamps.
+fn status(
+    root: &Path,
+    rel: &str,
+    trash: &Path,
+    bytes: u64,
+    cap: u64,
+    memo: &mut Memo,
+) -> TrashStatus {
     let parts: Vec<&str> = rel.split('/').collect();
     let mut live = root.to_path_buf();
+    let mut live_md = None;
     for (i, part) in parts.iter().enumerate() {
         live.push(part);
         let md = match fs::symlink_metadata(&live) {
@@ -331,15 +431,30 @@ fn status(root: &Path, rel: &str, trash: &Path, bytes: u64, cap: u64) -> TrashSt
         if last && md.len() != bytes {
             return TrashStatus::Differs;
         }
+        live_md = Some(md);
     }
     if bytes > cap {
         return TrashStatus::Unknown;
     }
-    match (fs::read(&live), fs::read(trash)) {
-        (Ok(a), Ok(b)) if a == b => TrashStatus::Same,
-        (Ok(_), Ok(_)) => TrashStatus::Differs,
-        _ => TrashStatus::Unknown,
+    let (Some(live_md), Ok(trash_md)) = (live_md, fs::symlink_metadata(trash)) else {
+        return TrashStatus::Unknown;
+    };
+    let stamps = Stamp::of(&live, &live_md).zip(Stamp::of(trash, &trash_md));
+    if let (Some((a, b)), Some(&(old_a, old_b, verdict))) = (stamps, memo.old.get(trash)) {
+        if (old_a, old_b) == (a, b) {
+            memo.kept.insert(trash.to_path_buf(), (a, b, verdict));
+            return verdict;
+        }
     }
+    let verdict = match (fs::read(&live), fs::read(trash)) {
+        (Ok(x), Ok(y)) if x == y => TrashStatus::Same,
+        (Ok(_), Ok(_)) => TrashStatus::Differs,
+        _ => return TrashStatus::Unknown,
+    };
+    if let Some((a, b)) = stamps.filter(|(a, b)| a.settled(memo.now) && b.settled(memo.now)) {
+        memo.kept.insert(trash.to_path_buf(), (a, b, verdict));
+    }
+    verdict
 }
 
 /// Delete one item from the trash at the user's request: the whole pass
@@ -781,6 +896,62 @@ mod tests {
             .map(|(r, s)| (r.to_string(), Some(*s)))
             .collect();
         assert_eq!(statuses(&got), want);
+    }
+
+    /// `Same` comes only from equal bytes: never from size and mtime, and
+    /// never from a remembered verdict once the live file was rewritten.
+    #[test]
+    fn status_never_reports_same_for_same_size_different_bytes() {
+        use std::time::Duration;
+        let td = TempDir::new().unwrap();
+        let pass = td.path().join("trash/s/2026-10-13/142501");
+        let live = td.path().join("live");
+        put(&pass.join("same.md"), b"same");
+        put(&pass.join("older.md"), b"same");
+        put(&live.join("same.md"), b"same");
+        put(&live.join("older.md"), b"diff");
+        // Moved in with an old mtime (`mv`, `cp -p`): older than the copy.
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let set_mtime = |path: &Path, t: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        set_mtime(&live.join("older.md"), old);
+        let mtime = fs::metadata(live.join("same.md"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        // Listings a few seconds later: past the racy window, so verdicts
+        // are kept.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_secs()).unwrap() + 10;
+        let check = |old: &Verdicts, rel: &str| {
+            let mut memo = Memo {
+                old,
+                kept: BTreeMap::new(),
+                now,
+            };
+            let got = status(&live, rel, &pass.join(rel), 4, 100, &mut memo);
+            (got, memo.kept)
+        };
+        use TrashStatus::*;
+        assert_eq!(check(&Verdicts::new(), "older.md").0, Differs);
+        let (got, kept) = check(&Verdicts::new(), "same.md");
+        assert_eq!(got, Same);
+        assert!(kept.contains_key(&pass.join("same.md")));
+
+        // Rewritten in place, same size and inode, mtime put back. Windows:
+        // a clock tick later (~16 ms), as every real rewrite past the racy
+        // window is; within one tick the change time cannot move.
+        #[cfg(windows)]
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(live.join("same.md"), b"diff").unwrap();
+        set_mtime(&live.join("same.md"), mtime);
+        assert_eq!(check(&kept, "same.md").0, Differs);
     }
 
     #[test]

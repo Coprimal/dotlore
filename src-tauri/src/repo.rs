@@ -19,12 +19,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cloud::{self, valid_device, Cloud, Listing};
+use crate::cloud::{self, valid_device, Cloud, Listing, StubRequest};
 use crate::crypt;
 use crate::git::Git;
 use crate::mirror::{self, FileState, Snapshot, Status};
@@ -116,6 +117,9 @@ impl std::error::Error for MergeAborted {}
 /// git tree or the cloud, dropped with the staging repo by a wipe and
 /// archived with it on a rejoin.
 const HELD_FILE: &str = "dotlore-held.json";
+
+/// The per-provider delivery state, `<staging>/.git/dotlore-state.json`.
+const STATE_FILE: &str = "dotlore-state.json";
 
 /// Held-ledger format; a file written by a newer build is refused.
 const HELD_VERSION: u32 = 1;
@@ -300,7 +304,7 @@ pub struct Repo {
     pub limits: Limits,
     /// Sensitive patterns for the [`mirror::ReincludeGuard`]. Engine
     /// overwrites from config.
-    pub sensitive: SensitiveMatcher,
+    pub sensitive: Arc<SensitiveMatcher>,
     /// Set when [`Repo::commit_local`] on this handle kept a copy of a
     /// deleted file in the trash. See [`Repo::wrote_trash`].
     wrote_trash: AtomicBool,
@@ -334,6 +338,9 @@ impl Repo {
             ("merge.conflictstyle", "merge"),
             ("gc.auto", "0"),
             ("commit.gpgsign", "false"),
+            // A peer's mode-120000 blob checks out as a plain file, never a
+            // symlink a capture could write or delete through.
+            ("core.symlinks", "false"),
         ] {
             r.git.ok(&["config", k, v])?;
         }
@@ -472,7 +479,7 @@ impl Repo {
             home: home.to_path_buf(),
             device_name: device_name.to_string(),
             limits: Limits::default(),
-            sensitive: SensitiveMatcher::default_secret(),
+            sensitive: Arc::new(SensitiveMatcher::default_secret()),
             wrote_trash: AtomicBool::new(false),
             codec: None,
         })
@@ -527,20 +534,14 @@ impl Repo {
         fs::read_to_string(self.staging.join(project::PROJECT_IGNORE_FILE)).unwrap_or_default()
     }
 
-    /// The capture guard for this root's project list, or `None` when no
-    /// project line starts with `!` (nothing can be re-included).
+    /// The capture guard for this root: `NEVER_FLOOR` whatever the committed
+    /// never-list says, plus the project list's `!` re-includes. Always
+    /// `Some`, since the floor applies to every root.
     pub fn reinclude_guard(&self) -> Result<Option<mirror::ReincludeGuard>> {
-        let negates = self
-            .project_ignore_text()
-            .lines()
-            .any(|l| l.trim_start().starts_with('!'));
-        if !negates {
-            return Ok(None);
-        }
         Ok(Some(mirror::ReincludeGuard::new(
             &self.root,
             &self.never_ignore_text(),
-            self.sensitive.clone(),
+            Arc::clone(&self.sensitive),
         )?))
     }
 
@@ -629,6 +630,7 @@ impl Repo {
         // Windows: a live file at a name this computer cannot hold is never
         // staged ([`Repo::cannot_exist`] reports it).
         let unheld = excluded_here(&self.git, &[])?;
+        unstage_overwritten_links(&self.git, &self.staging, &[])?;
         stage_worktree(&self.git, &self.staging, &unheld)?;
         // A held file the user edited is committed with the incoming
         // envelope beside it, in this same commit (see `supersede_held`).
@@ -758,8 +760,21 @@ impl Repo {
     /// Returns the device ids that have a remote ref afterwards.
     pub fn fetch_bundles(&self, cloud: &Cloud, mode: FetchMode) -> Result<Vec<String>> {
         let key = provider_key(cloud);
+        let mut state = self.load_state()?;
+        // Read without `provider_slot`, as `consumed_covers` does: a slot of
+        // another path only fails once a bundle is there to fetch.
+        let no_consumed = BTreeMap::new();
+        let consumed = match state.providers.get(&key) {
+            Some(slot) if slot.path == cloud.base => &slot.consumed,
+            _ => &no_consumed,
+        };
+        // Only the stubs this fetch would take once they materialise.
+        let request = StubRequest::Unconsumed {
+            skip: (mode == FetchMode::Normal).then_some(self.my_id.as_str()),
+            consumed,
+        };
         let mut by_device: BTreeMap<String, Vec<(u64, PathBuf)>> = BTreeMap::new();
-        for b in cloud.list_bundles(&self.slug) {
+        for b in cloud.list_bundles_requesting(&self.slug, request) {
             if !valid_device(&b.device) {
                 continue;
             }
@@ -772,7 +787,7 @@ impl Repo {
             list.sort_by_key(|(seq, _)| *seq);
         }
 
-        let mut state = self.load_state()?;
+        let regular_file = |p: &str| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
         loop {
             let mut fetched_any = false;
             for (device, list) in &by_device {
@@ -790,10 +805,17 @@ impl Repo {
                     // an ssh host), whatever form the cloud base came in.
                     let path = crate::portable::plain(path);
                     let Some(path) = path.to_str() else { break };
-                    if !self.git.run(&["bundle", "verify", path])?.status.success() {
+                    // Listed as a regular file, but the cloud folder can swap
+                    // it since: still one (no symlink, no FIFO) right before
+                    // git opens it, or the chain stops here as for a stub.
+                    if !regular_file(path)
+                        || !self.git.run(&["bundle", "verify", path])?.status.success()
+                    {
                         break;
                     }
-                    if !self.git.run(&["fetch", path, &refspec])?.status.success() {
+                    if !regular_file(path)
+                        || !self.git.run(&["fetch", path, &refspec])?.status.success()
+                    {
                         break;
                     }
                     provider_slot(&mut state, &key, &cloud.base)?
@@ -829,6 +851,8 @@ impl Repo {
     /// Whether a bundle still in the cloud carries `commit`: one of ours, or
     /// one from a device whose fetched head contains it.
     fn cloud_carries(&self, cloud: &Cloud, key: &str, commit: &str) -> Result<bool> {
+        #[cfg(feature = "bench-counters")]
+        eprintln!("dotlore-bench: has_bundles {}", self.slug);
         if cloud.has_bundles(&self.slug, &self.my_id)? {
             return Ok(true);
         }
@@ -843,7 +867,12 @@ impl Repo {
             else {
                 continue;
             };
-            if self.git.is_ancestor(commit, head) && cloud.has_bundles(&self.slug, d)? {
+            if !self.git.is_ancestor(commit, head) {
+                continue;
+            }
+            #[cfg(feature = "bench-counters")]
+            eprintln!("dotlore-bench: has_bundles {}", self.slug);
+            if cloud.has_bundles(&self.slug, d)? {
                 return Ok(true);
             }
         }
@@ -853,6 +882,8 @@ impl Repo {
     /// Whether this device sent to `cloud` but nothing there carries what it
     /// sent any more: a suspected wipe. iCloud placeholders count as present.
     pub fn own_data_lost(&self, cloud: &Cloud) -> Result<bool> {
+        #[cfg(feature = "bench-counters")]
+        eprintln!("dotlore-bench: own_data_lost {}", self.slug);
         let key = provider_key(cloud);
         match self.git.rev(&format!("refs/dotlore/sent/{key}")) {
             Some(s) => Ok(!self.cloud_carries(cloud, &key, &s)?),
@@ -1756,18 +1787,7 @@ impl Repo {
     /// objects and remote refs are not in it. Metadata only: no read and no
     /// spawn.
     pub fn staging_fingerprint(&self) -> Fingerprint {
-        let dot_git = self.staging.join(".git");
-        let paths = [
-            dot_git.join("index"),
-            dot_git.join("HEAD"),
-            dot_git.join("refs").join("heads").join("main"),
-            dot_git.join("packed-refs"),
-            self.state_path(),
-            self.staging.join(project::PROJECT_FILE),
-            self.staging.join(project::IGNORE_FILE),
-            self.staging.join(project::PROJECT_IGNORE_FILE),
-        ];
-        Fingerprint(paths.iter().map(|p| stat_key(p)).collect())
+        staging_print(&self.staging)
     }
 
     /// Whether this provider's `consumed` already covers every other
@@ -1882,9 +1902,14 @@ impl Repo {
                 continue;
             }
             if let Some(oid) = &e.incoming {
-                if let Some(sibling) = self.write_sibling(rel, e.from.as_deref(), oid)? {
-                    self.git
-                        .ok(&["add", "-f", "--", &literal_path(&sibling)?])?;
+                match self.write_sibling(rel, e.from.as_deref(), oid)? {
+                    SiblingWrite::Written(sibling) => {
+                        self.git
+                            .ok(&["add", "-f", "--", &literal_path(&sibling)?])?;
+                    }
+                    SiblingWrite::IndexOnly => {}
+                    // Not written: the entry stays held, not superseded.
+                    SiblingWrite::Refused => continue,
                 }
             }
             e.superseded = true;
@@ -1899,8 +1924,10 @@ impl Repo {
     ///
     /// Windows: a sibling name this computer cannot hold is never written.
     /// It goes into the index only (`100644`, the mode a fresh file gets),
-    /// skip-worktree, and `None` is returned: there is nothing to `add`.
-    fn write_sibling(&self, rel: &Path, from: Option<&str>, oid: &str) -> Result<Option<PathBuf>> {
+    /// skip-worktree: there is nothing to `add`. Nothing is written when a
+    /// symlink is on the sibling's staging path: it would redirect the write
+    /// outside staging.
+    fn write_sibling(&self, rel: &Path, from: Option<&str>, oid: &str) -> Result<SiblingWrite> {
         let id8 = from
             .filter(|f| f.len() == 8 && f.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or(UNKNOWN_ID8);
@@ -1919,12 +1946,20 @@ impl Repo {
                 self.git
                     .ok(&["update-index", "--skip-worktree", "--", &git_name])?;
                 refresh_sparse(&self.git, &main)?;
-                return Ok(None);
+                return Ok(SiblingWrite::IndexOnly);
             }
         }
+        let path = self.staging.join(&name);
+        if mirror::symlink_on_path(&self.staging, &path) {
+            eprintln!(
+                "dotlore: not writing the sibling of held {}: a symlink is on its staging path",
+                rel.display()
+            );
+            return Ok(SiblingWrite::Refused);
+        }
         let bytes = blob_bytes(&self.git, oid)?;
-        write_staged(&self.staging.join(&name), &bytes, mirror::exec_bit(false))?;
-        Ok(Some(name))
+        write_staged(&path, &bytes, mirror::exec_bit(false))?;
+        Ok(SiblingWrite::Written(name))
     }
 
     /// The unlock pass: settle every held path now that an identity may be
@@ -2127,8 +2162,27 @@ impl Repo {
             });
         }
 
+        // A symlinked staging parent would redirect the sibling and the
+        // capture below (a write or a remove) outside staging.
+        if mirror::symlink_on_path(&self.staging, &self.staging.join(rel)) {
+            eprintln!(
+                "dotlore: not capturing held {}: a symlink is on its staging path",
+                rel.display()
+            );
+            return Ok(Settled::Wait(
+                "a symlink is on its staging path".to_string(),
+            ));
+        }
         if let Some(oid) = &e.incoming {
-            stage.extend(self.write_sibling(rel, e.from.as_deref(), oid)?);
+            match self.write_sibling(rel, e.from.as_deref(), oid)? {
+                SiblingWrite::Written(sibling) => stage.push(sibling),
+                SiblingWrite::IndexOnly => {}
+                SiblingWrite::Refused => {
+                    return Ok(Settled::Wait(
+                        "a symlink is on its staging path".to_string(),
+                    ));
+                }
+            }
         }
         self.capture_held(codec, rel, current.as_ref())?;
         stage.push(rel.to_path_buf());
@@ -2199,7 +2253,7 @@ impl Repo {
     // --- delivery state ---------------------------------------------------
 
     fn state_path(&self) -> PathBuf {
-        self.staging.join(".git").join("dotlore-state.json")
+        self.staging.join(".git").join(STATE_FILE)
     }
 
     fn load_state(&self) -> Result<State> {
@@ -2845,6 +2899,7 @@ impl Transaction {
                 let _ = fs::remove_file(self.worktree.join(rel));
             }
         }
+        unstage_overwritten_links(g, &self.worktree, &[])?;
         stage_worktree(g, &self.worktree, &unheld)?;
         // A file the user deleted during the apply is captured here, not by
         // `commit_local`: keep it in the trash before `L` is committed.
@@ -3046,6 +3101,51 @@ struct Journal {
 /// when it is absent (on unix, also when it cannot be stat'ed).
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct Fingerprint(Vec<Option<StatKey>>);
+
+/// The files [`Repo::staging_fingerprint`] stats in the staging repo at
+/// `staging`.
+fn fingerprint_paths(staging: &Path) -> Vec<PathBuf> {
+    let dot_git = staging.join(".git");
+    vec![
+        dot_git.join("index"),
+        dot_git.join("HEAD"),
+        dot_git.join("refs").join("heads").join("main"),
+        dot_git.join("packed-refs"),
+        dot_git.join(STATE_FILE),
+        staging.join(project::PROJECT_FILE),
+        staging.join(project::IGNORE_FILE),
+        staging.join(project::PROJECT_IGNORE_FILE),
+    ]
+}
+
+/// [`Repo::staging_fingerprint`] of the staging repo at `staging`, without
+/// opening it.
+pub fn staging_print(staging: &Path) -> Fingerprint {
+    fingerprint_of(&fingerprint_paths(staging))
+}
+
+fn fingerprint_of(paths: &[PathBuf]) -> Fingerprint {
+    Fingerprint(paths.iter().map(|p| stat_key(p)).collect())
+}
+
+/// Stat keys of what [`Repo::published_to`] and [`Repo::own_data_lost`]
+/// read in the staging repo at `staging` for `cloud`: the
+/// [`Repo::staging_fingerprint`] files (the delivery state, `packed-refs`)
+/// plus the loose `refs/dotlore/sent/<provider key>`. Remote refs are not
+/// in it: only [`Repo::fetch_bundles`] moves them, and it saves the
+/// delivery state with each. No `Repo`, no read and no spawn.
+pub fn own_data_print(staging: &Path, cloud: &Cloud) -> Fingerprint {
+    let mut paths = fingerprint_paths(staging);
+    paths.push(
+        staging
+            .join(".git")
+            .join("refs")
+            .join("dotlore")
+            .join("sent")
+            .join(provider_key(cloud)),
+    );
+    fingerprint_of(&paths)
+}
 
 #[derive(PartialEq, Eq, Clone, Debug)]
 struct StatKey {
@@ -3759,6 +3859,80 @@ fn stage_worktree(git: &Git, worktree: &Path, unheld: &Excluded) -> Result<()> {
     Ok(())
 }
 
+/// Under `core.symlinks=false` git checks a mode-120000 entry out as a plain
+/// file holding the link text, and `git add` keeps the recorded mode
+/// whatever is written over it; receivers drop non-regular modes, so the
+/// path would stop syncing for good. Every stage-0 such entry under `specs`
+/// (literal pathspecs; the whole index when empty) whose worktree file no
+/// longer holds the link text leaves the index, so the next add records a
+/// regular file. One untouched since checkout stays as it is.
+///
+/// `git ls-files -m` decides "no longer holds": under `core.symlinks=false`
+/// it compares a regular file with the link blob, from the index stat when
+/// that still matches and by content otherwise. After the `ls-files -s`
+/// listing, one `-m` spawn per chunk of such entries, never one per entry,
+/// and none when there are none.
+pub(crate) fn unstage_overwritten_links(
+    git: &Git,
+    worktree: &Path,
+    specs: &[String],
+) -> Result<()> {
+    let mut args = vec!["ls-files", "-s", "-z", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    let out = git.run(&args)?;
+    if !out.status.success() {
+        bail!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let mut links = Vec::new();
+    // "<mode> SP <oid> SP <stage> TAB <path>"
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&entry[..tab]);
+        let f: Vec<&str> = meta.split(' ').collect();
+        let ["120000", _, "0"] = f.as_slice() else {
+            continue;
+        };
+        let Ok(rel) = std::str::from_utf8(&entry[tab + 1..]) else {
+            continue;
+        };
+        let path = worktree.join(rel);
+        if mirror::symlink_on_path(worktree, &path)
+            || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        links.push(literal(rel));
+    }
+    let mut drop = Vec::new();
+    for chunk in links.chunks(ADD_CHUNK) {
+        let mut args = vec!["ls-files", "-m", "-z", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        let out = git.run(&args)?;
+        if !out.status.success() {
+            bail!(
+                "git ls-files -m failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        for rel in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            if let Ok(rel) = std::str::from_utf8(rel) {
+                drop.push(literal(rel));
+            }
+        }
+    }
+    for chunk in drop.chunks(ADD_CHUNK) {
+        let mut args = vec!["rm", "--cached", "-f", "-q", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        git.ok(&args)?;
+    }
+    Ok(())
+}
+
 /// `:(literal)` disables pathspec globbing, so a file really called `a[b].md`
 /// is staged as itself.
 fn literal(rel: &str) -> String {
@@ -4060,6 +4234,17 @@ fn write_staged(path: &Path, bytes: &[u8], executable: Option<bool>) -> Result<(
     Ok(())
 }
 
+/// What [`Repo::write_sibling`] did with a held path's incoming blob.
+enum SiblingWrite {
+    /// Written into the staging worktree at this rel: `add` it.
+    Written(PathBuf),
+    /// Windows: put in the index only, at a name this computer cannot hold.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    IndexOnly,
+    /// Not written: a symlink is on its staging path.
+    Refused,
+}
+
 /// What [`desired_state`] found in the target.
 enum Desired {
     /// The source is unusable (missing, or not a regular file — git stores a
@@ -4107,7 +4292,7 @@ fn desired_state(
 
 /// Whether `codec` holds the key the envelope header `head` names. A header
 /// too short to name one counts as openable, so opening it reports it.
-fn can_open(codec: &mirror::Codec, head: &[u8]) -> bool {
+pub(crate) fn can_open(codec: &mirror::Codec, head: &[u8]) -> bool {
     let identity = codec.identity.read().unwrap_or_else(|e| e.into_inner());
     match (identity.as_ref(), crypt::envelope_fingerprint(head)) {
         (None, _) => false,
@@ -4581,6 +4766,44 @@ mod tests {
                 "missing {want}:\n{tracked}"
             );
         }
+    }
+
+    /// Under `core.symlinks=false` a peer's mode-120000 entry checks out as a
+    /// plain file, and `git add` keeps the recorded mode whatever is written
+    /// over it. Receivers drop non-regular modes, so the path would stop
+    /// syncing for good: a capture over it is committed as a regular file.
+    #[test]
+    fn a_capture_over_a_peer_symlink_entry_commits_a_regular_file() {
+        let fx = fixture();
+        fx.write("CLAUDE.md", b"one\n");
+        assert!(fx.commit());
+        let g = &fx.repo.git;
+        let text = fx.home.path().join("link-text");
+        fs::write(&text, b"/Users/x/.ssh/id_rsa").unwrap();
+        let oid = g
+            .ok(&["hash-object", "-w", "--", text.to_str().unwrap()])
+            .unwrap();
+        let info = format!("120000,{oid},CLAUDE.md");
+        g.ok(&["update-index", "--cacheinfo", &info]).unwrap();
+        g.ok(&["commit", "-m", "peer"]).unwrap();
+        g.ok(&["checkout", "--", "CLAUDE.md"]).unwrap();
+        assert!(fs::symlink_metadata(fx.repo.staging.join("CLAUDE.md"))
+            .unwrap()
+            .is_file());
+
+        fs::write(fx.root.path().join("CLAUDE.md"), b"two\n").unwrap();
+        assert!(fx.commit());
+
+        let tree = g.ok(&["ls-tree", "HEAD", "--", "CLAUDE.md"]).unwrap();
+        assert!(tree.starts_with("100644 blob "), "{tree}");
+        assert_eq!(g.ok(&["show", "HEAD:CLAUDE.md"]).unwrap(), "two");
+        // What a receiver takes from this history.
+        let entries = project::read(&fx.repo.staging).unwrap().tracked();
+        let changes = fx.repo.changes_since(None, "HEAD", &entries).unwrap();
+        assert!(
+            changes.iter().any(|(_, p)| p == Path::new("CLAUDE.md")),
+            "{changes:?}"
+        );
     }
 
     #[test]
@@ -6151,6 +6374,33 @@ mod tests {
         }
     }
 
+    /// The publish backstop keeps the builtin Secret floor: under a custom
+    /// sensitive list without it, a tracked plaintext `.npmrc` is refused.
+    #[test]
+    fn refuse_plaintext_keeps_the_builtin_secret_floor() {
+        let mut fx = fixture();
+        let cloud = fx.cloud();
+        fx.write("CLAUDE.md", b"one\n");
+        fx.write(".npmrc", b"TOKEN=plain\n");
+        fx.commit();
+
+        let id = crypt::generate().unwrap();
+        let cfg = crate::config::Config {
+            sensitive_patterns: Some(vec!["*.secret".into()]),
+            ..Default::default()
+        };
+        let staging = fx.repo.staging.clone();
+        fx.repo.set_codec(mirror::Codec::new(
+            Some(id.recipient()),
+            Arc::new(RwLock::new(Some(id))),
+            crate::engine::sensitive_matcher_of(&cfg),
+            &staging,
+        ));
+        let err = fx.repo.publish(&cloud).unwrap_err();
+        let refused = err.downcast_ref::<PlaintextRefused>().expect("not refused");
+        assert_eq!(refused.paths, vec![PathBuf::from(".npmrc")]);
+    }
+
     /// An untracked file's plaintext blob stays in `main`'s tree. A Secret
     /// pattern added later that matches it never blocks publishing: only a
     /// tracked plaintext Secret path is refused, and once it is resealed
@@ -6607,6 +6857,55 @@ mod tests {
         );
         // Nothing left to capture.
         assert!(!h.b.commit_local(false, h.b_home.path()).unwrap().0);
+    }
+
+    /// H2: a held path whose staging parent is a symlink (a peer's tree
+    /// checked it out) stays held: neither its capture nor its sibling is
+    /// written through the symlink, outside staging.
+    #[test]
+    fn apply_held_never_writes_through_a_symlinked_staging_parent() {
+        let h = held_npmrc();
+        let mut ledger = h.b.held().unwrap();
+        let e = ledger.remove(Path::new(NPMRC)).unwrap();
+        let rel = PathBuf::from("sub").join(NPMRC);
+        ledger.insert(rel.clone(), e);
+        h.b.save_held(&ledger).unwrap();
+        fs::create_dir_all(h.b_root.path().join("sub")).unwrap();
+        fs::write(h.b_root.path().join(&rel), b"TOKEN=edit\n").unwrap();
+        let outside = h.b_home.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        crate::nofollow::dir_link(&h.b.staging.join("sub"), &outside);
+        h.set_locked(false);
+
+        let out = h.b.apply_held().unwrap();
+
+        assert!(out.kept.is_empty(), "{out:?}");
+        assert_eq!(out.waiting.len(), 1, "{out:?}");
+        assert_eq!(out.waiting[0].0, rel);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(h.b.held().unwrap().contains_key(&rel));
+    }
+
+    /// H2, the capture pass: a held path under a symlinked staging parent is
+    /// not superseded, and its sibling is never written through the
+    /// symlink, outside staging.
+    #[test]
+    fn supersede_held_never_writes_through_a_symlinked_staging_parent() {
+        let h = held_npmrc();
+        let mut ledger = h.b.held().unwrap();
+        let e = ledger.remove(Path::new(NPMRC)).unwrap();
+        let rel = PathBuf::from("sub").join(NPMRC);
+        ledger.insert(rel.clone(), e);
+        h.b.save_held(&ledger).unwrap();
+        let outside = h.b_home.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        crate::nofollow::dir_link(&h.b.staging.join("sub"), &outside);
+
+        let got = h.b.supersede_held();
+
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(got.unwrap(), None);
+        assert!(!h.b.held().unwrap()[&rel].superseded);
     }
 
     /// A reconcile with a held path keeps it at the baseline even once the

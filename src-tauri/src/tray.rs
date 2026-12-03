@@ -18,7 +18,7 @@ use crate::cloud::bounded_line;
 use crate::daemon::Cmd;
 use crate::git;
 
-use crate::state::{load_cfg, AppState};
+use crate::state::{load_cfg, AppState, OpenView};
 use crate::updater;
 use crate::{show_window, WINDOW};
 
@@ -45,6 +45,9 @@ const ID_OPEN: &str = "open";
 const ID_SYNC: &str = "sync";
 const ID_SETTINGS: &str = "settings";
 const ID_UNLOCK: &str = "unlock";
+const ID_STOPPED: &str = "stopped";
+const ID_CONFLICTS: &str = "conflicts";
+const ID_HELD: &str = "held";
 const ID_LOCK: &str = "lock";
 const ID_CHECK_UPDATES: &str = "check-updates";
 const ID_ABOUT: &str = "about";
@@ -61,16 +64,25 @@ pub const OPEN_SETTINGS_EVENT: &str = "dotlore://open-settings";
 /// The window shows the unlock dialog when it hears this.
 pub const OPEN_UNLOCK_EVENT: &str = "dotlore://open-unlock";
 
+/// The window opens the [`OpenView`] this carries: a root's first conflict,
+/// or the Errors view.
+pub const OPEN_VIEW_EVENT: &str = "dotlore://open-view";
+
 /// What the tray draws. No root names — the window lists those.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayView {
     pub git_missing: bool,
     pub no_provider: bool,
     pub error: Option<String>,
-    /// Some root reports `Conflicts`.
-    pub conflicts: bool,
-    /// Some root reports `Error`, `RootMissing` or `GitMissing`.
-    pub root_error: bool,
+    /// Conflicted files over every root (the `Conflicts` details summed).
+    pub conflicts: usize,
+    /// The first root reporting `Conflicts`: where the conflicts row opens
+    /// the window. Never in a label.
+    pub conflict_slug: Option<String>,
+    /// Roots reporting `Error`, `RootMissing` or `GitMissing`.
+    pub root_errors: usize,
+    /// Incoming changes waiting for an unlock, over every root.
+    pub held: usize,
     /// The version the updater found, if any.
     pub update: Option<String>,
     /// Encryption is on: the menu offers "Unlock…" or "Lock now".
@@ -90,8 +102,10 @@ impl TrayView {
             git_missing,
             no_provider,
             error: None,
-            conflicts: false,
-            root_error: false,
+            conflicts: 0,
+            conflict_slug: None,
+            root_errors: 0,
+            held: 0,
             update: updater::available_version(app),
             encryption_on: session.encryption_on(),
             unlocked: session.unlocked(),
@@ -101,24 +115,37 @@ impl TrayView {
     fn from_status_json(payload: &str, git_missing: bool, no_provider: bool) -> Self {
         let v: serde_json::Value = serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
         let error = v.get("error").and_then(|e| e.as_str()).map(str::to_string);
-        let kinds: Vec<&str> = v
+        let roots: &[serde_json::Value] = v
             .get("roots")
             .and_then(|r| r.as_array())
-            .map(|roots| {
-                roots
-                    .iter()
-                    .filter_map(|r| r.pointer("/status/kind").and_then(|k| k.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map_or(&[], Vec::as_slice);
+        let count = |r: &serde_json::Value, ptr: &str| {
+            r.pointer(ptr)
+                .and_then(|n| n.as_u64())
+                .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
+        };
+        let (mut conflicts, mut conflict_slug, mut root_errors, mut held) = (0usize, None, 0, 0);
+        for r in roots {
+            match r.pointer("/status/kind").and_then(|k| k.as_str()) {
+                Some("Conflicts") => {
+                    conflicts = conflicts.saturating_add(count(r, "/status/detail"));
+                    if conflict_slug.is_none() {
+                        conflict_slug = r.get("slug").and_then(|s| s.as_str()).map(str::to_string);
+                    }
+                }
+                Some("Error" | "RootMissing" | "GitMissing") => root_errors += 1,
+                _ => {}
+            }
+            held = usize::saturating_add(held, count(r, "/held"));
+        }
         Self {
             git_missing,
             no_provider,
             error,
-            conflicts: kinds.contains(&"Conflicts"),
-            root_error: kinds
-                .iter()
-                .any(|k| matches!(*k, "Error" | "RootMissing" | "GitMissing")),
+            conflicts,
+            conflict_slug,
+            root_errors,
+            held,
             update: None,
             encryption_on: false,
             unlocked: false,
@@ -129,13 +156,45 @@ impl TrayView {
     /// get none: the first would blink every poll, the second is a fresh
     /// install, not a fault.
     fn dot(&self) -> Option<Dot> {
-        if self.git_missing || self.error.is_some() || self.root_error {
+        if self.git_missing || self.error.is_some() || self.root_errors > 0 {
             Some(Dot::Error)
-        } else if self.conflicts {
+        } else if self.conflicts > 0 {
             Some(Dot::Conflict)
         } else {
             None
         }
+    }
+
+    /// Held changes, while encryption is on and locked. Unlocked, a held
+    /// change waits for something else (the unlock pass says why).
+    fn held_waiting(&self) -> usize {
+        if self.encryption_on && !self.unlocked {
+            self.held
+        } else {
+            0
+        }
+    }
+
+    /// The rows that explain the dot (and the held count), worst first:
+    /// their menu id and their text, which the tooltip reuses. No root names.
+    fn status_rows(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        if self.root_errors > 0 {
+            let n = self.root_errors;
+            let noun = if n == 1 { "project" } else { "projects" };
+            rows.push((ID_STOPPED, format!("Sync stopped in {n} {noun}")));
+        }
+        if self.conflicts > 0 {
+            let n = self.conflicts;
+            let noun = if n == 1 { "conflict" } else { "conflicts" };
+            rows.push((ID_CONFLICTS, format!("{n} {noun}")));
+        }
+        let held = self.held_waiting();
+        if held > 0 {
+            let noun = if held == 1 { "change" } else { "changes" };
+            rows.push((ID_HELD, format!("{held} {noun} waiting for unlock")));
+        }
+        rows
     }
 
     /// Take a status event's fields and keep the update row and the
@@ -223,7 +282,9 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
     // Shared by both listeners: a status event must not drop the update row,
     // and an update event must not drop the last error. With no provider the
     // daemon never runs, so the update event cannot wait for a status tick.
+    let slug: ConflictSlug = Arc::new(Mutex::new(view.conflict_slug.clone()));
     let shared = Arc::new(Mutex::new(view));
+    let menu_slug = slug.clone();
     // Not a template: AppKit would tint it one colour and drop the dot's and
     // the badge's.
     let tray = TrayIconBuilder::with_id("main")
@@ -231,7 +292,7 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
         .icon_as_template(false)
         .tooltip(tip)
         .menu(&menu)
-        .on_menu_event(on_menu)
+        .on_menu_event(move |app, event| on_menu(app, event, &menu_slug))
         .build(app)?;
 
     let tray_handle = tray.clone();
@@ -248,6 +309,7 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
         let before = view.dot();
         // `view` is what the menu was last built from (`build` seeds it), so
         // an unchanged status leaves the menu as it is.
+        *slug.lock().unwrap_or_else(PoisonError::into_inner) = next.conflict_slug.clone();
         if view.apply_status(next) {
             refresh(&app_handle, &tray_handle, &view);
         }
@@ -311,22 +373,44 @@ fn set_icon(tray: &TrayIcon, view: &TrayView) {
     if let Err(e) = tray.set_icon(Some(icon_with(view.dot(), view.update.is_some()))) {
         eprintln!("dotlore: tray icon: {e}");
     }
+}
+
+/// What the dot and the badge mean, e.g. "Dotlore — 2 conflicts". Stands in
+/// for the badged image's accessibility description, which Tauri does not
+/// expose. The engine's error goes through [`one_line`], like its menu row.
+fn tooltip(view: &TrayView) -> String {
+    let mut parts = Vec::new();
+    if view.git_missing {
+        parts.push("git not found".to_string());
+    }
+    if view.no_provider {
+        parts.push("no cloud folder set".to_string());
+    }
+    if let Some(e) = &view.error {
+        parts.push(format!("Error: {}", one_line(e)));
+    }
+    for (_, mut text) in view.status_rows() {
+        // Mid-sentence: "sync stopped in …".
+        if let Some(first) = text.get_mut(..1) {
+            first.make_ascii_lowercase();
+        }
+        parts.push(text);
+    }
+    if view.update.is_some() {
+        parts.push("update available".to_string());
+    }
+    if parts.is_empty() {
+        "Dotlore".to_string()
+    } else {
+        format!("Dotlore — {}", parts.join(", "))
+    }
+}
+
+/// Rebuild the menu and the tooltip from `view`.
+fn refresh(app: &AppHandle, tray: &TrayIcon, view: &TrayView) {
     if let Err(e) = tray.set_tooltip(Some(tooltip(view))) {
         eprintln!("dotlore: tray tooltip: {e}");
     }
-}
-
-/// Stands in for the badged image's accessibility description, which Tauri
-/// does not expose.
-fn tooltip(view: &TrayView) -> &'static str {
-    if view.update.is_some() {
-        "Dotlore, update available"
-    } else {
-        "Dotlore"
-    }
-}
-
-fn refresh(app: &AppHandle, tray: &TrayIcon, view: &TrayView) {
     match build_menu(app, view) {
         Ok(menu) => {
             if let Err(e) = tray.set_menu(Some(menu)) {
@@ -337,7 +421,12 @@ fn refresh(app: &AppHandle, tray: &TrayIcon, view: &TrayView) {
     }
 }
 
-fn on_menu(app: &AppHandle, event: MenuEvent) {
+/// The conflicts row's target, copied from each status event. Its own lock,
+/// never held across a menu rebuild: the menu handler runs on the main
+/// thread, which a rebuild under the view's lock waits on.
+type ConflictSlug = Arc<Mutex<Option<String>>>;
+
+fn on_menu(app: &AppHandle, event: MenuEvent, slug: &ConflictSlug) {
     match event.id().as_ref() {
         ID_OPEN => show_window(app),
         ID_SYNC => {
@@ -358,7 +447,15 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
             show_window(app);
             let _ = app.emit(OPEN_SETTINGS_EVENT, ());
         }
-        ID_UNLOCK => {
+        ID_STOPPED => open_view(app, OpenView::Errors),
+        ID_CONFLICTS => {
+            let slug = slug.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            match slug {
+                Some(slug) => open_view(app, OpenView::Conflict { slug }),
+                None => show_window(app),
+            }
+        }
+        ID_UNLOCK | ID_HELD => {
             if app.get_webview_window(WINDOW).is_none() {
                 app.state::<AppState>()
                     .open_unlock
@@ -389,14 +486,33 @@ fn show_about(app: &AppHandle) {
         .show(|_| {});
 }
 
+/// Show the window on `view`. A window built here has no listener yet, so its
+/// page takes the view once on mount (same as `open_unlock`).
+fn open_view(app: &AppHandle, view: OpenView) {
+    if app.get_webview_window(WINDOW).is_none() {
+        *app.state::<AppState>()
+            .open_view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(view.clone());
+    }
+    show_window(app);
+    let _ = app.emit(OPEN_VIEW_EVENT, view);
+}
+
 fn build_menu(app: &AppHandle, view: &TrayView) -> tauri::Result<Menu<tauri::Wry>> {
+    // Matched by the whole label: a truncated "Error: …" row may end the same.
+    let actions: Vec<(&str, String)> = view
+        .status_rows()
+        .into_iter()
+        .map(|(id, text)| (id, format!("{text}…")))
+        .collect();
     let mut menu = MenuBuilder::new(app);
     let mut warns = 0usize;
     for row in menu_labels(view) {
         match row.as_deref() {
             None => menu = menu.separator(),
             Some("Open Dotlore") => menu = menu.text(ID_OPEN, "Open Dotlore"),
-            Some("Sync Now") => menu = menu.text(ID_SYNC, "Sync Now"),
+            Some("Sync now") => menu = menu.text(ID_SYNC, "Sync now"),
             Some("Unlock…") => menu = menu.text(ID_UNLOCK, "Unlock…"),
             Some("Lock now") => menu = menu.text(ID_LOCK, "Lock now"),
             Some("Settings…") => menu = menu.text(ID_SETTINGS, "Settings…"),
@@ -406,10 +522,13 @@ fn build_menu(app: &AppHandle, view: &TrayView) -> tauri::Result<Menu<tauri::Wry
             Some("About Dotlore") => menu = menu.text(ID_ABOUT, "About Dotlore"),
             Some("Quit Dotlore") => menu = menu.text(ID_QUIT, "Quit Dotlore"),
             Some(text) if text.starts_with(UPDATE_PREFIX) => menu = menu.text(ID_UPDATE, text),
-            Some(text) => {
-                warns += 1;
-                menu = menu.item(&disabled(app, format!("warn-{warns}"), text)?);
-            }
+            Some(text) => match actions.iter().find(|(_, label)| label == text) {
+                Some((id, _)) => menu = menu.text(*id, text),
+                None => {
+                    warns += 1;
+                    menu = menu.item(&disabled(app, format!("warn-{warns}"), text)?);
+                }
+            },
         }
     }
     menu.build()
@@ -429,8 +548,10 @@ const GIT_MISSING: &str = "git not found — run: xcode-select --install";
 const GIT_MISSING: &str = "git not found — install Git for Windows from git-scm.com, then retry";
 
 /// Menu rows: `Some(label)` or `None` for a separator. Warnings first, then
-/// the actions ("Unlock…" or "Lock now" among them while encryption is on),
-/// Settings, the about/update-check pair, and finally Quit — and
+/// the enabled rows that explain the dot ("Sync stopped in N projects…", "N
+/// conflicts…", "N changes waiting for unlock…"), then the actions
+/// ("Unlock…" or "Lock now" among them while encryption is on), Settings,
+/// the about/update-check pair, and finally Quit — and
 /// never a root name. While an update is found, the update-check row reads
 /// "Update to Dotlore <version>…".
 pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
@@ -444,9 +565,12 @@ pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
     if let Some(e) = &view.error {
         items.push(Some(format!("Error: {}", one_line(e))));
     }
+    for (_, text) in view.status_rows() {
+        items.push(Some(format!("{text}…")));
+    }
     items.push(None);
     items.push(Some("Open Dotlore".to_string()));
-    items.push(Some("Sync Now".to_string()));
+    items.push(Some("Sync now".to_string()));
     if view.encryption_on {
         items.push(Some(
             if view.unlocked {
@@ -534,7 +658,7 @@ mod tests {
                 Some("Error: cycle failed".into()),
                 None,
                 Some("Open Dotlore".into()),
-                Some("Sync Now".into()),
+                Some("Sync now".into()),
                 None,
                 Some("Settings…".into()),
                 None,
@@ -566,7 +690,7 @@ mod tests {
             vec![
                 None,
                 Some("Open Dotlore".into()),
-                Some("Sync Now".into()),
+                Some("Sync now".into()),
                 None,
                 Some("Settings…".into()),
                 None,
@@ -637,6 +761,95 @@ mod tests {
         assert!(shared.no_provider);
         // Guard: an unchanged tick must not rebuild the menu.
         assert!(!shared.apply_status(tick()), "the same tick is no change");
+    }
+
+    /// Guard: the rows that explain the dot count over every root, say
+    /// singular or plural, name no root, and the held row shows only while
+    /// locked.
+    #[test]
+    fn the_status_rows_count_conflicts_stopped_roots_and_held_changes() {
+        let json = serde_json::json!({
+            "roots": [
+                {"slug":"alpha","status":{"kind":"Conflicts","detail":2},"held":1},
+                {"slug":"beta","status":{"kind":"Conflicts","detail":1},"held":2},
+                {"slug":"gamma","status":{"kind":"Error","detail":"boom"}},
+            ],
+            "error": null,
+        })
+        .to_string();
+        let mut locked = TrayView {
+            encryption_on: true,
+            ..view()
+        };
+        assert!(locked.apply_status(TrayView::from_status_json(&json, false, false)));
+        assert_eq!(locked.conflict_slug.as_deref(), Some("alpha"));
+        let labels = menu_labels(&locked);
+        assert_eq!(
+            labels[..4],
+            [
+                Some("Sync stopped in 1 project…".into()),
+                Some("3 conflicts…".into()),
+                Some("3 changes waiting for unlock…".into()),
+                None,
+            ]
+        );
+        for label in labels.iter().flatten() {
+            assert!(
+                !["alpha", "beta", "gamma", " — "]
+                    .iter()
+                    .any(|s| label.contains(s)),
+                "tray must not list roots: {label}"
+            );
+        }
+        let unlocked = TrayView {
+            unlocked: true,
+            ..locked.clone()
+        };
+        assert!(!menu_labels(&unlocked)
+            .iter()
+            .flatten()
+            .any(|l| l.contains("waiting for unlock")));
+
+        let one = TrayView {
+            conflicts: 1,
+            root_errors: 2,
+            held: 1,
+            ..locked
+        };
+        let labels = menu_labels(&one);
+        assert!(labels.contains(&Some("1 conflict…".into())));
+        assert!(labels.contains(&Some("Sync stopped in 2 projects…".into())));
+        assert!(labels.contains(&Some("1 change waiting for unlock…".into())));
+    }
+
+    /// Guard: the tooltip says what the dot means, keeps the update note,
+    /// and a peer-controlled error stays one line with no bidi control.
+    #[test]
+    fn the_tooltip_summarizes_the_status() {
+        assert_eq!(tooltip(&view()), "Dotlore");
+        let two = TrayView {
+            conflicts: 2,
+            ..view()
+        };
+        assert_eq!(tooltip(&two), "Dotlore — 2 conflicts");
+        let mixed = TrayView {
+            conflicts: 1,
+            root_errors: 1,
+            held: 3,
+            encryption_on: true,
+            update: Some("0.3.0".into()),
+            ..view()
+        };
+        assert_eq!(
+            tooltip(&mixed),
+            "Dotlore — sync stopped in 1 project, 1 conflict, \
+             3 changes waiting for unlock, update available"
+        );
+        let hostile = TrayView {
+            error: Some("merge\nfailed\u{202e}".into()),
+            ..view()
+        };
+        assert_eq!(tooltip(&hostile), "Dotlore — Error: merge failed");
     }
 
     #[test]

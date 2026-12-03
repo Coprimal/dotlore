@@ -30,7 +30,9 @@ use crate::nofollow::{
 };
 #[cfg(test)]
 use crate::nofollow::{with_listing_hook, with_replace_hook};
-use crate::project::{EntryList, Limits, SensitiveMatcher, Sensitivity, NEVER_REINCLUDE};
+use crate::project::{
+    EntryList, Limits, SensitiveMatcher, Sensitivity, NEVER_FLOOR, NEVER_REINCLUDE,
+};
 use crate::repo::HeldEntry;
 
 /// What happened to one logical entry between two staging commits.
@@ -82,29 +84,43 @@ pub struct MirrorReport {
     pub in_use: Vec<PathBuf>,
 }
 
-/// Keeps sensitive files out of capture when a project `!` line re-included
-/// them past the never-list.
+/// Keeps `NEVER_FLOOR` files out of capture, and sensitive files a project
+/// `!` line re-included past the never-list.
 pub struct ReincludeGuard {
     never: Gitignore,
     builtin: Gitignore,
-    sensitive: SensitiveMatcher,
+    floor: Gitignore,
+    sensitive: Arc<SensitiveMatcher>,
 }
 
 impl ReincludeGuard {
     /// `never_text` is the never-list alone, without the project list.
-    pub fn new(root: &Path, never_text: &str, sensitive: SensitiveMatcher) -> Result<Self> {
+    pub fn new(
+        root: &Path,
+        never_text: &str,
+        sensitive: impl Into<Arc<SensitiveMatcher>>,
+    ) -> Result<Self> {
         Ok(ReincludeGuard {
             never: build_ignore(root, never_text)?,
             builtin: build_ignore(root, &NEVER_REINCLUDE.join("\n"))?,
-            sensitive,
+            floor: build_floor(root)?,
+            sensitive: sensitive.into(),
         })
     }
 
-    /// True when the never-list ignores `rel` (or a parent) and `rel` is in
+    /// True when `NEVER_FLOOR` matches `rel`, whatever the never-list says,
+    /// or when the never-list ignores `rel` (or a parent) and `rel` is in
     /// `NEVER_REINCLUDE` or Secret-sensitive. Only files the effective ignore
-    /// text let through reach this, so a match here means a `!` line
-    /// re-included it.
+    /// text let through reach this, so a never-list match here means a `!`
+    /// line re-included it.
     pub fn blocks(&self, rel: &Path) -> bool {
+        if self
+            .floor
+            .matched_path_or_any_parents(rel, false)
+            .is_ignore()
+        {
+            return true;
+        }
         self.never
             .matched_path_or_any_parents(rel, false)
             .is_ignore()
@@ -358,13 +374,13 @@ impl Codec {
     pub fn new(
         recipient: Option<Recipient>,
         identity: IdentityHandle,
-        matcher: SensitiveMatcher,
+        matcher: impl Into<Arc<SensitiveMatcher>>,
         staging: &Path,
     ) -> Codec {
         Codec {
             recipient,
             identity,
-            matcher: Arc::new(matcher),
+            matcher: matcher.into(),
             cache: Arc::new(Mutex::new(PlainCache {
                 path: staging.join(".git").join(CODEC_CACHE),
                 entries: None,
@@ -745,6 +761,27 @@ fn mirror_root(
         // `delete_stale` ran above with `keep` built from `want`, which holds
         // `rel`, so a skipped entry keeps whatever staging already has.
         let dst = staging.join(rel);
+        let held = holds.contains_key(rel.as_path());
+        // A full stat-cache hit opens, reads and writes nothing: skip it
+        // before the guard below, which costs an `lstat` per component.
+        if !held
+            && cache.as_deref().is_some_and(|c| {
+                stat_hit(c, rel, &dst, walked, codec.is_some_and(|k| k.seals(rel)))
+            })
+        {
+            continue;
+        }
+        // A symlinked parent a peer's tree checked out in staging would
+        // redirect the write or delete below outside staging: never follow
+        // it. A symlink at the leaf is removed, not followed, and replaced.
+        if symlink_on_path(staging, dst.parent().unwrap_or(staging)) {
+            eprintln!(
+                "dotlore: not capturing {}: a symlink is on its staging path",
+                rel.display()
+            );
+            report.skipped_symlinks.push(rel.clone());
+            continue;
+        }
         let copied = match (holds.get(rel.as_path()), codec, cache.as_deref_mut()) {
             (Some(hold), codec, cache) => {
                 if let Some(cache) = cache {
@@ -811,6 +848,14 @@ fn reseal_staged(
         return Ok(false);
     }
     let path = staging.join(rel);
+    // A symlinked parent would redirect the seal outside staging.
+    if symlink_on_path(staging, &path) {
+        eprintln!(
+            "dotlore: not resealing {}: a symlink is on its staging path",
+            rel.display()
+        );
+        return Ok(false);
+    }
     let Ok(md) = fs::symlink_metadata(&path) else {
         return Ok(false);
     };
@@ -1275,6 +1320,17 @@ pub fn is_binary(bytes: &[u8]) -> bool {
 
 // --- root -> staging ------------------------------------------------------
 
+/// `NEVER_FLOOR`, matched case-insensitively: APFS is, so `/AUTH.json` is
+/// the same file as `/auth.json`. User lists keep git's case-sensitive rule.
+fn build_floor(root: &Path) -> Result<Gitignore> {
+    let mut b = GitignoreBuilder::new(root);
+    b.case_insensitive(true)?;
+    for line in NEVER_FLOOR {
+        b.add_line(None, line)?;
+    }
+    Ok(b.build()?)
+}
+
 pub(crate) fn build_ignore(root: &Path, ignore_text: &str) -> Result<Gitignore> {
     let mut b = GitignoreBuilder::new(root);
     for line in ignore_text.lines() {
@@ -1550,6 +1606,13 @@ fn delete_stale(
         return Ok(false);
     }
     let dir = staging.join(rel);
+    if symlink_on_path(staging, &dir) {
+        eprintln!(
+            "dotlore: not pruning {}: a symlink is on its staging path",
+            dir.display()
+        );
+        return Ok(false);
+    }
     let mut changed = false;
     for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
@@ -1615,10 +1678,8 @@ fn copy_if_changed_cached(
     mut cache: Option<&mut StatCache>,
 ) -> Result<Option<bool>> {
     if let Some(cache) = cache.as_deref_mut() {
-        if let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) {
-            if l == walked && StatKey::at(dst) == Some(s) {
-                return Ok(Some(false));
-            }
+        if stat_hit(cache, rel, dst, walked, false) {
+            return Ok(Some(false));
         }
         cache.entries.remove(rel);
     }
@@ -1661,6 +1722,22 @@ fn copy_if_changed_cached(
     Ok(Some(true))
 }
 
+/// A full `cache` hit for `rel`: `walked` equals the recorded live key and
+/// an `lstat` of `dst` the recorded staging key. A path to be resealed
+/// (`reseal`) hits only while its staged blob already is an envelope.
+fn stat_hit(
+    cache: &StatCache,
+    rel: &Path,
+    dst: &Path,
+    walked: Option<StatKey>,
+    reseal: bool,
+) -> bool {
+    let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) else {
+        return false;
+    };
+    l == walked && StatKey::at(dst) == Some(s) && (!reseal || staged_is_envelope(dst))
+}
+
 /// [`copy_if_changed_cached`] through `codec`. Compared by plaintext: a
 /// staged envelope holding the live bytes is kept (cache hit, or opened on a
 /// miss); one this Mac cannot open is left alone and `rel` pushed to
@@ -1680,10 +1757,8 @@ fn copy_if_changed_codec(
 ) -> Result<Option<bool>> {
     let reseal = codec.seals(rel);
     if let Some(cache) = cache.as_deref_mut() {
-        if let (Some(walked), Some(&(l, s))) = (walked, cache.entries.get(rel)) {
-            if l == walked && StatKey::at(dst) == Some(s) && (!reseal || staged_is_envelope(dst)) {
-                return Ok(Some(false));
-            }
+        if stat_hit(cache, rel, dst, walked, reseal) {
+            return Ok(Some(false));
         }
         cache.entries.remove(rel);
     }
@@ -2086,7 +2161,7 @@ pub(crate) fn evicted_at(target: &Path) -> bool {
 /// True when `target`, the tracked root itself, or any directory between
 /// them, is a symlink. The root is included on purpose: writing through a
 /// symlinked root lands the bytes in whatever it points at.
-fn symlink_on_path(root: &Path, target: &Path) -> bool {
+pub(crate) fn symlink_on_path(root: &Path, target: &Path) -> bool {
     let mut at = Some(target);
     while let Some(p) = at {
         if !p.starts_with(root) {
@@ -2593,6 +2668,27 @@ mod tests {
         assert_eq!(live, vec![(PathBuf::from("docs/big.log"), 9, true)]);
     }
 
+    /// APFS is case-insensitive, so `/AUTH.json` is the floor's `/auth.json`:
+    /// the floor blocks a case variant even with an empty never-list.
+    #[test]
+    fn the_floor_blocks_case_variants() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        for rel in ["AUTH.json", ".Credentials.json", "keep.md"] {
+            put(&root.join(rel), "x");
+        }
+
+        to_staging_guarded(
+            &root,
+            &staging,
+            &["AUTH.json", ".Credentials.json", "keep.md"],
+            "",
+            "",
+        );
+
+        assert_eq!(files(&staging), vec!["keep.md".to_string()]);
+    }
+
     #[test]
     fn a_sensitive_file_outside_the_never_list_is_not_blocked() {
         let td = TempDir::new().unwrap();
@@ -2810,6 +2906,67 @@ mod tests {
         assert_eq!(files(&staging), vec!["keep.md".to_string()]);
     }
 
+    /// M1: a FIFO with no writer must not block the walk's open, and a unix
+    /// socket (whose open fails) must not fail it. Both are opaque; the walk
+    /// runs on a thread so a blocking open fails the test instead of hanging it.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_and_a_socket_are_opaque_and_the_walk_completes() {
+        use crate::nofollow::O_NONBLOCK;
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        extern "C" {
+            // macOS `mode_t` is `u16`.
+            fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+        }
+
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("agents/x.md"), "a");
+        let fifo = root.join("agents/pipe");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let _sock = UnixListener::bind(root.join("agents/sock")).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let (r, s) = (root.clone(), staging.clone());
+        std::thread::spawn(move || {
+            let rep = root_to_staging(&r, &s, &tracked(&["agents/"]), "", Limits::default(), None)
+                .map(|rep| rep.skipped_symlinks)
+                .map_err(|e| format!("{e:#}"));
+            // The from-root chain open (`inspect`) is opaque for both too.
+            let chained = ["agents/pipe", "agents/sock"]
+                .map(|rel| matches!(inspect(&r, Path::new(rel)), Ok(Node::Opaque)));
+            let _ = tx.send((rep, chained));
+        });
+        let got = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(got) => got,
+            Err(_) => {
+                // Unblock a walk stuck opening the FIFO so the process exits.
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(O_NONBLOCK)
+                    .open(&fifo);
+                panic!("the walk blocked on the FIFO");
+            }
+        };
+
+        let (got, chained) = got;
+        assert_eq!(chained, [true, true]);
+        let mut skipped = got.expect("the walk completes");
+        skipped.sort();
+        assert_eq!(
+            skipped,
+            vec![PathBuf::from("agents/pipe"), PathBuf::from("agents/sock")]
+        );
+        assert_eq!(files(&staging), vec!["agents/x.md".to_string()]);
+    }
+
     /// C1: a symlink in the root hides a whole subtree from the walk. Staging
     /// must keep what another device published under it, or the next commit
     /// would publish a deletion of that device's own files.
@@ -2862,6 +3019,87 @@ mod tests {
 
         assert_eq!(skipped, vec![PathBuf::from("a.md")]);
         assert_eq!(files(&real), vec!["keep.md".to_string()]);
+    }
+
+    /// H2: a symlink a peer's tree checked out in staging, as the parent of
+    /// tracked entries, must not redirect a capture's write or delete outside
+    /// staging.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_staging_parent_is_never_written_or_deleted_through() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let outside = td.path().join("outside");
+        put(&outside.join("Documents/keep.md"), "outside data");
+        put(&outside.join("notes.md"), "outside notes");
+        symlink(&outside, staging.join("x")).unwrap();
+        put(&root.join("a.md"), "mine");
+        put(&root.join("x/Documents"), "live doc");
+        put(&root.join("x/notes.md"), "live notes");
+        // A symlink at the leaf redirects nothing: it is removed, not
+        // followed, and replaced by the live file.
+        put(&outside.join("target.md"), "outside target");
+        symlink(outside.join("target.md"), staging.join("b.md")).unwrap();
+        put(&root.join("b.md"), "live b");
+
+        let mut rep = to_staging(
+            &root,
+            &staging,
+            &["a.md", "b.md", "x/Documents", "x/notes.md"],
+            "",
+        );
+
+        assert_eq!(
+            files(&outside),
+            vec![
+                "Documents/keep.md".to_string(),
+                "notes.md".to_string(),
+                "target.md".to_string()
+            ]
+        );
+        assert_eq!(
+            fs::read(outside.join("target.md")).unwrap(),
+            b"outside target"
+        );
+        assert!(fs::symlink_metadata(staging.join("b.md"))
+            .unwrap()
+            .is_file());
+        assert_eq!(fs::read(staging.join("b.md")).unwrap(), b"live b");
+        assert_eq!(
+            fs::read(outside.join("Documents/keep.md")).unwrap(),
+            b"outside data"
+        );
+        assert_eq!(
+            fs::read(outside.join("notes.md")).unwrap(),
+            b"outside notes"
+        );
+        assert_eq!(fs::read(staging.join("a.md")).unwrap(), b"mine");
+        rep.skipped_symlinks.sort();
+        assert_eq!(
+            rep.skipped_symlinks,
+            vec![PathBuf::from("x/Documents"), PathBuf::from("x/notes.md")]
+        );
+    }
+
+    /// H2: an opaque (evicted) Secret path under a symlinked staging parent
+    /// is never resealed through it: the file outside staging stays as is.
+    #[test]
+    fn an_opaque_secret_path_under_a_symlinked_staging_parent_is_never_resealed() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        let (codec, _) = codec_for(&staging);
+        let outside = td.path().join("outside");
+        put(&outside.join(".npmrc"), "TOKEN=outside\n");
+        crate::nofollow::dir_link(&staging.join("x"), &outside);
+        put(&root.join("x/..npmrc.icloud"), "stub");
+
+        let rep = codec_pass(&root, &staging, &["x/.npmrc"], &codec).unwrap();
+
+        assert_eq!(rep.evicted, vec![PathBuf::from("x/.npmrc")]);
+        assert_eq!(
+            fs::read(outside.join(".npmrc")).unwrap(),
+            b"TOKEN=outside\n"
+        );
     }
 
     /// I2: a regular file where a parent directory belongs is drift, not a
@@ -3281,6 +3519,29 @@ mod tests {
         cache.entries.get_mut(Path::new("a.md")).unwrap().1 = StatKey::at(&dst).unwrap();
         assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
         assert_eq!(fs::read(&dst).unwrap(), b"evil");
+    }
+
+    /// H2 with the stat cache: the guard runs after the hit check, so a
+    /// staging parent swapped for a symlink makes a miss, and the miss is
+    /// never written through it.
+    #[test]
+    fn a_stat_cache_miss_under_a_symlinked_staging_parent_writes_nothing() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("x/a.md"), "live");
+        let mut cache = warm_cache();
+        assert!(cached(&root, &staging, &["x/a.md"], &mut cache).changed);
+        assert!(!cached(&root, &staging, &["x/a.md"], &mut cache).changed);
+        assert!(cache.entries.contains_key(Path::new("x/a.md")));
+
+        let outside = td.path().join("outside");
+        put(&outside.join("a.md"), "outside");
+        fs::remove_dir_all(staging.join("x")).unwrap();
+        crate::nofollow::dir_link(&staging.join("x"), &outside);
+        let rep = cached(&root, &staging, &["x/a.md"], &mut cache);
+
+        assert_eq!(fs::read(outside.join("a.md")).unwrap(), b"outside");
+        assert_eq!(rep.skipped_symlinks, vec![PathBuf::from("x/a.md")]);
     }
 
     /// Safety: keys taken inside the racy window are never recorded, so a
@@ -5082,15 +5343,22 @@ mod tests {
         let td = TempDir::new().unwrap();
         let (root, staging) = dirs(&td);
         let (codec, id) = codec_for(&staging);
-        let keys = [".netrc", "notes.md"];
-        put(&root.join(".netrc"), "TOKEN=1");
+        // Secret by a custom pattern: no matcher can unmark a builtin one.
+        let codec = codec_like(
+            &codec,
+            &staging,
+            Some(id.clone()),
+            SensitiveMatcher::new(&["vault.txt".into()]).unwrap(),
+        );
+        let keys = ["vault.txt", "notes.md"];
+        put(&root.join("vault.txt"), "TOKEN=1");
         put(&root.join("notes.md"), "hi");
 
         assert!(codec_pass(&root, &staging, &keys, &codec).unwrap().changed);
         assert!(crypt::is_envelope(
-            &fs::read(staging.join(".netrc")).unwrap()
+            &fs::read(staging.join("vault.txt")).unwrap()
         ));
-        assert_eq!(opened(&id, &staging.join(".netrc")), b"TOKEN=1");
+        assert_eq!(opened(&id, &staging.join("vault.txt")), b"TOKEN=1");
         assert_eq!(fs::read(staging.join("notes.md")).unwrap(), b"hi");
 
         let unmatched = codec_like(
@@ -5099,13 +5367,13 @@ mod tests {
             Some(id.clone()),
             SensitiveMatcher::new(&[]).unwrap(),
         );
-        put(&root.join(".netrc"), "TOKEN=2");
+        put(&root.join("vault.txt"), "TOKEN=2");
         assert!(
             codec_pass(&root, &staging, &keys, &unmatched)
                 .unwrap()
                 .changed
         );
-        assert_eq!(opened(&id, &staging.join(".netrc")), b"TOKEN=2");
+        assert_eq!(opened(&id, &staging.join("vault.txt")), b"TOKEN=2");
 
         let mut plain = codec_like(
             &codec,
@@ -5114,9 +5382,9 @@ mod tests {
             SensitiveMatcher::default_secret(),
         );
         plain.recipient = None;
-        put(&root.join(".netrc"), "TOKEN=3");
+        put(&root.join("vault.txt"), "TOKEN=3");
         assert!(codec_pass(&root, &staging, &keys, &plain).unwrap().changed);
-        assert_eq!(fs::read(staging.join(".netrc")).unwrap(), b"TOKEN=3");
+        assert_eq!(fs::read(staging.join("vault.txt")).unwrap(), b"TOKEN=3");
     }
 
     /// Unchanged plaintext never produces a new envelope: a cache hit keeps

@@ -1,5 +1,12 @@
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type SyntheticEvent,
+} from "react";
 import {
   CircleAlert,
   Eye,
@@ -14,6 +21,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 
+import { statusAria } from "@/components/main/RootCard";
 import { QuickResolveDialog } from "@/components/tree/QuickResolveDialog";
 import type { QuickResolveTarget } from "@/components/tree/quick-resolve";
 import { Button } from "@/components/ui/button";
@@ -41,6 +49,7 @@ import {
 } from "@/lib/ipc";
 import { pickLocalPath } from "@/lib/pick";
 import { compareRoots } from "@/lib/order";
+import { visibleSyncError } from "@/lib/errors";
 import { conflictCount, conflictTotal, errorTotal, noticeTotal, useRoots } from "@/lib/roots";
 import { matchesRootQuery, useSidebarQuery } from "@/lib/sidebar-query";
 import { defaultSlug } from "@/lib/slug";
@@ -159,6 +168,27 @@ export function rootKeepDisabled(
   return locked || resolvingRel !== null || dialogOpen || pending;
 }
 
+/** The row button an event came from; null for a row action or a portaled menu. */
+function eventSidebarRow(event: SyntheticEvent<HTMLElement>): HTMLElement | null {
+  if (!(event.target instanceof Element)) return null;
+  const row = event.target.closest<HTMLElement>("[data-sidebar-row]");
+  return row && event.currentTarget.contains(row) ? row : null;
+}
+
+/** ↑/↓ between the row buttons in display order; rows in a collapsed (inert) section are skipped. */
+function onSidebarKeyDown(event: KeyboardEvent<HTMLElement>) {
+  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  const row = eventSidebarRow(event);
+  if (!row) return;
+  event.preventDefault();
+  const rows = Array.from(
+    event.currentTarget.querySelectorAll<HTMLElement>("[data-sidebar-row]"),
+  ).filter((item) => !item.closest("[inert]"));
+  const index = rows.indexOf(row);
+  rows[event.key === "ArrowDown" ? index + 1 : index - 1]?.focus();
+}
+
 function readIds(key: string): string[] {
   try {
     const raw = localStorage.getItem(key);
@@ -266,13 +296,18 @@ export function Sidebar() {
     loadingRoots,
     commandErrors,
     trackedBySlug,
+    providerDir,
+    error,
     appNotices,
   } = useRoots();
   const { query, setQuery } = useSidebarQuery();
   const conflicts = conflictTotal(roots);
-  const errors = errorTotal(roots, commandErrors);
+  // The global sync error is one more item in the Errors view.
+  const errors =
+    errorTotal(roots, commandErrors) + (visibleSyncError(providerDir, error) === null ? 0 : 1);
   // Non-blocking: they only open the Errors view, never add to its count.
   const notices = noticeTotal(roots, appNotices);
+  const held = roots.reduce((n, row) => n + (row.linked ? (row.held ?? 0) : 0), 0);
   const [refreshingAgents, setRefreshingAgents] = useState(false);
   const refreshing = refreshingAgents || loadingRoots;
   const [collapsed, setCollapsed] = useState<string[]>(() =>
@@ -286,9 +321,11 @@ export function Sidebar() {
     slug: string;
   } | null>(null);
   const [removeTarget, setRemoveTarget] = useState<RootRow | null>(null);
+  const [unlinkTarget, setUnlinkTarget] = useState<RootRow | null>(null);
   const [linkingSlug, setLinkingSlug] = useState<string | null>(null);
   const [unlinkingSlug, setUnlinkingSlug] = useState<string | null>(null);
   const [menuSession, setMenuSession] = useState<RootMenuSession | null>(null);
+  const [focusedRow, setFocusedRow] = useState<string | null>(null);
   const [keepSelection, setKeepSelection] = useState<{
     slug: string;
     target: QuickResolveTarget;
@@ -395,6 +432,24 @@ export function Sidebar() {
     .filter((row) => row.linked || !hideUnlinked.includes("projects"))
     .sort(compareRoots);
 
+  // Roving tabindex: one row is the Tab stop — the focused row, else the
+  // selected one, else the first. ↑/↓ move focus only; Enter or a click selects.
+  const rowKeys = [
+    "view:all",
+    "view:starred",
+    ...(errors > 0 ? ["view:errors"] : []),
+    ...(conflicts > 0 ? ["view:conflicts"] : []),
+    "view:sensitive",
+    "view:trash",
+    ...(collapsed.includes("agents") ? [] : agents.map((row) => `root:${row.slug}`)),
+    ...(collapsed.includes("projects") ? [] : projects.map((row) => `root:${row.slug}`)),
+  ];
+  const selectedKey = view === "root" ? `root:${selectedSlug}` : `view:${view}`;
+  const tabKey =
+    [focusedRow, selectedKey].find((key) => key !== null && rowKeys.includes(key)) ??
+    rowKeys[0];
+  const rowProps = (key: string) => ({ rowKey: key, tabbable: key === tabKey });
+
   async function startAdd() {
     if (locked) return;
     const path = await pickLocalPath();
@@ -471,6 +526,8 @@ export function Sidebar() {
         title={row.path}
         selected={view === "root" && selectedSlug === row.slug}
         statusKind={row.status.kind}
+        statusLabel={statusAria(row.status)}
+        {...rowProps(`root:${row.slug}`)}
         conflictCount={conflictCount(row)}
         starred={starred.has(row.slug)}
         linked={row.linked}
@@ -483,7 +540,7 @@ export function Sidebar() {
         onToggleStar={() => toggleStar(row.slug)}
         onLink={() => void handleLink(row.slug)}
         onRemove={() => setRemoveTarget(row)}
-        onUnlink={row.linked ? () => void handleUnlink(row.slug) : undefined}
+        onUnlink={row.linked ? () => setUnlinkTarget(row) : undefined}
         onReveal={
           row.linked && row.path
             ? () => {
@@ -525,14 +582,22 @@ export function Sidebar() {
   }
 
   return (
-    <nav aria-label="Roots" className="flex h-full min-h-0 flex-col">
+    <nav aria-label="Projects" className="flex h-full min-h-0 flex-col">
       <div data-tour="search" className="flex items-center gap-2 px-3 pt-3 pb-2">
         <SearchBar value={query} onChange={setQuery} />
       </div>
-      <div className="sidebar-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto">
+      <div
+        className="sidebar-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+        onKeyDown={onSidebarKeyDown}
+        onFocus={(event) => {
+          const row = eventSidebarRow(event);
+          if (row) setFocusedRow(row.dataset.sidebarRow ?? null);
+        }}
+      >
         <div className="flex flex-col gap-0.5 px-1.5 pb-2">
         <SidebarItem
           label="All projects"
+          {...rowProps("view:all")}
           selected={view === "all"}
           leading={
             <LayoutGrid aria-hidden className="size-4 shrink-0 text-muted-foreground" />
@@ -541,6 +606,7 @@ export function Sidebar() {
         />
         <SidebarItem
           label="Starred"
+          {...rowProps("view:starred")}
           selected={view === "starred"}
           leading={
             <Star aria-hidden className="size-4 shrink-0 text-muted-foreground" />
@@ -552,6 +618,7 @@ export function Sidebar() {
         {(errors > 0 || notices > 0) && (
           <SidebarItem
             label={errors > 0 ? "Errors" : "Notices"}
+            {...rowProps("view:errors")}
             selected={view === "errors"}
             count={errors}
             leading={
@@ -568,6 +635,7 @@ export function Sidebar() {
         {conflicts > 0 && (
           <SidebarItem
             label="Conflicts"
+            {...rowProps("view:conflicts")}
             selected={view === "conflicts"}
             conflictCount={conflicts}
             leading={
@@ -581,7 +649,10 @@ export function Sidebar() {
         <div data-tour="sensitive" className="flex flex-col">
         <SidebarItem
           label="Sensitive"
+          {...rowProps("view:sensitive")}
           selected={view === "sensitive"}
+          count={held}
+          countLabel={`${held} ${held === 1 ? "change" : "changes"} waiting for unlock`}
           leading={
             <KeyRound aria-hidden className="size-4 shrink-0 text-muted-foreground" />
           }
@@ -591,6 +662,7 @@ export function Sidebar() {
         <div data-tour="trash" className="flex flex-col">
         <SidebarItem
           label="Trash"
+          {...rowProps("view:trash")}
           selected={view === "trash"}
           leading={
             <Trash2 aria-hidden className="size-4 shrink-0 text-muted-foreground" />
@@ -685,11 +757,21 @@ export function Sidebar() {
       />
       <RemoveRootAlert
         slug={removeTarget?.slug ?? null}
-        name={removeTarget?.name ?? "this root"}
+        name={removeTarget?.name ?? "this project"}
         open={removeTarget !== null}
         onOpenChange={(open) => {
           if (!open) setRemoveTarget(null);
         }}
+      />
+      <RemoveRootAlert
+        variant="unlink"
+        slug={unlinkTarget?.slug ?? null}
+        name={unlinkTarget?.name ?? "this project"}
+        open={unlinkTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setUnlinkTarget(null);
+        }}
+        onUnlink={handleUnlink}
       />
       <QuickResolveDialog
         slug={keepSelection?.slug ?? ""}

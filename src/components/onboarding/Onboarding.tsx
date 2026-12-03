@@ -26,8 +26,8 @@ import { errorMessage } from "@/lib/errors";
 import {
   encryptionStatus,
   finishOnboarding,
+  listenCycle,
   listenSession,
-  listenStatus,
 } from "@/lib/ipc";
 import { computers, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
@@ -280,10 +280,10 @@ function StepCard({
 /** Its spinner fades in only after ~150 ms, so a fast read does not flash it. */
 function DelayedSpinner() {
   return (
-    // Two elements: `animate-spin` and `animate-in` both set `animation`.
+    // Two elements: `animate-spin` and `appear-delayed` both set `animation`.
     <span
       aria-hidden
-      className="inline-flex animate-in fade-in delay-150 fill-mode-both"
+      className="inline-flex appear-delayed"
     >
       <Loader2 className="size-4 animate-spin text-muted-foreground" />
     </span>
@@ -377,14 +377,17 @@ function EncryptionStep({
     setLatestSettled(settled(next));
   }, []);
 
-  // `joining` / `settings_merged` change only on status pushes; unlocking
-  // pushes a session event.
+  // `joining` / `settings_merged` change only in a daemon cycle, and an
+  // unchanged status is not pushed again: read at each cycle's end.
+  // Unlocking pushes a session event.
   useEffect(() => {
     void read();
-    const unStatus = listenStatus(() => void read());
+    const unCycle = listenCycle((running) => {
+      if (!running) void read();
+    });
     const unSession = listenSession(() => void read());
     return () => {
-      void unStatus.then((stop) => stop());
+      void unCycle.then((stop) => stop());
       void unSession.then((stop) => stop());
     };
   }, [read]);

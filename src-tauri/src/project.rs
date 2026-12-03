@@ -112,6 +112,7 @@ pub enum Sensitivity {
 }
 
 static TOKEN_HINT_MATCHER: OnceLock<Gitignore> = OnceLock::new();
+static SECRET_MATCHER: OnceLock<Gitignore> = OnceLock::new();
 
 fn pattern_matcher<S: AsRef<str>>(patterns: &[S]) -> Result<Gitignore> {
     let mut builder = GitignoreBuilder::new(Path::new("."));
@@ -124,35 +125,59 @@ fn pattern_matcher<S: AsRef<str>>(patterns: &[S]) -> Result<Gitignore> {
     builder.build().context("building sensitive matcher")
 }
 
-/// Gitignore-style matcher for secret paths. `TOKEN_HINT_PATTERNS` stay builtin.
+/// Which secret list matches a path; see [`SensitiveMatcher::matched_by`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct SensitiveMatch {
+    pub builtin: bool,
+    pub custom: bool,
+}
+
+/// Gitignore-style matcher for secret paths: the builtin `SECRET_PATTERNS`
+/// floor and a custom list, each matched on its own, so a custom `!` line
+/// can never unmark a builtin match. `TOKEN_HINT_PATTERNS` stay builtin.
 #[derive(Clone)]
 pub struct SensitiveMatcher {
-    secret: Gitignore,
+    builtin: Gitignore,
+    custom: Gitignore,
 }
 
 impl SensitiveMatcher {
-    /// Build from gitignore lines. An invalid line is an error naming that line.
+    /// The builtin floor plus these gitignore lines. An invalid line is an
+    /// error naming that line.
     pub fn new(patterns: &[String]) -> Result<Self> {
         Ok(SensitiveMatcher {
-            secret: pattern_matcher(patterns)?,
+            builtin: builtin_secret(),
+            custom: pattern_matcher(patterns)?,
         })
     }
 
     /// The builtin `SECRET_PATTERNS` matcher.
     pub fn default_secret() -> Self {
         SensitiveMatcher {
-            secret: pattern_matcher(SECRET_PATTERNS).expect("valid builtin sensitive patterns"),
+            builtin: builtin_secret(),
+            custom: Gitignore::empty(),
+        }
+    }
+
+    /// Which list matches a root-relative path, each on its own: the
+    /// builtin floor, the custom list, or both. [`Self::classify`] calls it
+    /// Secret when either is true.
+    pub fn matched_by(&self, rel: &Path) -> SensitiveMatch {
+        let hit = |m: &Gitignore| m.matched_path_or_any_parents(rel, false).is_ignore();
+        SensitiveMatch {
+            builtin: hit(&self.builtin),
+            custom: hit(&self.custom),
         }
     }
 
     /// Classify a root-relative file path with gitignore semantics: a
     /// slash-free pattern matches at any depth, a pattern with a slash is
-    /// anchored, a directory pattern covers every file under it, `!` wins.
+    /// anchored, a directory pattern covers every file under it, `!` wins
+    /// within its own list. Secret when either list matches.
     pub fn classify(&self, rel: &Path) -> Option<Sensitivity> {
-        if self
-            .secret
-            .matched_path_or_any_parents(rel, false)
-            .is_ignore()
+        if [&self.builtin, &self.custom]
+            .iter()
+            .any(|m| m.matched_path_or_any_parents(rel, false).is_ignore())
         {
             return Some(Sensitivity::Secret);
         }
@@ -165,6 +190,12 @@ impl SensitiveMatcher {
             .is_ignore()
             .then_some(Sensitivity::TokenHint)
     }
+}
+
+fn builtin_secret() -> Gitignore {
+    SECRET_MATCHER
+        .get_or_init(|| pattern_matcher(SECRET_PATTERNS).expect("valid builtin sensitive patterns"))
+        .clone()
 }
 
 /// Per-agent include-list. Key is the folder `file_name` with the leading
@@ -300,6 +331,19 @@ pub const NEVER_REINCLUDE: &[&str] = &[
     "auth.json",
     ".claude.json",
     ".claude.json.*",
+];
+
+/// Credential lines capture always ignores, whatever the committed
+/// never-list says: the root-anchored credential lines of
+/// `DEFAULT_NEVER_IGNORE`, plus Claude Code's full `.claude.json` copies
+/// (`backups/.claude.json.backup.<ts>`), so a list a peer shrank cannot
+/// publish them. Narrower than the never-list's `/backups/`, so a project
+/// `!/backups/` re-include still stages the folder's other files.
+pub const NEVER_FLOOR: &[&str] = &[
+    "/.credentials.json",
+    "/auth.json",
+    "/.claude.json",
+    "/backups/**/.claude.json*",
 ];
 
 /// Gitignore text written into each project's `.dotloreignore` at add time.
@@ -1628,38 +1672,34 @@ mod tests {
 
     #[test]
     fn a_pattern_with_a_slash_is_anchored_to_the_root() {
-        let m = matcher(&["certs/*.key"]);
+        let m = matcher(&["certs/*.crt"]);
         assert_eq!(
-            m.classify(Path::new("certs/server.key")),
+            m.classify(Path::new("certs/server.crt")),
             Some(Sensitivity::Secret)
         );
-        assert_eq!(m.classify(Path::new("a/b/certs/server.key")), None);
-        assert_eq!(m.classify(Path::new("certs/sub/deep/server.key")), None);
+        assert_eq!(m.classify(Path::new("a/b/certs/server.crt")), None);
+        assert_eq!(m.classify(Path::new("certs/sub/deep/server.crt")), None);
     }
 
     #[test]
     fn a_directory_pattern_marks_every_file_under_it() {
-        let m = matcher(&["secrets/"]);
-        for rel in [
-            "secrets/a.txt",
-            "a/b/secrets/c/d.json",
-            "x/secrets/y/z/w.md",
-        ] {
+        let m = matcher(&["vault/"]);
+        for rel in ["vault/a.txt", "a/b/vault/c/d.json", "x/vault/y/z/w.md"] {
             assert_eq!(
                 m.classify(Path::new(rel)),
                 Some(Sensitivity::Secret),
                 "{rel}"
             );
         }
-        assert_eq!(m.classify(Path::new("a/b/c/secrets")), None);
+        assert_eq!(m.classify(Path::new("a/b/c/vault")), None);
     }
 
     #[test]
     fn a_negation_wins_over_an_earlier_match() {
-        let m = matcher(&["*.key", "!public.key"]);
-        assert_eq!(m.classify(Path::new("a/b/c/public.key")), None);
+        let m = matcher(&["*.crt", "!public.crt"]);
+        assert_eq!(m.classify(Path::new("a/b/c/public.crt")), None);
         assert_eq!(
-            m.classify(Path::new("a/b/c/private.key")),
+            m.classify(Path::new("a/b/c/private.crt")),
             Some(Sensitivity::Secret)
         );
     }

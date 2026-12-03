@@ -216,7 +216,7 @@ function TipButton({
 
 const MENU_ROWS: (string | null)[] = [
   "Open Dotlore",
-  "Sync Now",
+  "Sync now",
   "Unlock…",
   null,
   "Settings…",

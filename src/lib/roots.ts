@@ -3,7 +3,7 @@ import { createContext, useContext, useSyncExternalStore } from "react";
 import { getWorkSnapshot, subscribeWork, type ErrorLogEntry } from "./ipc";
 import { pathSegments } from "./path";
 
-import type { LinkableRow, RootRow } from "./types";
+import type { LinkableRow, RootRow, RootStatus } from "./types";
 
 export type AppView =
   | "root"
@@ -40,7 +40,7 @@ export type SeedingRoot = {
   name: string;
 };
 
-/** File count and byte total for one project, from its tracked-file list. */
+/** File count and byte total for one project. Mirrors `engine::TrackedStats`. */
 export type TrackedStats = {
   files: number;
   bytes: number;
@@ -280,16 +280,28 @@ export function overlayStatuses(rows: RootRow[], live: RootRow[]): RootRow[] {
   const bySlug = new Map(live.map((row) => [row.slug, row]));
   return rows.map((row) => {
     const next = row.linked ? bySlug.get(row.slug) : undefined;
-    // A rev-less payload (`notify`) carries no information: keep the last rev.
     if (!next) return row;
-    const out = { ...row, status: next.status, rev: next.rev ?? row.rev };
+    // A rev-less payload (`notify`) carries no information: keep the last rev.
+    const rev = next.rev ?? row.rev;
     // The same for the notices; a cycle's absent list means none.
-    if (next.rev != null) {
-      if (next.notices) out.notices = next.notices;
-      else delete out.notices;
+    const notices = next.rev != null ? next.notices : row.notices;
+    // The same row when nothing in it moved, so memoized readers skip it.
+    if (
+      rev === row.rev &&
+      sameStatus(next.status, row.status) &&
+      JSON.stringify(notices) === JSON.stringify(row.notices)
+    ) {
+      return row;
     }
+    const out: RootRow = { ...row, status: next.status, rev };
+    if (notices) out.notices = notices;
+    else delete out.notices;
     return out;
   });
+}
+
+function sameStatus(a: RootStatus, b: RootStatus): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /** The linked slugs whose rev moved since their counts were loaded. */

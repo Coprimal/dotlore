@@ -3,13 +3,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { emptyRootsState, RootsContext, type RootsContextValue } from "@/lib/roots";
-import type { RootRow, SessionPayload, UploadState } from "@/lib/types";
+import { onUnlockRequest, type RootRow, type SessionPayload, type UploadState } from "@/lib/types";
 
 import { aggregateStatus, Footer, pollUpload } from "./Footer";
 import { TitleBarActions } from "./TitleBarActions";
 
 const { clicks, encryption } = vi.hoisted(() => ({
-  clicks: new Map<string, () => void>(),
+  clicks: new Map<string, (event?: { nativeEvent: Event }) => void>(),
   encryption: { status: null as SessionPayload | null },
 }));
 
@@ -26,7 +26,7 @@ vi.mock("@/components/ui/button", async () => {
     Button: (props: ComponentProps<typeof actual.Button>) => {
       const label = props["aria-label"];
       if (typeof label === "string" && props.onClick) {
-        clicks.set(label, props.onClick as () => void);
+        clicks.set(label, props.onClick as (event?: { nativeEvent: Event }) => void);
       }
       return actual.Button(props);
     },
@@ -93,7 +93,7 @@ describe("conflict entry point", () => {
     expect(html).toContain("2 conflicts");
     const open = clicks.get("2 conflicts — show them");
     expect(open).toBeTypeOf("function");
-    open?.();
+    open?.({ nativeEvent: new Event("click") });
     expect(showConflicts).toHaveBeenCalledOnce();
   });
 
@@ -106,7 +106,7 @@ describe("conflict entry point", () => {
     expect(html).toContain("2 errors");
     const open = clicks.get("2 errors — show details");
     expect(open).toBeTypeOf("function");
-    open?.();
+    open?.({ nativeEvent: new Event("click") });
     expect(showErrors).toHaveBeenCalledOnce();
   });
 
@@ -121,7 +121,7 @@ describe("conflict entry point", () => {
     expect(html).not.toContain(">Synced<");
     const open = clicks.get("1 error — show details");
     expect(open).toBeTypeOf("function");
-    open?.();
+    open?.({ nativeEvent: new Event("click") });
     expect(showErrors).toHaveBeenCalledOnce();
   });
 
@@ -134,7 +134,7 @@ describe("conflict entry point", () => {
     });
     expect(html).toContain("1 error");
     expect(html).not.toContain("Nothing tracked");
-    clicks.get("1 error — show details")?.();
+    clicks.get("1 error — show details")?.({ nativeEvent: new Event("click") });
     expect(showErrors).toHaveBeenCalledOnce();
   });
 
@@ -147,7 +147,7 @@ describe("conflict entry point", () => {
     });
     expect(html).toContain("1 error");
     expect(html).not.toContain("No cloud folder set");
-    clicks.get("1 error — show details")?.();
+    clicks.get("1 error — show details")?.({ nativeEvent: new Event("click") });
     expect(showErrors).toHaveBeenCalledOnce();
   });
 
@@ -162,12 +162,12 @@ describe("conflict entry point", () => {
     const html = wrap(<Footer />, { roots: [row("a", { kind: "Synced" }), unlinked] });
     expect(html).toContain("Synced");
     expect(html).not.toContain("Pending");
-    expect(html).toContain("1 of 2 roots linked");
+    expect(html).toContain("1 of 2 projects linked");
   });
 
   it("shows a plain root count when every root is linked", () => {
     const html = wrap(<Footer />, { roots: [row("a", { kind: "Synced" }), row("b", { kind: "Synced" })] });
-    expect(html).toContain("2 roots ·");
+    expect(html).toContain("2 projects ·");
     expect(html).not.toContain("linked");
   });
 
@@ -363,7 +363,22 @@ describe("encryption indicator", () => {
   it("shows a locked icon while encryption is on and locked", () => {
     encryption.status = { ...base, unlocked: false };
     const html = wrap(<Footer />, { roots: [row("a", { kind: "Synced" })] });
-    expect(html).toContain('aria-label="Encryption is on — locked"');
+    expect(html).toContain('aria-label="Encryption is on — locked. Unlock Dotlore"');
+  });
+
+  it("says changes wait for unlock instead of Synced, and its click opens Unlock", () => {
+    encryption.status = { ...base, unlocked: false };
+    clicks.clear();
+    const html = wrap(<Footer />, { roots: [{ ...row("a", { kind: "Synced" }), held: 2 }] });
+    expect(html).not.toContain(">Synced<");
+    expect(html).toContain("2 changes waiting for unlock");
+    const opened = vi.fn();
+    const stop = onUnlockRequest(opened);
+    clicks.get("2 changes waiting for unlock — unlock Dotlore")?.({
+      nativeEvent: new Event("click"),
+    });
+    stop();
+    expect(opened).toHaveBeenCalledOnce();
   });
 
   it("shows no icon when encryption is off or not read yet", () => {

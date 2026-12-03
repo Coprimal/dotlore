@@ -1,8 +1,7 @@
 //! Running the system `git` binary with a hermetic environment.
 
 use anyhow::{bail, Context, Result};
-use std::io::ErrorKind;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -115,6 +114,49 @@ impl Git {
         #[cfg(windows)]
         no_window(&mut c);
         c
+    }
+
+    /// Run `git -C <repo> <args>` and read at most `cap` bytes of stdout.
+    /// `true` when there was more: the child is then killed rather than
+    /// drained, so an oversized output is never held whole. An output that
+    /// ends within `cap` requires exit 0.
+    pub fn run_capped(&self, args: &[&str], cap: u64) -> Result<(Vec<u8>, bool)> {
+        let spawn = |program: &Path| {
+            self.command(program, args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        let program = binary();
+        let mut child = match spawn(program) {
+            Err(e) if e.kind() == ErrorKind::NotFound && program != Path::new("git") => {
+                spawn(Path::new("git"))
+            }
+            r => r,
+        }
+        .with_context(|| format!("failed to spawn git {args:?}"))?;
+        let mut out = Vec::new();
+        let read = match child.stdout.take() {
+            Some(stdout) => stdout.take(cap.saturating_add(1)).read_to_end(&mut out),
+            None => Ok(0),
+        };
+        if out.len() as u64 > cap {
+            out.truncate(cap as usize);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok((out, true));
+        }
+        // A failed read leaves the child running; `wait` must not block on it.
+        if read.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        read.with_context(|| format!("reading git {args:?}"))?;
+        if !status.success() {
+            bail!("git {args:?} failed ({status})");
+        }
+        Ok((out, false))
     }
 
     /// Run and require exit 0, returning trimmed stdout.

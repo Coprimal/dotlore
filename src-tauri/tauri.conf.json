@@ -21,7 +21,9 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "devCsp": "default-src 'self'; script-src 'self' http://localhost:38421 ws://localhost:38421; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost http://localhost:38421 ws://localhost:38421",
+      "dangerousDisableAssetCspModification": ["style-src"]
     },
     "trayIcon": {
       "iconPath": "../assets/logo_256.png",

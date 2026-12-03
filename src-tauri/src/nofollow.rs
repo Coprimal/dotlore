@@ -41,6 +41,10 @@ mod imp {
     const O_DIRECTORY: i32 = 0x10000;
     #[cfg(target_os = "linux")]
     const O_CLOEXEC: i32 = 0o2000000;
+    #[cfg(target_os = "macos")]
+    pub(crate) const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "linux")]
+    pub(crate) const O_NONBLOCK: i32 = 0o4000;
     const O_RDONLY: i32 = 0;
 
     #[cfg(target_os = "macos")]
@@ -48,9 +52,18 @@ mod imp {
     #[cfg(target_os = "linux")]
     const ELOOP: i32 = 40;
     const ENOTDIR: i32 = 20;
+    // A unix socket's open fails with these (macOS `EOPNOTSUPP`, Linux `ENXIO`).
+    const ENXIO: i32 = 6;
+    #[cfg(target_os = "macos")]
+    const EOPNOTSUPP: i32 = 102;
+    #[cfg(target_os = "linux")]
+    const EOPNOTSUPP: i32 = 95;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
 
     extern "C" {
         fn openat(dirfd: i32, pathname: *const libc_c_char, flags: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
 
     #[cfg(target_os = "macos")]
@@ -76,15 +89,28 @@ mod imp {
     }
 
     pub(crate) fn is_unsafe_open(e: &io::Error) -> bool {
-        matches!(e.raw_os_error(), Some(ELOOP) | Some(ENOTDIR))
-            || e.kind() == ErrorKind::InvalidInput
+        matches!(
+            e.raw_os_error(),
+            Some(ELOOP) | Some(ENOTDIR) | Some(ENXIO) | Some(EOPNOTSUPP)
+        ) || e.kind() == ErrorKind::InvalidInput
     }
 
     pub(crate) fn open_root_dir(root: &Path) -> io::Result<File> {
         let mut opts = fs::OpenOptions::new();
         opts.read(true)
-            .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         opts.open(root)
+    }
+
+    /// Clear the `O_NONBLOCK` the no-follow opens take so a FIFO cannot block
+    /// the open itself; a regular file is then read exactly as before.
+    pub(crate) fn set_blocking(f: &File) -> io::Result<()> {
+        let fd = f.as_raw_fd();
+        let flags = unsafe { fcntl(fd, F_GETFL) };
+        if flags < 0 || unsafe { fcntl(fd, F_SETFL, flags & !O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn openat_child(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
@@ -99,8 +125,9 @@ mod imp {
 
     /// Open the child `name` of the open no-follow directory `parent`,
     /// never following a symlink; `directory` also requires a directory.
+    /// A FIFO opens without blocking; callers only stat or list what it gives.
     pub(crate) fn open_child(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
-        let mut flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+        let mut flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
         if directory {
             flags |= O_DIRECTORY;
         }
@@ -108,6 +135,7 @@ mod imp {
     }
 
     /// Open `rel` from `root` one component at a time, never following a symlink.
+    /// A FIFO opens without blocking; callers read only a regular file from it.
     pub(crate) fn open_chain(root: &Path, rel: &Path, directory: bool) -> io::Result<File> {
         let mut fd = open_root_dir(root)?;
         let mut acc = PathBuf::new();
@@ -125,11 +153,14 @@ mod imp {
             acc.push(name);
             replace_hook(&root.join(&acc));
             let last = i + 1 == comps.len();
-            let mut flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+            let mut flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
             if !last || directory {
                 flags |= O_DIRECTORY;
             }
             fd = openat_child(&fd, name, flags)?;
+        }
+        if !directory {
+            set_blocking(&fd)?;
         }
         Ok(fd)
     }
@@ -461,6 +492,25 @@ mod imp {
         verify(first, || nt_open(parent, &wide, kind))
     }
 
+    /// Open the file at `path` for reading, never through a link at its
+    /// last name (unix: `O_NOFOLLOW`). A name surrogate is refused; another
+    /// reparse point (a cloud placeholder) is reopened by [`verify`].
+    pub(crate) fn open_file_nofollow(path: &Path) -> io::Result<File> {
+        use std::os::windows::fs::MetadataExt;
+        let open = |flags: u32| -> io::Result<File> {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(SHARE)
+                .custom_flags(flags)
+                .open(path)
+        };
+        let first = open(FILE_FLAG_OPEN_REPARSE_POINT)?;
+        if first.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            return Ok(first);
+        }
+        verify(OwnedHandle::from(first), || open(0).map(OwnedHandle::from))
+    }
+
     /// What a change key reads from an open handle: the file's identity
     /// (`FileIdInfo`), its size (`FileStandardInfo`) and its times and
     /// attributes (`FileBasicInfo`), the times in Unix-epoch nanoseconds.
@@ -753,13 +803,14 @@ mod imp {
 #[cfg(unix)]
 pub(crate) use imp::{
     is_unsafe_open, list_dir, open_chain, open_child, open_dir_nofollow, open_root_dir,
-    read_dir_fd, O_NOFOLLOW,
+    read_dir_fd, set_blocking, O_NOFOLLOW, O_NONBLOCK,
 };
 
 #[cfg(windows)]
 pub(crate) use imp::{
     handle_stat, held_open, in_use, is_unsafe_open, list_dir, open_chain, open_child,
-    open_dir_nofollow, open_root_dir, path_stat, read_dir_fd, remove_file, HandleStat,
+    open_dir_nofollow, open_file_nofollow, open_root_dir, path_stat, read_dir_fd, remove_file,
+    HandleStat,
 };
 
 /// Windows only (see the Windows `in_use`): never true here.
@@ -850,6 +901,16 @@ pub(crate) fn path_as_bytes(path: &Path) -> io::Result<&[u8]> {
             )
         })
     }
+}
+
+/// A link at `link` to the directory `target`: a symlink on unix, a
+/// junction on Windows (no Developer Mode needed).
+#[cfg(test)]
+pub(crate) fn dir_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    test_links::junction(link, target);
 }
 
 /// Directory junctions for the Windows guard tests, made the way `mklink /J`

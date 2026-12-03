@@ -5,6 +5,7 @@ import {
   GIT_MISSING_BANNER,
 } from "@/components/settings/SettingsPopover";
 import { toast } from "@/components/ui/toast";
+import { friendlyError } from "@/lib/errors";
 import { setBanner } from "@/lib/ipc";
 
 const ERROR_TOAST_ID = "dotlore-error";
@@ -21,9 +22,11 @@ export function useCommandErrorToast(message: string | null): void {
       return;
     }
     const current = message;
+    const { title, detail } = friendlyError(current);
     toast.add({
       id: ERROR_TOAST_ID,
-      title: current,
+      title,
+      description: detail === title ? undefined : detail,
       type: "error",
       priority: "high",
       timeout: 8000,

@@ -475,7 +475,9 @@ function TrackMark({
         aria-hidden
         variant={partial ? "outline" : "secondary"}
         className={cn(
-          "pointer-events-none col-start-1 row-start-1 font-normal transition-opacity",
+          // No fade: an opacity transition here makes WebKit re-raster the
+          // other rows' text mid-fade, so they jitter sideways on hover.
+          "pointer-events-none col-start-1 row-start-1 font-normal transition-none",
           tracked || partial
             ? "opacity-100 group-hover:opacity-0 group-focus-within/mark:opacity-0"
             : "opacity-0",
@@ -497,7 +499,7 @@ function TrackMark({
         )}
         onClick={onClick}
       >
-        {tracked ? "untrack" : "track"}
+        {tracked ? "Untrack" : "Track"}
       </Button>
     </span>
   );

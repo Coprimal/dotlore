@@ -15,6 +15,7 @@ import {
   useEncryptionStatus,
 } from "@/components/settings/EncryptionSettings";
 import { SettingsSeedList } from "@/components/settings/SettingsSeedList";
+import { nextTab } from "@/components/settings/tab-keys";
 import {
   defaultEncrypt,
   WipeCloudDataAlert,
@@ -47,6 +48,7 @@ import {
   appHome,
   applyDefaultIgnore,
   applyDefaultPatterns,
+  builtinSensitivePatterns,
   defaultIgnore,
   deviceName,
   listDevices,
@@ -74,7 +76,7 @@ import {
 import { computer, gitInstallCopy, gitMissingBanner, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import { useTheme } from "@/lib/theme";
-import type { DeviceRow } from "@/lib/types";
+import type { DeviceRow, EncryptionStatus } from "@/lib/types";
 
 const SETTINGS_TABS = [
   { id: "general", label: "General" },
@@ -86,6 +88,8 @@ const SETTINGS_TABS = [
 ] as const;
 
 type SettingsTab = (typeof SETTINGS_TABS)[number]["id"];
+
+const TAB_IDS: readonly SettingsTab[] = SETTINGS_TABS.map(({ id }) => id);
 
 export function ignoreToLines(text: string): string[] {
   return text.split("\n").filter((line) => line.length > 0);
@@ -535,10 +539,20 @@ export function SettingsNeverList() {
   );
 }
 
+/**
+ * Another Mac's re-key or downgrade waits for this Mac (R1). Wipe is then
+ * the way to put this Mac's own key back, so it may not compare-and-set:
+ * the paused cloud never reads as merged, and the engine would refuse.
+ */
+function waitingChange(status: EncryptionStatus | null): boolean {
+  return (status?.pendingChange ?? null) !== null;
+}
+
 /** Names that mark a file sensitive, so tracking it needs confirmation. */
 export function SettingsSensitive() {
   const { locked } = useRoots();
   const [lines, setLines] = useState<string[]>([]);
+  const [builtins, setBuiltins] = useState<string[]>([]);
   const [status] = useEncryptionStatus();
   const [addedWhileOn, setAddedWhileOn] = useState(false);
   const [wipeOpen, setWipeOpen] = useState(false);
@@ -548,6 +562,11 @@ export function SettingsSensitive() {
       .then(setLines)
       .catch(() => {
         // getter failed; leave the list empty
+      });
+    void builtinSensitivePatterns()
+      .then(setBuiltins)
+      .catch(() => {
+        // getter failed; no line shows locked
       });
   }, []);
 
@@ -597,8 +616,9 @@ export function SettingsSensitive() {
       )}
       <SettingsSeedList
         id="sensitive-patterns"
-        hint="Files matching these names are marked sensitive and need confirmation before tracking. Lines starting with ! are exceptions."
+        hint="Files matching these names are marked sensitive and need confirmation before tracking. A line starting with ! makes an exception to your custom lines only; built-in lines always apply."
         lines={lines}
+        fixedLines={builtins}
         disabled={locked}
         addPlaceholder="e.g. *.pem"
         onCommit={(next) => {
@@ -609,7 +629,7 @@ export function SettingsSensitive() {
         open={wipeOpen}
         onOpenChange={setWipeOpen}
         initialEncrypt={status === null || defaultEncrypt(status)}
-        compareAndSet
+        compareAndSet={!waitingChange(status)}
       />
     </>
   );
@@ -709,7 +729,7 @@ export function SettingsSync({
           open={wipeOpen}
           onOpenChange={setWipeOpen}
           initialEncrypt={status === null || defaultEncrypt(status)}
-          compareAndSet
+          compareAndSet={!waitingChange(status)}
         />
       </section>
       <SettingsDevices />
@@ -910,6 +930,15 @@ export function SettingsPanel({
           role="tablist"
           aria-label="Settings sections"
           className="grid grid-cols-6 rounded-4xl border border-border p-0.5"
+          onKeyDown={(event) => {
+            const next = nextTab(TAB_IDS, tab, event.key);
+            if (!next) return;
+            event.preventDefault();
+            setTab(next);
+            event.currentTarget
+              .querySelector<HTMLElement>(`#settings-tab-${next}`)
+              ?.focus();
+          }}
         >
           {SETTINGS_TABS.map(({ id, label }) => (
             <Button
@@ -919,6 +948,7 @@ export function SettingsPanel({
               id={`settings-tab-${id}`}
               aria-controls={`settings-panel-${id}`}
               aria-selected={tab === id}
+              tabIndex={tab === id ? 0 : -1}
               variant={tab === id ? "default" : "ghost"}
               size="xs"
               className="w-full"

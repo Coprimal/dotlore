@@ -1,3 +1,36 @@
+## v0.10.2 (2026-12-02)
+
+### Sensitive files
+
+- **Built-in sensitive patterns always apply.** The patterns Dotlore ships with (`.env`, `*.pem`, `*.key`, `.npmrc` and the others) now count whatever your list says, and Settings → Sensitive shows them locked. Your own lines only add to them, and a `!` line of yours cannot unmark them. A list changed on another Mac, or by anyone who can write to the cloud folder, can no longer unmark them either. A file you had unmarked by removing a built-in pattern is sensitive again. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+- **Credential files are never synced.** `/.credentials.json`, `/auth.json` and `/.claude.json` at the top of a tracked folder, and Claude Code's `.claude.json` copies under `backups/`, are always left out, whatever the folder's never-list says. A never-list shortened on another Mac can no longer publish them. If you had removed `/auth.json` or `/.credentials.json` from a never-list on purpose, this Mac publishes a deletion of that file after the update, and your other Macs move their copy to the trash. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+- **Credential files are left out in any letter case.** The rule above now ignores case, as macOS does: `/AUTH.json` or `/.Credentials.json` at the top of a tracked folder is left out too. If a project tracked such a file, this Mac stops syncing it and publishes a deletion, and your other Macs move their copy to the trash.
+- **Removing a sensitive pattern needs an unlock on this Mac.** While Dotlore is locked, this Mac cannot remove a sensitive pattern, add a `!` exception or reorder the list: it says "Unlock Dotlore to change sensitive exceptions" (or "…to remove a sensitive pattern"), so unlock first. The built-in patterns always apply.
+- **A new key or encryption off waits for your approval on each Mac.** When the cloud folder gets a new key, or encryption is turned off there, every Mac that did not make the change pauses sync. Settings → Encryption then offers "Unlock with the new password…" or "Turn encryption off on this Mac". A wrong password changes nothing. Before, each Mac followed such a change at once, so anyone who could write to the cloud folder could replace the key or turn encryption off. Every wipe with encryption on makes a new key, so after one, enter the new password on each other Mac.
+
+### Sync
+
+- **Staging never writes through symlinks.** Each project's private staging repo now sets `core.symlinks=false`, so a symbolic link from another Mac is checked out there as a plain file, and a sync cannot write or delete outside staging. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+- **A named pipe or socket no longer hangs a sync.** A FIFO or a socket inside a tracked folder is skipped, and the cycle completes. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+- **Cloud files are read with limits.** `manifest.json`, `device.json` and device name files in the cloud folder are read up to 64 KB and never through a symbolic link, and only regular files count as bundles. A planted file can no longer hang or flood a sync. [#58a31c90](https://github.com/Coprimal/dotlore/commit/58a31c90)
+
+### Performance
+
+- **A receive-only project costs almost nothing while idle.** An idle poll of a project that only receives now runs about 4 `git` commands for 35 projects instead of about 215, and the idle sync pass is about 67 % shorter. [#1739432b](https://github.com/Coprimal/dotlore/commit/1739432b)
+- **The window stops redoing work every cycle.** The encryption prompt no longer polls, Trash and Sensitive reload only when something changed, and unchanged status is not pushed to the window again. [#66c4af6a](https://github.com/Coprimal/dotlore/commit/66c4af6a)
+
+### Desktop app
+
+- **A Content Security Policy for the window.** The window runs only Dotlore's own scripts and loads only its own styles, fonts and images.
+- **Held changes are visible.** Incoming sensitive changes waiting for an unlock are shown in the footer and on the Sensitive page, and the menu-bar item explains what its dot means. [#b4da7d3e](https://github.com/Coprimal/dotlore/commit/b4da7d3e)
+- **Readable errors.** Load errors say what failed instead of showing an empty list or a raw Rust message, and an error that belongs to no project is listed too. [#b4da7d3e](https://github.com/Coprimal/dotlore/commit/b4da7d3e)
+- **Clicking a conflict reacts at once.** The selection switches in the same frame and the detail shows a placeholder until it has loaded. [#b4da7d3e](https://github.com/Coprimal/dotlore/commit/b4da7d3e)
+- **A tooltip on every icon button, and clearer actions.** Buttons carry a tooltip that matches their label, file and change views are named apart, and the project name (slug) field and its wording are clearer. [#cd6ef50c](https://github.com/Coprimal/dotlore/commit/cd6ef50c)
+- **Removing a project asks first.** Unlinking a project now confirms before it does anything. [#cd6ef50c](https://github.com/Coprimal/dotlore/commit/cd6ef50c)
+- **Keyboard navigation.** The sidebar and the file tree work with the arrow keys, Settings tabs switch from the keyboard, and long names are truncated with their full name in a tooltip. [#2cd75785](https://github.com/Coprimal/dotlore/commit/2cd75785)
+- **Marking a file as sensitive gives feedback, and can be undone.** [#2cd75785](https://github.com/Coprimal/dotlore/commit/2cd75785)
+- **Dropdown menus inside dialogs work again.** Menus opened from a dialog take clicks, and the track mark no longer fades and makes rows jitter in the entry picker. [#ee78ebdb](https://github.com/Coprimal/dotlore/commit/ee78ebdb) [#4312f0cb](https://github.com/Coprimal/dotlore/commit/4312f0cb)
+
 ## v0.10.1 (2026-12-02)
 
 ### Sensitive files

@@ -1,5 +1,6 @@
 import { isDemoRefusal } from "./demo";
 import { errorMessage } from "./errors";
+import type { TrackedStats } from "./roots";
 import { call, on, type UnlistenFn } from "./tauri-gate";
 import {
   isAlreadyDecided,
@@ -221,12 +222,25 @@ export async function runTask<T>(
   }
 }
 
-export function listRoots(): Promise<RootRow[]> {
-  return call("list_roots");
+/**
+ * The configured roots, all `Checking`. `forgetStatus` is only for App's
+ * discovery on a fresh page and at the tour's end: the next status push then
+ * goes out even when unchanged. Other readers leave it off, or each read
+ * forces one extra status emit.
+ */
+export function listRoots({ forgetStatus = false }: { forgetStatus?: boolean } = {}): Promise<
+  RootRow[]
+> {
+  return forgetStatus ? call("list_roots", { forgetStatus: true }) : call("list_roots");
 }
 
 export function trackedFiles(slug: string): Promise<TrackedFile[]> {
   return call("tracked_files", { slug });
+}
+
+/** `trackedFiles`' count and byte total, without the file list. */
+export function trackedStats(slug: string): Promise<TrackedStats> {
+  return call("tracked_stats", { slug });
 }
 
 export function readFile(slug: string, rel: string): Promise<FileContent> {
@@ -479,6 +493,19 @@ export function encryptionStatus(): Promise<EncryptionStatus> {
 /** Rejects with the reason (e.g. a wrong password); the dialog shows it. */
 export function unlock(password: string): Promise<void> {
   return call("unlock", { password });
+}
+
+/**
+ * Approve another Mac's new encryption password with it. Rejects with the
+ * reason (e.g. a wrong password); the dialog shows it.
+ */
+export function approveRekey(password: string): Promise<void> {
+  return call("approve_rekey", { password });
+}
+
+/** Accept another Mac's switch to no encryption. Rejects with the reason. */
+export function confirmDowngrade(): Promise<void> {
+  return call("confirm_downgrade");
 }
 
 /** Forget the key now. */
@@ -781,6 +808,26 @@ export function setPatternCatalog(
 
 export function sensitivePatterns(): Promise<string[]> {
   return call("sensitive_patterns");
+}
+
+/** The builtin sensitive patterns: always in effect, whatever the list says. */
+export function builtinSensitivePatterns(): Promise<string[]> {
+  return call("builtin_sensitive_patterns");
+}
+
+/** Which sensitive list matches `rel`: the fixed builtin floor, the stored list, or both. */
+export type SensitiveMatch = { builtin: boolean; custom: boolean };
+
+/**
+ * `builtinOnly` answers the builtin floor alone (`custom` false) without
+ * waiting for a sync cycle: for a menu that needs only `builtin`.
+ */
+export function sensitiveMatch(
+  slug: string,
+  rel: string,
+  builtinOnly = false,
+): Promise<SensitiveMatch> {
+  return call("sensitive_match", { slug, rel, builtinOnly });
 }
 
 export function setSensitivePatterns(patterns: string[]): Promise<void> {

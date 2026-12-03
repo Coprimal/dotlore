@@ -21,7 +21,7 @@ import {
 import {
   BLOCKED,
   encryptionStatus,
-  listenStatus,
+  listenCycle,
   reportError,
   wipeCloudData,
   type WipeOptions,
@@ -116,18 +116,22 @@ export function seenFor(
  * the engine refuses instead of silently overriding it for every Mac. They
  * wait for a merged status, as the engine refuses `seen` before that. The
  * forgot-password wipe encrypts without `seen`, so a locked Mac can still
- * reset.
+ * reset. `escape`: another Mac's change waits for this Mac (R1), so the
+ * paused cloud never reads as merged; the wipe is then the way out, plain or
+ * encrypting, and carries no `seen`.
  */
 export function wipeRequest(
   encrypt: boolean,
   form: PasswordForm,
   status: EncryptionStatus | null,
   compareAndSet: boolean,
+  escape = false,
 ): WipeOptions | null {
   if (encrypt && !passwordGate(form).ok) return null;
-  if (encrypt && !compareAndSet) {
+  if (encrypt && (escape || !compareAndSet)) {
     return { encrypt: true, password: form.password };
   }
+  if (escape) return { encrypt: false };
   if (status === null || !status.settings_merged) return null;
   const seen = { epoch_id: status.epoch_id, choice: status.choice };
   return encrypt
@@ -190,9 +194,10 @@ export function WipeCloudDataAlert({
     }
   }
 
-  // Read on open and again on every `dotlore://status` push while open: the
-  // first merged read is pinned as what the user saw, later reads only show
-  // whether the cloud moved on since (README design rule 11).
+  // Read on open and again at the end of every daemon cycle while open (an
+  // unchanged `dotlore://status` is not sent again): the first merged read
+  // is pinned as what the user saw, later reads only show whether the cloud
+  // moved on since (README design rule 11).
   useEffect(() => {
     if (!open) return;
     let live = true;
@@ -211,7 +216,9 @@ export function WipeCloudDataAlert({
         });
     };
     read();
-    const unlisten = listenStatus(read);
+    const unlisten = listenCycle((running) => {
+      if (!running) read();
+    });
     return () => {
       live = false;
       void unlisten.then((stop) => stop());
@@ -221,16 +228,19 @@ export function WipeCloudDataAlert({
   const gate = passwordGate(form);
   const seen = seenFor(pinned, status);
   const changed = seen === CLOUD_CHANGED;
+  // This dialog's own latest read, not the host's: a change still waits.
+  const escape = (status?.pendingChange ?? null) !== null;
   const request = wipeRequest(
     encrypt,
     form,
     changed ? null : seen,
     compareAndSet,
+    escape,
   );
   const outdated = status?.outdated_devices ?? [];
   const turnsOff = !encrypt && status?.enabled === true;
   const statusHint =
-    changed && (!encrypt || compareAndSet)
+    changed && !escape && (!encrypt || compareAndSet)
       ? "The cloud changed while this dialog was open — close and reopen it."
       : request !== null || (encrypt && !gate.ok)
         ? null
@@ -271,7 +281,7 @@ export function WipeCloudDataAlert({
         <AlertDialogHeader>
           <AlertDialogTitle>Wipe all synced data?</AlertDialogTitle>
           <AlertDialogDescription>
-            {`This deletes everything Dotlore has synced to your cloud folder, for every machine, and rebuilds each project from what it tracks now. Files in your projects are not touched. Your other ${computers()} sync again by themselves once they run an up-to-date Dotlore.`}
+            {`This deletes everything Dotlore has synced to your cloud folder, for every ${computer()}, and rebuilds each project from what it tracks now. Files in your projects are not touched. Your other ${computers()} sync again by themselves once they run an up-to-date Dotlore.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div className="flex flex-col gap-3 text-sm">
@@ -296,7 +306,7 @@ export function WipeCloudDataAlert({
           )}
           {encrypt && (
             <>
-              {!compareAndSet && (
+              {(!compareAndSet || escape) && (
                 <p className="text-xs text-size-warning">
                   {`This replaces the encryption key for every ${computer()}, including a key ${anotherComputer()} set moments ago.`}
                 </p>
@@ -320,7 +330,7 @@ export function WipeCloudDataAlert({
                   encrypted.
                 </li>
                 <li>
-                  {`Anyone who can write to your cloud folder could turn encryption off or change the key. Your other ${computers()} then show a notice naming the ${computer()} the change claims to come from, but the ${computer()} it names may show none.`}
+                  {`Anyone who can write to your cloud folder could try to change the key or turn encryption off. Your other ${computers()} do not follow on their own: each pauses sync until you approve the change there.`}
                 </li>
               </ul>
               {outdated.length > 0 && (

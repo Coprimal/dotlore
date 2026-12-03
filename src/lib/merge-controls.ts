@@ -15,6 +15,7 @@ import {
   WidgetType,
 } from "@codemirror/view";
 import { type ChunkLike, resultSlots, type Side } from "@/lib/merge-result";
+import { thisComputer } from "@/lib/os";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 // lucide `Plus` / `Check`.
@@ -44,7 +45,7 @@ function icon(paths: string[]): SVGSVGElement {
 }
 
 function toggleLabel(side: Side, picked: boolean): string {
-  const what = side === "a" ? "this machine's lines" : "cloud lines";
+  const what = side === "a" ? `${thisComputer()}'s lines` : "cloud lines";
   return `${picked ? "Remove" : "Add"} ${what}`;
 }
 

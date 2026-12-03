@@ -11,7 +11,7 @@
 //! `<base>/_keys/<seq:06>-<device-id>.json`, write-once too. Nothing here is
 //! ever rewritten or deleted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -92,6 +92,33 @@ pub struct Bundle {
     pub device: String,
     pub seq: u64,
     pub path: PathBuf,
+}
+
+/// Which iCloud bundle stubs [`Cloud::list_bundles_requesting`] asks to
+/// download.
+pub enum StubRequest<'a> {
+    /// Every stub.
+    All,
+    /// Only a stub whose seq is past `consumed[device]` (0 when absent),
+    /// never one of `skip`'s: what a fetch takes once it materialises.
+    Unconsumed {
+        skip: Option<&'a str>,
+        consumed: &'a BTreeMap<String, u64>,
+    },
+}
+
+impl StubRequest<'_> {
+    /// Whether the stub of `device`'s file `inner` is asked for.
+    fn wants(&self, device: &str, inner: &str) -> bool {
+        match self {
+            StubRequest::All => true,
+            StubRequest::Unconsumed { skip, consumed } => {
+                *skip != Some(device)
+                    && bundle_seq(inner)
+                        .is_some_and(|seq| seq > consumed.get(device).copied().unwrap_or(0))
+            }
+        }
+    }
 }
 
 /// One bundle name seen by [`Cloud::bundle_listing`]: a plain bundle file or
@@ -310,7 +337,7 @@ impl CloudTop {
 /// read in full.
 fn read_epoch_file(path: &Path) -> Option<Epoch> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_cloud_file(path)
         .ok()?
         .take(MAX_EPOCH_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -446,18 +473,38 @@ impl Cloud {
 
     /// Every visible bundle, sorted by `(device, seq)`.
     ///
-    /// Only names of exactly six ASCII digits plus `.bundle` count. iCloud
-    /// dataless stubs (`.<name>.icloud`) trigger a best-effort download and
-    /// are skipped for this pass.
+    /// Only regular files named exactly six ASCII digits plus `.bundle`
+    /// count. iCloud dataless stubs (`.<name>.icloud`) are skipped and not
+    /// downloaded; [`Cloud::list_bundles_requesting`] asks for them.
     pub fn list_bundles(&self, slug: &str) -> Vec<Bundle> {
+        self.scan_bundles(slug, None).0
+    }
+
+    /// [`Cloud::list_bundles`], plus a best-effort download of the stubs
+    /// `request` names. They stay skipped for this pass.
+    pub fn list_bundles_requesting(&self, slug: &str, request: StubRequest) -> Vec<Bundle> {
+        let (bundles, stubs) = self.scan_bundles(slug, Some(&request));
+        for stub in stubs {
+            download_stub(&stub);
+        }
+        bundles
+    }
+
+    /// The bundles, and the materialised paths of the stubs `request` names.
+    fn scan_bundles(
+        &self,
+        slug: &str,
+        request: Option<&StubRequest>,
+    ) -> (Vec<Bundle>, Vec<PathBuf>) {
         let mut out = Vec::new();
+        let mut stubs = Vec::new();
         let devices = match self.slug_dir(slug) {
             Ok(d) => d.join("devices"),
-            Err(_) => return out,
+            Err(_) => return (out, stubs),
         };
         let dev_dirs = match fs::read_dir(&devices) {
             Ok(d) => d,
-            Err(_) => return out,
+            Err(_) => return (out, stubs),
         };
         for dev in dev_dirs.flatten() {
             let dev_dir = dev.path();
@@ -481,9 +528,15 @@ impl Cloud {
                     // `"...icloud"` yields `"."` and `"....icloud"` yields
                     // `".."`; every constructed cloud path goes through the
                     // same guard.
-                    if plain_name(inner) {
-                        download_stub(&dev_dir.join(inner));
+                    if plain_name(inner) && request.is_some_and(|r| r.wants(&device, inner)) {
+                        stubs.push(dev_dir.join(inner));
                     }
+                    continue;
+                }
+                // Regular files only, by the entry's own type (no follow): a
+                // FIFO would hang `git`, a symlink would point it at any
+                // local path.
+                if !f.file_type().is_ok_and(|t| t.is_file()) {
                     continue;
                 }
                 if let Some(seq) = bundle_seq(&name) {
@@ -496,7 +549,8 @@ impl Cloud {
             }
         }
         out.sort_by(|a, b| a.device.cmp(&b.device).then(a.seq.cmp(&b.seq)));
-        out
+        stubs.sort();
+        (out, stubs)
     }
 
     /// Every bundle name under `slug`, iCloud stubs included, plus whether
@@ -955,7 +1009,7 @@ impl Cloud {
     /// every file directly in `devices/<device>/`.
     ///
     /// Reads the directories itself rather than going through `list_bundles`,
-    /// which asks iCloud to download every stub it meets — a status poll must
+    /// which skips stubs, and never asks for a download — a status poll must
     /// not pull files back down. A `.<name>.icloud` stub is an evicted file,
     /// and iCloud only evicts what it has uploaded, so it counts as uploaded
     /// without asking `probe`. `*.part` temp files are mid-publish and never
@@ -1173,7 +1227,7 @@ fn key_wrap_names(dir: &Path) -> Vec<(u64, String, bool)> {
 /// [`MAX_KEY_WRAP_BYTES`], so a huge planted file is never read in full.
 fn read_key_wrap(path: &Path) -> Option<KeyWrap> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_cloud_file(path)
         .ok()?
         .take(MAX_KEY_WRAP_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -1188,7 +1242,7 @@ fn read_key_wrap(path: &Path) -> Option<KeyWrap> {
 /// byte past the cap, so a huge planted file is never read in full.
 fn read_snapshot(path: &Path) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)
+    open_cloud_file(path)
         .ok()?
         .take(crate::settings::MAX_SNAPSHOT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -1331,10 +1385,49 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<()> {
     res
 }
 
+/// Cap on a cloud `manifest.json`, `device.json` or `name-*.json`.
+const MAX_JSON_BYTES: u64 = 64 * 1024;
+
+#[cfg(unix)]
+use crate::nofollow::{O_NOFOLLOW, O_NONBLOCK};
+
+/// A cloud file opened for reading: never through a symlink, and never
+/// blocking on a FIFO or device (open with `O_NONBLOCK`, which is cleared
+/// once it is known to be a regular file). Anything else is an error.
+/// Windows has no FIFO in a folder; a link at the name is refused there.
+fn open_cloud_file(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)?;
+    #[cfg(windows)]
+    let f = crate::nofollow::open_file_nofollow(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    crate::nofollow::set_blocking(&f)?;
+    Ok(f)
+}
+
+/// A JSON file that parses, opened by [`open_cloud_file`] and read up to
+/// one byte past [`MAX_JSON_BYTES`], so a huge planted file is never read
+/// in full.
 fn read_json_once<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    let mut bytes = Vec::new();
+    open_cloud_file(path)
+        .ok()?
+        .take(MAX_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_JSON_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Three attempts 200 ms apart: Google Drive streams files in, so a read can
@@ -1506,6 +1599,37 @@ mod tests {
         assert_eq!(c.max_seq("s", "dev1"), 1);
     }
 
+    /// A cloud writer can plant a FIFO or a symlink under a bundle name:
+    /// `git bundle verify` would hang on the one and read whatever local
+    /// path the other points at. Only regular files are listed, and the
+    /// listing opens nothing.
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_are_listed_as_bundles() {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+
+        extern "C" {
+            // macOS `mode_t` is `u16`.
+            fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+        }
+
+        let td = TempDir::new().unwrap();
+        let c = cloud(&td);
+        let a = src_file(&td, "a.bundle", "one");
+        c.publish_bundle("s", "dev1", 1, &a).unwrap();
+        let dev_dir = c.slug_dir("s").unwrap().join("devices").join("dev1");
+        std::os::unix::fs::symlink(dev_dir.join("000001.bundle"), dev_dir.join("000002.bundle"))
+            .unwrap();
+        let fifo = dev_dir.join("000003.bundle");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let seqs: Vec<u64> = c.list_bundles("s").iter().map(|b| b.seq).collect();
+        assert_eq!(seqs, vec![1]);
+    }
+
     #[test]
     fn bundle_listing_reports_stubs_and_bundles_without_downloading() {
         let td = TempDir::new().unwrap();
@@ -1523,8 +1647,14 @@ mod tests {
         })
         .unwrap();
 
-        let entry = |seq, is_stub| ListedBundle {
-            device: "dev1".into(),
+        // A peer with one consumed stub (2) and one unconsumed stub (3).
+        let peer_dir = c.slug_dir("s").unwrap().join("devices").join("dev2");
+        fs::create_dir_all(&peer_dir).unwrap();
+        fs::write(peer_dir.join(".000002.bundle.icloud"), "").unwrap();
+        fs::write(peer_dir.join(".000003.bundle.icloud"), "").unwrap();
+
+        let entry = |device: &str, seq, is_stub| ListedBundle {
+            device: device.into(),
             seq,
             is_stub,
         };
@@ -1532,9 +1662,26 @@ mod tests {
             c.bundle_listing("s"),
             Listing {
                 manifest: true,
-                entries: vec![entry(1, false), entry(2, true)],
+                entries: vec![
+                    entry("dev1", 1, false),
+                    entry("dev1", 2, true),
+                    entry("dev2", 2, true),
+                    entry("dev2", 3, true),
+                ],
             }
         );
+
+        // As dev1: its own stub and the consumed peer stub are listed but
+        // never requested; only the unconsumed peer stub is.
+        let consumed = BTreeMap::from([("dev2".to_string(), 2)]);
+        let request = StubRequest::Unconsumed {
+            skip: Some("dev1"),
+            consumed: &consumed,
+        };
+        let (bundles, requested) = c.scan_bundles("s", Some(&request));
+        assert_eq!(bundles.iter().map(|b| b.seq).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(requested, vec![peer_dir.join("000003.bundle")]);
+        assert!(c.scan_bundles("s", None).1.is_empty());
     }
 
     #[test]
@@ -1555,6 +1702,43 @@ mod tests {
         .unwrap();
 
         assert_eq!(c.read_manifest("s"), Some(first));
+    }
+
+    /// Windows: the link is a file symlink (Developer Mode).
+    #[test]
+    fn an_oversized_or_symlinked_manifest_reads_as_none() {
+        let td = TempDir::new().unwrap();
+        let c = cloud(&td);
+        let manifest = |slug: &str, display_name: String| Manifest {
+            slug: slug.into(),
+            display_name,
+            is_agent: false,
+        };
+        let plant = |slug: &str| {
+            let dir = c.slug_dir(slug).unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            dir.join("manifest.json")
+        };
+
+        let normal = manifest("n", "Normal".into());
+        c.write_manifest_once(&normal).unwrap();
+        assert_eq!(c.read_manifest("n"), Some(normal));
+
+        let huge = serde_json::to_vec(&manifest("h", "x".repeat(70 * 1024))).unwrap();
+        fs::write(plant("h"), huge).unwrap();
+        assert!(c.read_manifest("h").is_none());
+
+        let outside = td.path().join("outside.json");
+        fs::write(
+            &outside,
+            serde_json::to_vec(&manifest("l", "L".into())).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, plant("l")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, plant("l")).unwrap();
+        assert!(c.read_manifest("l").is_none());
     }
 
     #[test]
@@ -2226,6 +2410,48 @@ mod tests {
 
         fs::write(dir.join(".epoch.json.icloud"), "").unwrap();
         assert_eq!(t.read_epoch(ID), EpochRead::Stub);
+    }
+
+    /// A FIFO planted at a cloud JSON path reads as absent: its open must
+    /// not block (under the engine lock). Read on a thread so a blocking
+    /// open fails the test instead of hanging it.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_a_cloud_json_path_reads_as_absent_without_blocking() {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+
+        extern "C" {
+            // macOS `mode_t` is `u16`.
+            fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+        }
+
+        let td = TempDir::new().unwrap();
+        let t = top(&td);
+        let dir = t.base.join(format!("e-{ID}"));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("epoch.json");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = mpsc::channel();
+        let base = t.base.clone();
+        thread::spawn(move || {
+            let _ = tx.send(CloudTop { base }.read_epoch(ID));
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(got) => assert_eq!(got, EpochRead::Absent),
+            Err(_) => {
+                // Unblock a read stuck opening the FIFO so the process exits.
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(O_NONBLOCK)
+                    .open(&fifo);
+                panic!("reading the epoch blocked on the FIFO");
+            }
+        }
     }
 
     #[test]

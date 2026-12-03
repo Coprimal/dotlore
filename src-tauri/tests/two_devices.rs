@@ -4024,6 +4024,16 @@ fn unlocked(handle: &IdentityHandle) -> bool {
     handle.read().unwrap().is_some()
 }
 
+/// The recipient (hex, as in `epoch.json`) of the key installed in
+/// `handle`; `Null` when locked.
+fn key_recipient(handle: &IdentityHandle) -> Value {
+    handle
+        .read()
+        .unwrap()
+        .as_ref()
+        .map_or(Value::Null, |i| json!(i.recipient().to_hex()))
+}
+
 /// The new epoch reaches a view; everything outside it stays as it was.
 fn stale(rel: &Path) -> Lag {
     if is_epoch_path(rel) {
@@ -4458,9 +4468,11 @@ fn secret_a_pattern_added_while_encrypted_reseals_and_keeps_syncing() {
     }
 }
 
-/// A wipes again with "Encrypt" and a new password: B drops its key on the
-/// rejoin, the old password no longer unlocks, nothing new is applied while
-/// locked, and the new password brings B back.
+/// A wipes again with "Encrypt" and a new password: B stays on the old
+/// epoch and publishes nothing until it approves with the new password (the
+/// old one does not approve), the approval swaps in the new key, the old
+/// password no longer unlocks, nothing new is applied while locked, and the
+/// new password brings B back.
 #[test]
 fn secret_a_rewipe_with_a_new_password_relocks_the_peer() {
     let mut s = sealed_pair();
@@ -4475,9 +4487,50 @@ fn secret_a_rewipe_with_a_new_password_relocks_the_peer() {
     );
 
     mirror_cloud(&s.a, &s.b);
+    // R1: until approved, B stays on the old epoch and publishes nothing.
+    let old_id = joined_id(&s.b);
+    assert_eq!(old_id.as_deref(), Some(&s.e["e-".len()..]));
+    let view = cloud_tree(&s.b);
     s.b.engine.sync_all().unwrap();
+    assert_eq!(joined_id(&s.b), old_id, "B joined before approving");
+    assert_eq!(cloud_tree(&s.b), view, "B published before approving");
+    assert_eq!(key_recipient(&s.b_key), old_recipient, "B swapped keys");
+    // The notice names the Mac the new epoch claims to come from.
+    let from =
+        s.b.engine
+            .encryption_status()
+            .unwrap()
+            .pending_from
+            .unwrap();
+    assert_eq!(
+        from.name.as_deref(),
+        Some(s.a.engine.cfg.device_name.as_str())
+    );
+    // The old password does not approve, and changes nothing.
+    let cfg = fs::read(s.b.home.path().join("config.json")).unwrap();
+    assert!(
+        s.b.engine.approve_rekey(PASSWORD).is_err(),
+        "the old password approved the new epoch"
+    );
+    assert_eq!(joined_id(&s.b), old_id, "a refused approval joined");
+    assert_eq!(cloud_tree(&s.b), view, "a refused approval published");
+    assert_eq!(
+        fs::read(s.b.home.path().join("config.json")).unwrap(),
+        cfg,
+        "a refused approval changed the config"
+    );
+    assert_eq!(key_recipient(&s.b_key), old_recipient, "B swapped keys");
+    // The new password joins and installs the new key; B then locks.
+    s.b.engine.approve_rekey(NEW_PASSWORD).unwrap();
     assert_eq!(joined_id(&s.b).as_deref(), Some(&e2["e-".len()..]));
-    assert!(!unlocked(&s.b_key), "B kept the old epoch's key");
+    assert_eq!(
+        key_recipient(&s.b_key),
+        epoch_json(&s.a, &e2)["recipient"],
+        "B kept the old epoch's key"
+    );
+    s.b.engine.lock();
+    assert_eq!(joined_id(&s.b).as_deref(), Some(&e2["e-".len()..]));
+    assert!(!unlocked(&s.b_key), "lock() did not lock");
     assert!(
         s.b.engine.unlock(PASSWORD).is_err(),
         "the old password unlocked the new epoch"
@@ -4505,8 +4558,9 @@ fn secret_a_rewipe_with_a_new_password_relocks_the_peer() {
     );
 }
 
-/// A plain wipe after encryption: a format-1 epoch with no recipient, both
-/// Macs join it and keep syncing, and the Secret file is plaintext again.
+/// A plain wipe after encryption: a format-1 epoch with no recipient, B
+/// publishes nothing until it confirms the downgrade, then both Macs join it
+/// and keep syncing, and the Secret file is plaintext again.
 #[test]
 fn secret_a_plain_wipe_turns_encryption_off() {
     let mut s = sealed_pair();
@@ -4519,6 +4573,18 @@ fn secret_a_plain_wipe_turns_encryption_off() {
     assert!(!unlocked(&s.a_key), "A kept a key for a plain epoch");
 
     mirror_cloud(&s.a, &s.b);
+    // R1: until confirmed, B stays on the encrypted epoch, keeps its key
+    // and publishes nothing, plaintext least of all.
+    let old_id = joined_id(&s.b);
+    assert_eq!(old_id.as_deref(), Some(&s.e["e-".len()..]));
+    let view = cloud_tree(&s.b);
+    s.b.engine.sync_all().unwrap();
+    assert_eq!(joined_id(&s.b), old_id, "B joined before confirming");
+    assert_eq!(cloud_tree(&s.b), view, "B published before confirming");
+    assert!(unlocked(&s.b_key), "B dropped its key before confirming");
+    assert_sealed(&s.b, SLUG, NPMRC);
+    // R1: B joins the plain epoch only once it confirms the downgrade.
+    s.b.engine.confirm_downgrade().unwrap();
     dance_in(&mut s.a, &mut s.b, &e2);
     // `epoch.json` is not authenticated: B learns who turned it off, and
     // keeps the notice across a restart. A did it itself.
@@ -4723,6 +4789,8 @@ fn secret_switching_into_an_unreadable_epoch_waits_then_notices() {
     assert_eq!(cfg_json(&s.b)["encryption_notice"], Value::Null);
 
     mirror_cloud(&s.a, &s.b);
+    // R1: B joins the plain epoch only once it confirms the downgrade.
+    s.b.engine.confirm_downgrade().unwrap();
     dance_in(&mut s.a, &mut s.b, &plain);
     let notice = format!(
         "Encryption was turned off by {}",
@@ -4877,6 +4945,8 @@ fn secret_switching_back_to_a_plain_epoch_rejoins_it() {
     assert!(cfg_json(&a)["carried_from"][top_key(&a)].is_object());
     assert_eq!(cloud_tree(&a), before, "the switch wrote into D");
 
+    // R1: A joins the plain epoch only once it confirms the downgrade.
+    a.engine.confirm_downgrade().unwrap();
     sync_or_panic(&mut a, 0);
     assert_eq!(joined_id(&a).as_deref(), Some(plain_id.as_str()));
     let notice = format!("Encryption was turned off by {}", b.engine.cfg.device_name);
@@ -5118,18 +5188,27 @@ fn locked_new_mac_links_without_the_secret_file() {
     assert_dir_eq(a.root.path(), c.root.path());
 }
 
-/// A wipes again with a new password while B is unlocked: B's rejoin drops
-/// its key, and the Secret change that follows is held, never an `Error`
-/// (`dance_in` panics on one). The new password then applies it.
+/// A wipes again with a new password while B is unlocked: B's approval
+/// swaps in the new key and B then locks, and the Secret change that
+/// follows is held, never an `Error` (`dance_in` panics on one). The new
+/// password then applies it.
 #[test]
 fn locked_rewipe_holds_instead_of_failing() {
     let mut s = sealed_pair();
     assert!(unlocked(&s.b_key));
     let e2 = enable(&mut s.a, &s.a_key, NEW_PASSWORD);
     mirror_cloud(&s.a, &s.b);
+    // R1: B joins only once approved with the new password; it locks again.
+    s.b.engine.approve_rekey(NEW_PASSWORD).unwrap();
+    assert_eq!(
+        key_recipient(&s.b_key),
+        epoch_json(&s.a, &e2)["recipient"],
+        "B kept the old epoch's key"
+    );
+    s.b.engine.lock();
     dance_in(&mut s.a, &mut s.b, &e2);
     assert_eq!(joined_id(&s.b).as_deref(), Some(&e2["e-".len()..]));
-    assert!(!unlocked(&s.b_key), "B kept the old epoch's key");
+    assert!(!unlocked(&s.b_key), "lock() did not lock");
     assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v1"));
 
     write(&s.a, NPMRC, &fake_secret("npmrc-after-rewipe"));

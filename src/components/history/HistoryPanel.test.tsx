@@ -16,7 +16,6 @@ import {
   currentRel,
   HistoryPanel,
   HistoryView,
-  relativeTime,
   restoreVersion,
   type HistoryViewProps,
 } from "./HistoryPanel";
@@ -166,15 +165,6 @@ function click(label: string) {
   handler({ preventDefault: () => {} });
 }
 
-describe("relativeTime", () => {
-  it("counts minutes and hours back from now", () => {
-    expect(relativeTime(nowSecs - 10, NOW)).toBe("Just now");
-    expect(relativeTime(nowSecs - 120, NOW)).toBe("2 min ago");
-    expect(relativeTime(nowSecs - 3 * 3600, NOW)).toBe("3 h ago");
-    expect(relativeTime(nowSecs - 2 * 86400, NOW)).toBe("2 d ago");
-  });
-});
-
 describe("currentRel", () => {
   it("shows the rel prop, or a deleted file opened in the same project", () => {
     expect(currentRel("A", "CLAUDE.md", { slug: "A", file: "x.md" })).toBe("CLAUDE.md");
@@ -268,7 +258,7 @@ describe("HistoryView, one file", () => {
 
   it("empty, loading and error states", () => {
     expect(render({ versions: [] })).toContain("No earlier versions");
-    expect(render({ versions: null })).toContain("Loading");
+    expect(render({ versions: null })).toContain('aria-label="Loading history"');
     const failed = render({ versions: null, listError: "boom" });
     expect(failed).toContain("Could not read the history.");
     expect(failed).toContain("boom");
@@ -398,7 +388,7 @@ describe("HistoryPanel", () => {
         </RootsContext.Provider>
       </TooltipProvider>,
     );
-    expect(html).toContain("Loading");
+    expect(html).toContain('aria-label="Loading history"');
     expect(html).toContain('aria-label="Back"');
   });
 });

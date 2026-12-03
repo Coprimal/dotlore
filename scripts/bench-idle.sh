@@ -6,9 +6,14 @@
 #   pnpm bench:idle --app <bin> --fixture <dir> [--warmup S] [--window S]
 #                   [--close-window] [--record <file> --label <text>]
 #   pnpm bench:idle --attach <pid> [--fixture <dir>] [--window S] ...
+#   pnpm bench:idle --app <bin> --fixture <dir> --count [--count-git] ...
 #
 # --app launches <bin> twice under /usr/bin/time -l with
-# DOTLORE_HOME=<dir>/home HOME=<dir>/user. Run A lives for the warm-up only;
+# DOTLORE_HOME=<dir>/home HOME=<dir>/user CFFIXED_USER_HOME=<dir>/user, from a
+# copy of its .app (a bare binary is wrapped in one) under <dir>/bench-app
+# whose bundle id is dev.dinhanhthi.dotlore.bench, ad-hoc signed, so its
+# WebKit data, caches and defaults never meet an installed Dotlore's.
+# Run A lives for the warm-up only;
 # run B for the warm-up, the sampled window and a closing `sample` of one
 # daemon period for T_blk, P_mirror and P_chain: 30 s plus the fixture's
 # idle_ms_median (cycles.json), rounded up, as the next poll starts 30 s after
@@ -20,6 +25,18 @@
 # C_all = C_self + (children_B - children_A) / (real_B - real_A).
 # --attach measures a running app without launching anything, so it has no
 # C_all.
+#
+# --count is a count run, not a CPU run: one launch of a bench-counters build
+# (cargo build --release --features bench-counters,tauri/custom-protocol),
+# whose stderr has `dotlore-bench: ...` lines. After the warm-up (and the
+# window close) it waits for a daemon cycle to end, counts for the window,
+# waits for the next cycle end, and reports cycles, status emits per cycle,
+# encryption_status calls per minute, and own_data_lost and has_bundles calls
+# per cycle (the own-data checks that ran, not memo hits). --count-git (implies --count) also puts
+# a git shim first on the app's PATH, in $TMPDIR/dotlore-bench/gitcount: it
+# answers --exec-path with its own directory (the engine runs
+# <exec-path>/git), logs every other argv and execs the real git; the row
+# then has git spawns per daemon cycle (one idle poll).
 #
 # The fixture comes from `idle_bench seed` and `idle_bench cycles`
 # (src-tauri/examples/idle_bench.rs); this script never seeds one.
@@ -37,8 +54,13 @@ attach=""
 warmup=120
 window=300
 close_window=0
+count=0
+count_git=0
 record=""
 label=""
+BENCH_ID="dev.dinhanhthi.dotlore.bench"
+app_path="$PATH" # the launched app's PATH; --count-git puts its shim first
+run_app=""       # the isolated copy of --app that runs
 
 die() {
 	echo "error: $*" >&2
@@ -46,7 +68,7 @@ die() {
 }
 
 usage() {
-	sed -n '3,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	sed -n '3,/^# Developer script/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
 }
 
 need_value() {
@@ -82,6 +104,15 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--close-window)
 		close_window=1
+		shift
+		;;
+	--count)
+		count=1
+		shift
+		;;
+	--count-git)
+		count=1
+		count_git=1
 		shift
 		;;
 	--record)
@@ -124,6 +155,9 @@ if [ -n "$app" ]; then
 	[ -x "$app" ] || die "$app is not an executable"
 	[ -n "$fixture_arg" ] || die "--app needs --fixture <dir>"
 fi
+if [ "$count" -eq 1 ] && [ -z "$app" ]; then
+	die "--count and --count-git need --app (a bench-counters build)"
+fi
 if [ -n "$attach" ]; then
 	case "$attach" in
 	'' | *[!0-9]*) die "--attach expects a pid" ;;
@@ -162,6 +196,7 @@ shape="-"
 scale="-"
 devices="-"
 tracked="-"
+receive_only=0
 sample_s=40
 sample_col="40*"
 if [ -n "$fixture_arg" ]; then
@@ -192,6 +227,10 @@ if [ -n "$fixture_arg" ]; then
 		echo "error: devices must be 2 (fixture.json $devices, cycles.json $c_devices); re-seed" >&2
 		seed_hint
 		exit 1
+	fi
+	if [ "$(json_get "$fixture/fixture.json" receive_only || true)" = true ]; then
+		receive_only=1
+		shape="$shape-ro"
 	fi
 	period="$(daemon_period "$fixture")"
 	if [ -n "$period" ]; then
@@ -260,17 +299,69 @@ cleanup() {
 		wait_gone "$pid" 10 || kill -KILL "$pid" 2>/dev/null || true
 	done
 	[ -z "$launched" ] || settle_children
+	[ -z "$fixture" ] || rm -rf "$fixture/bench-app"
+	# CFFIXED_USER_HOME moves WebKit data and caches into the fixture, but
+	# cfprefsd still writes the bench id's (empty) defaults to the real home.
+	if [ -n "$run_app" ]; then
+		defaults delete "$BENCH_ID" >/dev/null 2>&1 || true
+		rm -f "$HOME/Library/Preferences/$BENCH_ID.plist"
+	fi
+	[ "$count_git" -eq 0 ] || rm -rf "${TMPDIR:-/tmp}"/dotlore-bench/gitcount
 	rm -rf "$tmp"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# The copy of --app that runs: its .app (or a bare binary wrapped in one)
+# under <fixture>/bench-app with the bench bundle id, ad-hoc signed. An
+# installed Dotlore keeps its own WebKit data, caches and defaults, which are
+# keyed by bundle id. Sets run_app.
+isolate_app() {
+	local dir exe bundle="$fixture/bench-app/Dotlore.app"
+	dir="$(cd -P "$(dirname "$app")" && pwd -P)"
+	exe="$(basename "$app")"
+	rm -rf "$fixture/bench-app"
+	mkdir -p "$fixture/bench-app"
+	case "$dir" in
+	*.app/Contents/MacOS)
+		ditto "${dir%/Contents/MacOS}" "$bundle"
+		;;
+	*)
+		mkdir -p "$bundle/Contents/MacOS"
+		cp "$app" "$bundle/Contents/MacOS/$exe"
+		cat >"$bundle/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Dotlore</string>
+	<key>CFBundleExecutable</key>
+	<string>$exe</string>
+	<key>CFBundleIdentifier</key>
+	<string>$BENCH_ID</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+</dict>
+</plist>
+EOF
+		;;
+	esac
+	plutil -replace CFBundleIdentifier -string "$BENCH_ID" "$bundle/Contents/Info.plist"
+	codesign --force --deep --sign - "$bundle" >/dev/null 2>&1 || die "ad-hoc signing $bundle failed"
+	run_app="$bundle/Contents/MacOS/$exe"
+	echo "app: $run_app ($BENCH_ID)" >&2
+}
+
 # Launch the app under /usr/bin/time; sets app_pid and time_pid.
 launch() {
 	local name="$1" i=0
-	DOTLORE_HOME="$fixture/home" HOME="$fixture/user" \
-		/usr/bin/time -l -o "$tmp/time-$name.txt" "$app" >"$tmp/app-$name.log" 2>&1 &
+	DOTLORE_HOME="$fixture/home" HOME="$fixture/user" CFFIXED_USER_HOME="$fixture/user" \
+		PATH="$app_path" \
+		/usr/bin/time -l -o "$tmp/time-$name.txt" "$run_app" >"$tmp/app-$name.log" 2>&1 &
 	time_pid=$!
 	time_pids="$time_pids $time_pid"
 	app_pid=""
@@ -372,6 +463,152 @@ close_main_window() {
 	return 1
 }
 
+# Append a row to --record: under the file's last table when that table has
+# the same header, else under a new one.
+record_row() {
+	local header="$1" sep="$2" row="$3" last last_header
+	[ -n "$record" ] || return 0
+	last="$(grep -v '^[[:space:]]*$' "$record" 2>/dev/null | tail -n 1 || true)"
+	last_header="$(grep '^| label |' "$record" 2>/dev/null | tail -n 1 || true)"
+	case "$last" in
+	\|*)
+		if [ "$last_header" = "$header" ]; then
+			echo "$row" >>"$record"
+		else
+			printf '\n%s\n%s\n%s\n' "$header" "$sep" "$row" >>"$record"
+		fi
+		;;
+	*) printf '\n%s\n%s\n%s\n' "$header" "$sep" "$row" >>"$record" ;;
+	esac
+	echo "recorded in $record" >&2
+}
+
+# Device 1's id in an idle_bench fixture; a receive-only fixture must never
+# get a bundle of it.
+DEV1_ID="11111111111111111111111111111111"
+
+own_bundles() {
+	find "$fixture/provider" -path "*/devices/$DEV1_ID/*.bundle*" 2>/dev/null | wc -l | tr -d ' '
+}
+
+check_receive_only() {
+	[ "$receive_only" -eq 1 ] || return 0
+	local n
+	n="$(own_bundles)"
+	[ "$n" -eq 0 ] || die "device 1 published $n bundle(s): the fixture is no longer receive-only; re-seed it"
+}
+
+# --- count run ---------------------------------------------------------------
+
+git_log=""
+
+# The --count-git shim; sets git_log and app_path. The engine's git child
+# environment holds only PATH, so the paths are baked in.
+install_git_shim() {
+	local dir real
+	dir="${TMPDIR:-/tmp}"
+	dir="${dir%/}/dotlore-bench/gitcount"
+	real="$(git --exec-path)/git"
+	[ -x "$real" ] || die "no git at $real"
+	case "$dir$real" in
+	*"'"*) die "a quote in $dir or $real" ;;
+	esac
+	mkdir -p "$dir"
+	git_log="$dir/git.log"
+	: >"$git_log"
+	cat >"$dir/git" <<EOF
+#!/bin/sh
+# bench-idle.sh --count-git: answer --exec-path with this directory, log
+# every other call, run the real git.
+if [ "\$#" -eq 1 ] && [ "\$1" = --exec-path ]; then
+	echo '$dir'
+	exit 0
+fi
+printf 'spawn %s\n' "\$*" >>'$git_log'
+exec '$real' "\$@"
+EOF
+	chmod +x "$dir/git"
+	app_path="$dir:$PATH"
+	echo "git shim: $dir/git -> $real" >&2
+}
+
+# cycle ends, status emits, encryption_status calls, git spawns,
+# own_data_lost and has_bundles calls so far.
+counts() {
+	local g=0
+	[ -z "$git_log" ] || g="$(grep -c '^spawn ' "$git_log" || true)"
+	awk -v g="$g" '
+		/^dotlore-bench: cycle end$/ { c++ }
+		/^dotlore-bench: status emit/ { e++ }
+		/^dotlore-bench: encryption_status$/ { s++ }
+		/^dotlore-bench: own_data_lost / { o++ }
+		/^dotlore-bench: has_bundles / { h++ }
+		END { printf "%d %d %d %d %d %d\n", c, e, s, g, o, h }' "$tmp/app-$1.log"
+}
+
+cycle_ends() {
+	grep -c '^dotlore-bench: cycle end$' "$tmp/app-$1.log" || true
+}
+
+# Wait for a daemon cycle to end after this call; the next one starts a
+# poll (30 s) later, so a snapshot taken now falls between two cycles.
+next_cycle_end() {
+	local name="$1" seen until
+	seen="$(cycle_ends "$name")"
+	until=$(($(date +%s) + 3 * sample_s + 60))
+	while [ "$(date +%s)" -lt "$until" ]; do
+		alive "$app_pid" || early_exit "$name"
+		[ "$(cycle_ends "$name")" -le "$seen" ] || return 0
+		sleep 0.2
+	done
+	die "run $name: no daemon cycle ended in time (is --app a bench-counters build?)"
+}
+
+count_run() {
+	local c0 e0 s0 g0 o0 h0 t0 c1 e1 s1 g1 o1 h1 t1 state=open figures
+	[ "$count_git" -eq 0 ] || install_git_shim
+	load="$(load_avg)"
+	echo "count run: warm-up ${warmup}s, window ${window}s, load average $load" >&2
+	launch C
+	hold C "$warmup"
+	if [ "$close_window" -eq 1 ]; then
+		if close_main_window "$app_pid"; then
+			state=closed
+		else
+			state=N/A
+		fi
+	fi
+	next_cycle_end C
+	t0=$(date +%s)
+	read -r c0 e0 s0 g0 o0 h0 <<<"$(counts C)"
+	hold C "$window"
+	next_cycle_end C
+	t1=$(date +%s)
+	read -r c1 e1 s1 g1 o1 h1 <<<"$(counts C)"
+	finish C
+	settle_children
+	check_receive_only
+	if [ "$state" = open ] && [ "$s1" -eq 0 ]; then
+		echo "warning: no encryption_status call at all with the window open: did the frontend load?" >&2
+	fi
+	figures="$(awk -v c="$((c1 - c0))" -v e="$((e1 - e0))" -v s="$((s1 - s0))" -v g="$((g1 - g0))" \
+		-v o="$((o1 - o0))" -v h="$((h1 - h0))" -v t="$((t1 - t0))" -v git="$count_git" 'BEGIN {
+		gp = git && c > 0 ? sprintf("%.1f", g / c) : "n/a"
+		ep = c > 0 ? sprintf("%.2f", e / c) : "n/a"
+		sm = t > 0 ? sprintf("%.2f", s * 60 / t) : "n/a"
+		op = c > 0 ? sprintf("%.2f", o / c) : "n/a"
+		hp = c > 0 ? sprintf("%.2f", h / c) : "n/a"
+		printf "%d | %d | %s | %s | %d | %s | %d | %s | %d | %s | %d | %s\n", t, c, git ? g : "n/a", gp, e, ep, s, sm, o, op, h, hp
+	}')"
+	echo "count: cycles $c0..$c1, status emits $e0..$e1, encryption_status $s0..$s1, git $g0..$g1, own_data_lost $o0..$o1, has_bundles $h0..$h1" >&2
+	local header="| label | shape | scale | devices | tracked | window | load | count s | cycles | git spawns | git/poll | status emits | emits/cycle | encryption_status | enc/min | own_data_lost | odl/cycle | has_bundles | hb/cycle |"
+	local sep="|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+	local row="| ${label:--} | $shape | $scale | $devices | $tracked | $state | $load | $figures |"
+	echo "$header" >&2
+	echo "$row"
+	record_row "$header" "$sep" "$row"
+}
+
 # --- runs ------------------------------------------------------------------
 
 if [ -n "$app" ]; then
@@ -381,6 +618,11 @@ if [ -n "$app" ]; then
 	fi
 	if [ -n "$(fixture_procs)" ]; then
 		die "processes still use $fixture/home:" $(fixture_procs)
+	fi
+	isolate_app
+	if [ "$count" -eq 1 ]; then
+		count_run
+		exit 0
 	fi
 
 	echo "run A: warm-up ${warmup}s" >&2
@@ -447,6 +689,7 @@ if [ -n "$app" ]; then
 	finish B
 	real_b="$real" self_b="$self" children_b="$children"
 	settle_children
+	check_receive_only
 	errors="$(grep -c '^dotlore:' "$tmp/app-B.log" || true)"
 	if [ "$errors" -gt 0 ]; then
 		echo "warning: run B logged $errors dotlore: line(s); the row may be invalid:" >&2
@@ -553,11 +796,4 @@ row="| ${label:--} | $shape | $scale | $devices | $tracked | $window_state | $lo
 
 echo "$header" >&2
 echo "$row"
-if [ -n "$record" ]; then
-	last="$(grep -v '^[[:space:]]*$' "$record" 2>/dev/null | tail -n 1 || true)"
-	case "$last" in
-	\|*) echo "$row" >>"$record" ;;
-	*) printf '\n%s\n%s\n%s\n' "$header" "$sep" "$row" >>"$record" ;;
-	esac
-	echo "recorded in $record" >&2
-fi
+record_row "$header" "$sep" "$row"

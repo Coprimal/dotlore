@@ -32,6 +32,47 @@ pub struct StatusPayload {
     pub notices: Vec<String>,
 }
 
+/// The last `dotlore://status` payload sent, serialized, so an idle cycle
+/// that changed nothing sends nothing. A status sent around it must be
+/// followed by [`StatusGate::forget`], or the next unchanged payload would
+/// not replace it.
+#[derive(Default)]
+pub struct StatusGate(Mutex<Option<String>>);
+
+impl StatusGate {
+    /// Whether `payload` differs from the last one admitted; it becomes the
+    /// last one if so. A payload that cannot be serialized always goes out.
+    fn admit(&self, payload: &StatusPayload) -> bool {
+        let Ok(json) = serde_json::to_string(payload) else {
+            return true;
+        };
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.as_deref() == Some(json.as_str()) {
+            return false;
+        }
+        *last = Some(json);
+        true
+    }
+
+    /// Emit `payload` unless it equals the last one sent; whether it went.
+    /// The guard is not held across the emit: the tray's listener rebuilds
+    /// its menu, which may wait on the main thread.
+    pub fn emit(&self, app: &AppHandle, payload: StatusPayload) -> bool {
+        if !self.admit(&payload) {
+            return false;
+        }
+        let _ = app.emit("dotlore://status", payload);
+        true
+    }
+
+    /// Send the next payload whatever it is: a listener starts from nothing
+    /// (a new page lists every root as `Checking`), or a status was sent
+    /// around the gate.
+    pub fn forget(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// One tracked root, ready to draw.
 #[derive(Serialize, Clone, Debug)]
 pub struct RootRow {
@@ -101,6 +142,17 @@ pub struct SessionPayload {
     pub encryption_on: bool,
     pub unlocked: bool,
     pub notice: Option<String>,
+}
+
+/// A view the tray's status rows ask the window for, carried by
+/// `dotlore://open-view` and taken once by a page the tray built.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum OpenView {
+    /// The first conflict of this root.
+    Conflict { slug: String },
+    /// The Errors view.
+    Errors,
 }
 
 /// How often the session checks its idle lock and the shared handle.
@@ -299,11 +351,16 @@ pub struct AppState {
     /// The tray's "Unlock…" row built the window; its page opens the
     /// unlock dialog on mount (same reason as `open_settings`).
     pub open_unlock: AtomicBool,
+    /// A tray status row ("N conflicts…", "Sync stopped in N projects…")
+    /// built the window; its page opens this view on mount (same reason).
+    pub open_view: Mutex<Option<OpenView>>,
     /// Published files the provider confirmed uploaded, keyed by path, inode
     /// and length. Bundles are immutable, so a confirmed key stays true; a
     /// re-created file has a new inode and is asked again. In an `Arc` so a
     /// clone moves into `cloud_upload`'s blocking task.
     pub uploaded: Arc<Mutex<HashSet<(PathBuf, u64, u64)>>>,
+    /// The last status payload sent, shared with the daemon's callbacks.
+    pub status_gate: Arc<StatusGate>,
     /// The unlocked identity, shared with the engine.
     pub session: Arc<Session>,
 }
@@ -324,7 +381,9 @@ impl AppState {
             snapshots: Mutex::new(HashMap::new()),
             open_settings: AtomicBool::new(false),
             open_unlock: AtomicBool::new(false),
+            open_view: Mutex::new(None),
             uploaded: Arc::new(Mutex::new(HashSet::new())),
+            status_gate: Arc::new(StatusGate::default()),
         }
     }
 
@@ -339,7 +398,7 @@ impl AppState {
         let cfg = match load_cfg(&self.home) {
             Ok(cfg) => cfg,
             Err(e) => {
-                emit_error(app, e);
+                emit_error(app, &self.status_gate, e);
                 return;
             }
         };
@@ -363,7 +422,7 @@ impl AppState {
                 Arc::new(Mutex::new(engine))
             }
             Err(e) => {
-                emit_error(app, format!("{e:#}"));
+                emit_error(app, &self.status_gate, format!("{e:#}"));
                 return;
             }
         };
@@ -376,28 +435,43 @@ impl AppState {
         let root_handle = app.clone();
         let root_engine = engine.clone();
         let session = self.session.clone();
+        let gate = self.status_gate.clone();
+        let root_gate = self.status_gate.clone();
         std::thread::spawn(move || {
             daemon::run(
                 daemon_engine.clone(),
                 daemon_tx,
                 rx,
                 move |status| {
-                    let _ = handle.emit("dotlore://status", payload_from(&daemon_engine, status));
+                    // An unchanged payload is not sent again; the cycle
+                    // event still marks the end of the cycle.
+                    if gate.emit(&handle, payload_from(&daemon_engine, status)) {
+                        #[cfg(feature = "bench-counters")]
+                        eprintln!("dotlore-bench: status emit");
+                    }
                     // A pass may have dropped the identity (the joined
                     // epoch changed) or installed one (encryption enabled).
                     session.sync(&handle);
                 },
                 move |running| {
+                    #[cfg(feature = "bench-counters")]
+                    eprintln!(
+                        "dotlore-bench: cycle {}",
+                        if running { "start" } else { "end" }
+                    );
                     let _ = cycle_handle.emit("dotlore://cycle", running);
                 },
                 // First cycle only: a partial payload. The UI overlays
                 // statuses by slug, so the roots not reached yet keep
                 // `Checking`.
                 move |so_far| {
-                    let _ = root_handle.emit(
-                        "dotlore://status",
+                    if root_gate.emit(
+                        &root_handle,
                         payload_from(&root_engine, Ok(so_far.to_vec())),
-                    );
+                    ) {
+                        #[cfg(feature = "bench-counters")]
+                        eprintln!("dotlore-bench: status emit (root)");
+                    }
                 },
             );
         });
@@ -578,7 +652,7 @@ fn notice_lines(lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn emit_error(app: &AppHandle, error: impl Into<String>) {
+fn emit_error(app: &AppHandle, gate: &StatusGate, error: impl Into<String>) {
     let _ = app.emit(
         "dotlore://status",
         StatusPayload {
@@ -587,6 +661,7 @@ fn emit_error(app: &AppHandle, error: impl Into<String>) {
             notices: app_notices(),
         },
     );
+    gate.forget();
 }
 
 #[cfg(test)]
@@ -601,6 +676,7 @@ mod tests {
             live_blob: "0".into(),
             live_executable: None,
             live_bytes: b"x".to_vec(),
+            live_too_large: None,
             root: None,
             siblings: vec![],
         }
@@ -692,6 +768,42 @@ mod tests {
         let capped = &notices[1];
         assert!(capped.chars().count() <= NOTICE_MAX + 1, "{}", capped.len());
         assert!(capped.ends_with('…'), "{capped}");
+    }
+
+    #[test]
+    fn status_gate_sends_an_unchanged_payload_once() {
+        let payload = |status: RootStatus| StatusPayload {
+            roots: vec![RootRow {
+                rev: Some("r1".into()),
+                ..RootRow::from_cycle(&Config::default(), Path::new("/"), "a".into(), status)
+            }],
+            error: None,
+            notices: Vec::new(),
+        };
+        let gate = StatusGate::default();
+        assert!(
+            gate.admit(&payload(RootStatus::Synced)),
+            "the first payload goes out"
+        );
+        assert!(
+            !gate.admit(&payload(RootStatus::Synced)),
+            "an identical payload is skipped"
+        );
+        assert!(
+            gate.admit(&payload(RootStatus::Pending)),
+            "a changed payload goes out"
+        );
+        let mut held = payload(RootStatus::Pending);
+        held.roots[0].held = 1;
+        assert!(
+            gate.admit(&held),
+            "a changed held count goes out (the tray's held row reads it)"
+        );
+        gate.forget();
+        assert!(
+            gate.admit(&payload(RootStatus::Pending)),
+            "after forget, the same payload goes out again"
+        );
     }
 
     #[test]

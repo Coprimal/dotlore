@@ -21,7 +21,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -60,6 +60,10 @@ const ALREADY_DECIDED: &str =
 
 /// The ChaCha20-Poly1305 tag at the end of every envelope.
 pub(crate) const POLY1305_TAG_LEN: usize = 16;
+
+/// Files larger than this are not loaded into the webview. A conflict side
+/// over it is held by its size only and resolves as binary.
+pub const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The `_keys/` sequence number of an epoch's first wrap.
 const FIRST_WRAP_SEQ: u64 = 1;
@@ -103,6 +107,9 @@ pub struct SiblingView {
     pub path: PathBuf,
     pub blob: String,
     pub bytes: Vec<u8>,
+    /// `Some(size)` when the side is over [`MAX_PREVIEW_BYTES`]: `bytes` is
+    /// then empty, and the side resolves from `blob`, as binary.
+    pub too_large: Option<u64>,
     pub loser_id8: String,
     pub loser_name: String,
 }
@@ -120,6 +127,8 @@ pub struct ResolutionSnapshot {
     pub live_blob: String,
     pub live_executable: Option<bool>,
     pub live_bytes: Vec<u8>,
+    /// As [`SiblingView::too_large`], for the live side.
+    pub live_too_large: Option<u64>,
     /// What the real root holds, or `None` when the file is absent there.
     pub root: Option<FileState>,
     pub siblings: Vec<SiblingView>,
@@ -164,6 +173,143 @@ pub enum FileSync {
     Held,
 }
 
+/// File count and byte total of [`Engine::tracked_files`]'s list, without
+/// building it. Mirrors `TrackedStats` in `src/lib/roots.ts`.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TrackedStats {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// What [`Engine::tracked_plan`] read under the home lock. Running it walks
+/// the live root and reads the staging index without the engine.
+pub struct TrackedPlan {
+    live_path: PathBuf,
+    git: Git,
+    entries: project::EntryList,
+    ignore: String,
+    guard: Option<mirror::ReincludeGuard>,
+    limits: Limits,
+    held: BTreeMap<PathBuf, repo::HeldEntry>,
+    matcher: Arc<SensitiveMatcher>,
+}
+
+impl TrackedPlan {
+    /// Root-relative files, sorted by `rel` (see [`Engine::tracked_files`]).
+    pub fn files(&self) -> Result<Vec<TrackedFile>> {
+        let (live, staged) = self.walk()?;
+        let mut by_rel = BTreeMap::new();
+        for (rel, bytes, too_large) in live {
+            let state = if too_large {
+                FileSync::TooLarge
+            } else {
+                FileSync::Synced
+            };
+            by_rel.insert(
+                rel.clone(),
+                TrackedFile {
+                    sensitivity: self.matcher.classify(Path::new(&rel)),
+                    rel,
+                    bytes,
+                    state,
+                },
+            );
+        }
+        for rel in staged {
+            by_rel.entry(rel.clone()).or_insert(TrackedFile {
+                sensitivity: self.matcher.classify(Path::new(&rel)),
+                rel,
+                bytes: 0,
+                state: FileSync::Pending,
+            });
+        }
+        for (rel, e) in &self.held {
+            let Some(file) = rel
+                .to_str()
+                .and_then(|_| by_rel.get_mut(&crate::portable::git_rel(rel)))
+            else {
+                continue;
+            };
+            if !e.superseded && file.state != FileSync::TooLarge {
+                file.state = FileSync::Held;
+            }
+        }
+        Ok(by_rel.into_values().collect())
+    }
+
+    /// Count and byte total of [`TrackedPlan::files`]: a staged path with no
+    /// live file counts with 0 bytes, as it lists `Pending` there.
+    pub fn stats(&self) -> Result<TrackedStats> {
+        let (live, staged) = self.walk()?;
+        let bytes = live.iter().map(|(_, bytes, _)| bytes).sum();
+        let live: BTreeSet<String> = live.into_iter().map(|(rel, _, _)| rel).collect();
+        let pending = staged.iter().filter(|rel| !live.contains(*rel)).count();
+        Ok(TrackedStats {
+            files: live.len() + pending,
+            bytes,
+        })
+    }
+
+    /// Live include-list files as (`rel`, bytes, too large), from the same
+    /// walk as `mirror::walk` (none when the root is missing), and the staged
+    /// include-list paths. Both leave out internals.
+    fn walk(&self) -> Result<(Vec<(String, u64, bool)>, Vec<String>)> {
+        #[cfg(not(windows))]
+        let staged: Vec<String> = self
+            .git
+            .ok(&["ls-files", "-z"])?
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        // Windows: a name this computer cannot hold (the set `cannot_exist`
+        // reports: case collisions and non-UTF-8 names included, so judged
+        // on git's raw bytes) is a notice line, never a file left `Pending`.
+        #[cfg(windows)]
+        let staged: Vec<String> = {
+            let out = self.git.run(&["ls-files", "-z"])?;
+            if !out.status.success() {
+                bail!(
+                    "git ls-files failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let raw: Vec<&[u8]> = out
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|n| !n.is_empty())
+                .collect();
+            let unheld = crate::portable::Excluded::of(raw.iter().copied());
+            raw.into_iter()
+                .filter(|n| unheld.issue(n).is_none())
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .collect()
+        };
+        let staged: Vec<String> = staged
+            .into_iter()
+            .filter(|s| !is_internal(s))
+            .filter(|s| crate::portable::rel_path(s).is_ok_and(|p| self.entries.contains_rel(&p)))
+            .collect();
+        let mut live = Vec::new();
+        if root_present(&self.live_path) {
+            for (rel, bytes, too_large) in mirror::list_live(
+                &self.live_path,
+                &self.entries,
+                &self.ignore,
+                self.limits,
+                self.guard.as_ref(),
+            )? {
+                let rel = crate::portable::git_rel(&rel);
+                if !is_internal(&rel) {
+                    live.push((rel, bytes, too_large));
+                }
+            }
+        }
+        Ok((live, staged))
+    }
+}
+
 /// What [`Engine::add_root`] seeded, plus files the first mirror skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddRootReport {
@@ -194,7 +340,7 @@ pub struct AddSeed {
     /// The codec parts, so the seed seals before its first commit: the
     /// joined epoch's recipient, the user's sensitive patterns, the identity.
     recipient: Option<Recipient>,
-    sensitive: SensitiveMatcher,
+    sensitive: Arc<SensitiveMatcher>,
     identity: IdentityHandle,
     /// A wipe's re-add or a rejoin's seed: the root's own lists, seeded in
     /// place of `patterns`.
@@ -368,6 +514,59 @@ pub struct EncryptionInfo {
     pub outdated_devices: Vec<String>,
     /// The re-key / downgrade notice, until dismissed (`Config`).
     pub notice: Option<String>,
+    /// A newer epoch this Mac waits to approve before it rejoins.
+    pub pending_change: Option<PendingChange>,
+    /// Who the waiting epoch claims made it, and when; set only with
+    /// `pending_change`. Untrusted cloud input: shown as a claim, never
+    /// used to decide trust.
+    pub pending_from: Option<PendingFrom>,
+}
+
+/// The waiting epoch's own claim about where it comes from (R1): the
+/// device name its `created_by` resolves to (`None` when no device of that
+/// id is known) and its `created_at` (`None` when unset). Never trusted.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PendingFrom {
+    pub name: Option<String>,
+    pub created_at: Option<u64>,
+    /// `created_by` is this Mac's own id, which never waits for its own
+    /// change: display only, so the UI can call the claim false.
+    #[serde(rename = "claimsThisMac")]
+    pub claims_this_mac: bool,
+}
+
+/// What a pending rejoin would change against this Mac's trusted recipient
+/// for the cloud folder: it waits for [`Engine::approve_rekey`] or
+/// [`Engine::confirm_downgrade`] and syncs nothing meanwhile.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PendingChange {
+    /// The newer epoch is sealed to a key this Mac does not trust.
+    Rekey,
+    /// The newer epoch is plain while this Mac trusts a key.
+    Downgrade,
+}
+
+impl PendingChange {
+    /// The epoch error every root reports while the change waits.
+    fn message(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        const REKEY: &str = "Another Mac changed the encryption password. \
+                             Enter the new password on this Mac to keep syncing.";
+        #[cfg(not(target_os = "macos"))]
+        const REKEY: &str = "Another PC changed the encryption password. \
+                             Enter the new password on this PC to keep syncing.";
+        #[cfg(target_os = "macos")]
+        const DOWNGRADE: &str = "Another Mac turned encryption off. \
+                                 Confirm on this Mac to keep syncing without encryption.";
+        #[cfg(not(target_os = "macos"))]
+        const DOWNGRADE: &str = "Another PC turned encryption off. \
+                                 Confirm on this PC to keep syncing without encryption.";
+        match self {
+            PendingChange::Rekey => REKEY,
+            PendingChange::Downgrade => DOWNGRADE,
+        }
+    }
 }
 
 /// Preview of a path the user may add. `bytes` excludes ignored, unsafe,
@@ -731,6 +930,116 @@ pub struct Engine {
     /// `(top provider key, joined epoch id)` the `cloud` field was last set
     /// for, so [`Engine::set_cloud_root`] sees a change.
     cloud_scope: Option<(String, Option<String>)>,
+    /// Per-slug memo of [`Engine::own_data_gone`]. In memory only; a `Mutex`
+    /// because the cycle holds `&self`.
+    own_data: Mutex<std::collections::HashMap<String, OwnDataMemo>>,
+    /// The last [`Engine::sensitive_matcher`], keyed by the configured
+    /// pattern list it was built from. A `Mutex` because the cycle holds
+    /// `&self`.
+    matcher: Mutex<Option<(Option<Vec<String>>, Arc<SensitiveMatcher>)>>,
+    /// Per slug, the inputs under which [`Engine::migrate_root`] last
+    /// refused every builtin addition it checked. In memory only.
+    refused: std::collections::HashMap<String, RefusedKey>,
+    /// [`Engine::pending_from`]'s name lookup for another Mac's id, keyed by
+    /// the waiting epoch id, with when it was looked up. In memory only.
+    pending_from_names: Option<(String, Option<String>, std::time::Instant)>,
+}
+
+/// How long [`Engine::pending_from`] keeps an unresolved name before it scans
+/// the waiting epoch's device folders again.
+const PENDING_NAME_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What a [`Engine::migrate_root`] refusal was decided from: the candidate
+/// lines, the stat of each one's live path (an entry added to or removed
+/// from the folder moves it), the ignore text, the limits and the sensitive
+/// list, plus the staging fingerprint, so any staging change checks again.
+/// A change deeper in a refused folder alone is seen only then (or after a
+/// restart). Read before the checks run, so a change during them moves the
+/// next key.
+#[derive(PartialEq, Eq)]
+struct RefusedKey {
+    staging: repo::Fingerprint,
+    patterns: Vec<String>,
+    live: Vec<Option<DirStat>>,
+    ignore: String,
+    limits: (u64, u64),
+    sensitive: Option<Vec<String>>,
+}
+
+/// What [`Engine::own_data_gone`] found for one slug, each part filled when
+/// first needed.
+#[derive(Default)]
+struct OwnDataMemo {
+    /// This device's bundle directory, its [`DirStat`] (`None`: absent) and
+    /// what `has_bundles` answered for it.
+    own: Option<(PathBuf, Option<DirStat>, bool)>,
+    /// What `published` and `lost` are valid for.
+    key: Option<OwnDataKey>,
+    /// [`Repo::published_to`].
+    published: Option<bool>,
+    /// [`Repo::own_data_lost`].
+    lost: Option<bool>,
+}
+
+/// A directory as `has_bundles` reads it (symlinks followed). Adding,
+/// removing or renaming an entry moves its mtime and ctime; a directory
+/// made again moves them too.
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct DirStat {
+    dev: u64,
+    ino: u128,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+/// The [`DirStat`] of `dir`, `None` when it does not exist. Any other
+/// failure is an error, so the caller reads the directory instead.
+#[cfg(unix)]
+fn dir_stat(dir: &Path) -> std::io::Result<Option<DirStat>> {
+    use std::os::unix::fs::MetadataExt;
+    let m = match fs::metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+    Ok(Some(DirStat {
+        dev: m.dev(),
+        ino: u128::from(m.ino()),
+        mtime_ns: ns(m.mtime(), m.mtime_nsec()),
+        ctime_ns: ns(m.ctime(), m.ctime_nsec()),
+    }))
+}
+
+/// Windows: read from the handle of `dir` itself ([`crate::nofollow::path_stat`]).
+/// A link, a cloud placeholder or a volume without change times is an
+/// error, so the caller reads the directory instead.
+#[cfg(windows)]
+fn dir_stat(dir: &Path) -> std::io::Result<Option<DirStat>> {
+    let s = match crate::nofollow::path_stat(dir) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(DirStat {
+        dev: s.volume,
+        ino: s.id,
+        mtime_ns: s.mtime_ns,
+        ctime_ns: s.ctime_ns,
+    }))
+}
+
+/// What the published / `sent` fallback reads, from stats and directory
+/// entries alone: the cloud folder, the staging repo's
+/// [`repo::own_data_print`] (delivery state, `main`, `sent`) and the slug's
+/// sorted bundle names of every device (`cloud_carries` asks about peers
+/// too). Read before the check runs, so a change during it moves the next
+/// key.
+#[derive(PartialEq, Eq)]
+struct OwnDataKey {
+    base: PathBuf,
+    staging: repo::Fingerprint,
+    bundles: Vec<cloud::ListedBundle>,
 }
 
 impl Engine {
@@ -768,6 +1077,10 @@ impl Engine {
             held_bundles: Mutex::new(std::collections::HashMap::new()),
             settings_merged: false,
             cloud_scope: None,
+            own_data: Mutex::new(std::collections::HashMap::new()),
+            matcher: Mutex::new(None),
+            refused: std::collections::HashMap::new(),
+            pending_from_names: None,
         };
         e.set_cloud_root()?;
         Ok(e)
@@ -795,6 +1108,124 @@ impl Engine {
     /// See [`unlock_identity`].
     pub fn unlock(&self, password: &str) -> Result<()> {
         unlock_identity(&self.home, &self.identity, password)
+    }
+
+    /// Approve the pending re-key (R1) with the new epoch's `password`:
+    /// open the newest key wrap in that epoch's own `_keys/`, then trust its
+    /// recipient, run the rejoin and install the key as an unlock does. A
+    /// wrong password changes nothing.
+    pub fn approve_rekey(&mut self, password: &str) -> Result<()> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let (top, key, target) = self.waiting_change(PendingChange::Rekey)?;
+        let wrap = pending_wrap(&top, &target)?;
+        let identity = wrap.open(password)?;
+        let previous = self
+            .cfg
+            .trusted_recipients
+            .insert(key.clone(), wrap.recipient.to_hex());
+        self.restart_rejoin_grace(&key);
+        self.save(&g)?;
+        if let Err(e) = self.rejoin_locked(&g, &top, &key) {
+            // Not joined: no trust in the new key may outlive the failure.
+            // Read the config back first, so the rollback keeps whatever the
+            // failed rejoin saved.
+            let rollback = Config::load(&self.home).and_then(|cfg| {
+                self.cfg = cfg;
+                if self.cfg.joined_epoch.get(&key) == Some(&target) {
+                    return Ok(());
+                }
+                match previous {
+                    Some(r) => self.cfg.trusted_recipients.insert(key.clone(), r),
+                    None => self.cfg.trusted_recipients.remove(&key),
+                };
+                self.save(&g)
+            });
+            if let Err(undo) = rollback {
+                bail!("{e:#} and could not restore the previous trusted key: {undo:#}");
+            }
+            return Err(e);
+        }
+        self.reload(&g)?;
+        if self.cfg.joined_epoch.get(&key) == Some(&target) {
+            *self
+                .identity
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = Some(identity);
+            let id = target.id.as_str();
+            if let Err(e) = config::save_cached_wrap(&self.home, id, &wrap.to_cached(), Some(id)) {
+                eprintln!("dotlore: caching the key wrap: {e:#}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Confirm the pending downgrade (R1): forget the trusted recipient of
+    /// this cloud folder and run the rejoin into the plain epoch.
+    pub fn confirm_downgrade(&mut self) -> Result<()> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let (top, key, _) = self.waiting_change(PendingChange::Downgrade)?;
+        self.cfg.trusted_recipients.remove(&key);
+        self.restart_rejoin_grace(&key);
+        self.save(&g)?;
+        // No reload before the join: it would seed the trust back from the
+        // still-joined (or carried) encrypted epoch.
+        self.rejoin_locked(&g, &top, &key)?;
+        self.reload(&g)
+    }
+
+    /// An approval may come long after the pending epoch was first read:
+    /// the rejoin's download grace starts at the approval, so the manifests
+    /// and bundles it waits for (never asked for while it was held) get it.
+    fn restart_rejoin_grace(&mut self, key: &str) {
+        if let Some(p) = self.cfg.rejoin_pending.get_mut(key) {
+            p.first_read_at = unix_now();
+        }
+    }
+
+    /// The cloud top, its key and the pending epoch when `want` is the only
+    /// thing that holds the rejoin back (after a reload).
+    fn waiting_change(&self, want: PendingChange) -> Result<(CloudTop, String, EpochRef)> {
+        let (_, top) = self.provider_top()?;
+        let key = top_key(&top.base);
+        let waiting = self.pending_change(&key) == Some(want)
+            && self.epoch_error.as_deref() == Some(want.message());
+        let target = match self.cfg.rejoin_pending.get(&key) {
+            Some(p) if waiting => p.epoch.clone(),
+            _ => match want {
+                PendingChange::Rekey => bail!("no new encryption password is waiting"),
+                PendingChange::Downgrade => bail!("no encryption downgrade is waiting"),
+            },
+        };
+        if !self.pending_adds.is_empty() {
+            bail!("an add is in progress");
+        }
+        if !matches!(top.read_epoch(&target.id), EpochRead::Present(_)) {
+            bail!("the new epoch is still downloading; try again shortly");
+        }
+        Ok((top, key, target))
+    }
+
+    /// What the pending rejoin of `key` would change against this Mac's
+    /// trusted recipient there (R1), from `cfg` alone. `None` with no
+    /// trusted recipient (never encrypted here), once the rejoin joined its
+    /// target, or when the target is sealed to the trusted key. A recipient
+    /// that does not parse counts as a re-key.
+    fn pending_change(&self, key: &str) -> Option<PendingChange> {
+        let p = self.cfg.rejoin_pending.get(key)?;
+        let trusted = self.cfg.trusted_recipients.get(key)?;
+        if self.cfg.joined_epoch.get(key) == Some(&p.epoch) {
+            return None;
+        }
+        if p.epoch.format != cloud::EPOCH_FORMAT_ENCRYPTED {
+            return Some(PendingChange::Downgrade);
+        }
+        let parse = |hex: &str| Recipient::parse(hex).ok();
+        match (p.epoch.recipient.as_deref().and_then(parse), parse(trusted)) {
+            (Some(to), Some(t)) if to == t => None,
+            _ => Some(PendingChange::Rekey),
+        }
     }
 
     /// Lock: forget the key.
@@ -1518,6 +1949,16 @@ impl Engine {
         // gate: a wipe during a grace or a pending rejoin keeps every root.
         self.cfg.rejoin_pending.remove(&key);
         self.cfg.epoch_timers.remove(&key);
+        // This Mac made the new epoch, so its recipient is trusted; a plain
+        // wipe leaves none to trust here.
+        match epoch
+            .recipient
+            .clone()
+            .filter(|_| format == cloud::EPOCH_FORMAT_ENCRYPTED)
+        {
+            Some(r) => self.cfg.trusted_recipients.insert(key.clone(), r),
+            None => self.cfg.trusted_recipients.remove(&key),
+        };
         self.cfg.joined_epoch.insert(key, EpochRef::from(&epoch));
         // Recorded with the join, never before: a wipe that failed earlier
         // decided nothing, and one that joined keeps its choice even if a
@@ -1740,9 +2181,73 @@ impl Engine {
             epoch_id: joined.map(|j| j.id),
             enabled_by,
             key_cached,
+            pending_change: self.pending_change(&key),
+            pending_from: self.pending_from(&top, &key, &devices),
         };
         drop(g);
         Ok(info)
+    }
+
+    /// Who the epoch waiting for `key` claims made it (R1), only while a
+    /// change waits. The name is this Mac's for its own id, else looked up
+    /// as notices do, in the waiting epoch's own directory (a wipe deleted
+    /// the joined one), then in `devices` (the joined cloud's). That lookup
+    /// is kept per waiting epoch id, so a poll does not rescan the epoch's
+    /// directory; it is dropped once no change waits. Every name is shown
+    /// as one clean, short line. The claim is never trusted.
+    fn pending_from(
+        &mut self,
+        top: &CloudTop,
+        key: &str,
+        devices: &[cloud::DeviceInfo],
+    ) -> Option<PendingFrom> {
+        let waiting = self
+            .pending_change(key)
+            .and_then(|_| self.cfg.rejoin_pending.get(key))
+            .map(|p| p.epoch.clone());
+        let Some(epoch) = waiting else {
+            self.pending_from_names = None;
+            return None;
+        };
+        let by = &epoch.created_by;
+        let claims_this_mac = *by == self.cfg.device_id;
+        let name = match &self.pending_from_names {
+            _ if claims_this_mac => Some(self.cfg.device_name.clone()),
+            // An unresolved name is looked up again after a minute: the other
+            // Mac's device files may reach the new epoch folder after it.
+            Some((id, name, at))
+                if *id == epoch.id && (name.is_some() || at.elapsed() < PENDING_NAME_RETRY) =>
+            {
+                name.clone()
+            }
+            _ => {
+                let name = top
+                    .epoch_dir(&epoch.id)
+                    .ok()
+                    .and_then(|dir| {
+                        Cloud::new_open(dir)
+                            .devices()
+                            .into_iter()
+                            .find(|d| d.id == *by)
+                            .map(|d| d.name)
+                    })
+                    .or_else(|| devices.iter().find(|d| d.id == *by).map(|d| d.name.clone()));
+                self.pending_from_names =
+                    Some((epoch.id.clone(), name.clone(), std::time::Instant::now()));
+                name
+            }
+        };
+        Some(PendingFrom {
+            // Cleaned to one line; a name left blank reads as unknown.
+            name: name
+                .map(|n| {
+                    let n = cloud::clean_name(&n.split_whitespace().collect::<Vec<_>>().join(" "));
+                    n.split_whitespace().collect::<Vec<_>>().join(" ")
+                })
+                .filter(|n| !n.is_empty()),
+            created_at: Some(epoch.created_at).filter(|&t| t > 0),
+            claims_this_mac,
+        })
     }
 
     /// Names of the other devices of the cloud root (`devices`, read from
@@ -1778,7 +2283,10 @@ impl Engine {
         self.reload(&g)?;
         let repo = self.repo_for(&self.root_cfg(slug)?)?;
         for oid in blobs {
-            if crypt::is_envelope(&blob_bytes(&repo.git, oid)?) {
+            // The magic is all `is_envelope` reads.
+            let cap = crypt::MAGIC.len() as u64;
+            let (head, _) = repo.git.run_capped(&["cat-file", "blob", oid], cap)?;
+            if crypt::is_envelope(&head) {
                 return Ok(true);
             }
         }
@@ -1923,102 +2431,30 @@ impl Engine {
     /// (`MirrorReport::locked`) has no incoming change waiting and no
     /// record outside that pass, so it lists as usual.
     pub fn tracked_files(&mut self, slug: &str) -> Result<Vec<TrackedFile>> {
+        self.tracked_plan(slug)?.files()
+    }
+
+    /// The inputs of [`Engine::tracked_files`], read under the home lock.
+    /// The walk and `git ls-files` run in [`TrackedPlan::files`] or
+    /// [`TrackedPlan::stats`], so a caller can release the engine mutex
+    /// first.
+    pub fn tracked_plan(&mut self, slug: &str) -> Result<TrackedPlan> {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
         let root = self.root_cfg(slug)?;
         let repo = self.repo_for(&root)?;
-        let entries = repo.project_file()?.tracked();
-        let ignore = repo.ignore_text(&self.home_dir);
-        let guard = repo.reinclude_guard()?;
-        let limits = Limits::from_config(&self.cfg);
-        #[cfg(not(windows))]
-        let staged: Vec<String> = repo
-            .git
-            .ok(&["ls-files", "-z"])?
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        // Windows: a name this computer cannot hold (the set `cannot_exist`
-        // reports: case collisions and non-UTF-8 names included, so judged
-        // on git's raw bytes) is a notice line, never a file left `Pending`.
-        #[cfg(windows)]
-        let staged: Vec<String> = {
-            let out = repo.git.run(&["ls-files", "-z"])?;
-            if !out.status.success() {
-                bail!(
-                    "git ls-files failed ({}): {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            let raw: Vec<&[u8]> = out
-                .stdout
-                .split(|b| *b == 0)
-                .filter(|n| !n.is_empty())
-                .collect();
-            let unheld = crate::portable::Excluded::of(raw.iter().copied());
-            raw.into_iter()
-                .filter(|n| unheld.issue(n).is_none())
-                .map(|n| String::from_utf8_lossy(n).into_owned())
-                .collect()
+        let plan = TrackedPlan {
+            entries: repo.project_file()?.tracked(),
+            ignore: repo.ignore_text(&self.home_dir),
+            guard: repo.reinclude_guard()?,
+            limits: Limits::from_config(&self.cfg),
+            held: repo.held()?,
+            live_path: root.path.clone(),
+            matcher: self.sensitive_matcher(),
+            git: repo.git,
         };
-        let held = repo.held()?;
-        let live_path = root.path.clone();
-        let matcher = self.sensitive_matcher();
         drop(g);
-
-        let staged: Vec<String> = staged
-            .into_iter()
-            .filter(|s| !is_internal(s))
-            .filter(|s| crate::portable::rel_path(s).is_ok_and(|p| entries.contains_rel(&p)))
-            .collect();
-
-        let mut by_rel = BTreeMap::new();
-        if root_present(&live_path) {
-            for (rel, bytes, too_large) in
-                mirror::list_live(&live_path, &entries, &ignore, limits, guard.as_ref())?
-            {
-                let rel = crate::portable::git_rel(&rel);
-                if is_internal(&rel) {
-                    continue;
-                }
-                let state = if too_large {
-                    FileSync::TooLarge
-                } else {
-                    FileSync::Synced
-                };
-                by_rel.insert(
-                    rel.clone(),
-                    TrackedFile {
-                        sensitivity: matcher.classify(Path::new(&rel)),
-                        rel,
-                        bytes,
-                        state,
-                    },
-                );
-            }
-        }
-        for rel in staged {
-            by_rel.entry(rel.clone()).or_insert(TrackedFile {
-                sensitivity: matcher.classify(Path::new(&rel)),
-                rel,
-                bytes: 0,
-                state: FileSync::Pending,
-            });
-        }
-        for (rel, e) in &held {
-            let Some(file) = rel
-                .to_str()
-                .and_then(|_| by_rel.get_mut(&crate::portable::git_rel(rel)))
-            else {
-                continue;
-            };
-            if !e.superseded && file.state != FileSync::TooLarge {
-                file.state = FileSync::Held;
-            }
-        }
-        Ok(by_rel.into_values().collect())
+        Ok(plan)
     }
 
     /// Explicit include-list keys for `slug`, including missing/empty entries.
@@ -2369,17 +2805,35 @@ impl Engine {
     /// tombstone is never re-tracked. Unlike a manual track there is no
     /// warning to confirm, so a folder holding a Secret file is skipped and
     /// left for the user to track by hand. A current root with nothing to
-    /// add runs no `git`.
+    /// add runs no `git`. A refusal is remembered under a [`RefusedKey`], so
+    /// an unchanged root is not walked again every cycle; a change deeper
+    /// than the folder's own entries (a secret removed, a file shrunk under
+    /// the limits) is seen after the next staging change.
     ///
     /// Waits while the root is missing or its first history has not arrived:
     /// writing then would fork the history its peers publish.
     fn migrate_root(&mut self, g: &HomeLock, root: &Root) -> Result<()> {
+        let staging = self.home.join("repos").join(&root.slug);
+        // A staging repo from before `Repo::init` set `core.symlinks=false`:
+        // a plain read every cycle, `git` only while the line is missing.
+        if fs::read_to_string(staging.join(".git/config")).is_ok_and(|t| !symlinks_off(&t)) {
+            let set = Repo::open(
+                &self.home,
+                &root.slug,
+                &root.path,
+                &self.cfg.device_name,
+                &self.cfg.device_id,
+            )
+            .and_then(|r| r.git.ok(&["config", "core.symlinks", "false"]));
+            if let Err(e) = set {
+                eprintln!("dotlore: {}: setting core.symlinks: {e:#}", root.slug);
+            }
+        }
         if root.initializing || !root_present(&root.path) {
             return Ok(());
         }
         let current =
             self.cfg.root_revs.get(&root.slug).copied().unwrap_or(0) >= project::BUILTIN_REV;
-        let staging = self.home.join("repos").join(&root.slug);
         let ignore_path = staging.join(project::IGNORE_FILE);
         let catalog = project::catalog_for(root, &self.home_dir);
         // Only Claude has `projects/`; other roots would only mint a commit.
@@ -2408,37 +2862,63 @@ impl Engine {
         // are all refused must not pay for a `git` call every cycle.
         let repo = self.repo_for(root)?;
         if !patterns.is_empty() {
+            // Stats before the reads and checks they key.
+            let staging_print = repo.staging_fingerprint();
+            let live = patterns
+                .iter()
+                .map(|l| dir_stat(&root.path.join(l.trim_end_matches('/'))).unwrap_or(None))
+                .collect();
             let never = new_ignore
                 .clone()
                 .unwrap_or_else(|| repo.never_ignore_text());
             let ignore = repo::join_ignore(&never, &repo.project_ignore_text());
             let limits = Limits::from_config(&self.cfg);
-            let (seeded, _) = project::seed(&root.path, &patterns, &ignore, limits)?;
-            let matcher = self.sensitive_matcher();
-            patterns.retain(|key| {
-                if !seeded.entries.contains_key(key) {
-                    return false;
-                }
-                if !key.ends_with('/') {
-                    return true;
-                }
-                let rel = Path::new(key.trim_end_matches('/'));
-                match secret_descendants(&root.path, rel, &ignore, limits, &matcher) {
-                    Ok((secrets, _)) if secrets.is_empty() => true,
-                    Ok((secrets, _)) => {
-                        eprintln!(
-                            "dotlore: {}: not tracking {key}, it holds secrets: {}",
-                            root.slug,
-                            secrets.join(", ")
-                        );
-                        false
+            let key = RefusedKey {
+                staging: staging_print,
+                patterns: patterns.clone(),
+                live,
+                ignore: ignore.clone(),
+                limits: (limits.max_file_bytes, limits.max_seed_folder_bytes),
+                sensitive: self.cfg.sensitive_patterns.clone(),
+            };
+            if self.refused.get(&root.slug) == Some(&key) {
+                patterns.clear();
+            } else {
+                let (seeded, _) = project::seed(&root.path, &patterns, &ignore, limits)?;
+                let matcher = self.sensitive_matcher();
+                let mut failed = false;
+                patterns.retain(|key| {
+                    if !seeded.entries.contains_key(key) {
+                        return false;
                     }
-                    Err(e) => {
-                        eprintln!("dotlore: {}: checking {key}: {e:#}", root.slug);
-                        false
+                    if !key.ends_with('/') {
+                        return true;
                     }
+                    let rel = Path::new(key.trim_end_matches('/'));
+                    match secret_descendants(&root.path, rel, &ignore, limits, &matcher) {
+                        Ok((secrets, _)) if secrets.is_empty() => true,
+                        Ok((secrets, _)) => {
+                            eprintln!(
+                                "dotlore: {}: not tracking {key}, it holds secrets: {}",
+                                root.slug,
+                                secrets.join(", ")
+                            );
+                            false
+                        }
+                        Err(e) => {
+                            eprintln!("dotlore: {}: checking {key}: {e:#}", root.slug);
+                            failed = true;
+                            false
+                        }
+                    }
+                });
+                // A failed check is tried again next cycle.
+                if patterns.is_empty() && !failed {
+                    self.refused.insert(root.slug.clone(), key);
+                } else {
+                    self.refused.remove(&root.slug);
                 }
-            });
+            }
         }
         if current && patterns.is_empty() {
             return Ok(());
@@ -2471,7 +2951,11 @@ impl Engine {
 
     /// Store the sensitive list: trimmed, empties dropped, deduplicated.
     /// An invalid line is rejected without writing config. A list equal to
-    /// the builtin clears the override.
+    /// the builtin clears the override. While encryption is locked only an
+    /// append of lines not starting with `!` is accepted (the UI gates it
+    /// too): dropping a custom line, adding a `!` line or reordering would
+    /// unmark files without the password. Builtin lines stay in the floor
+    /// whatever the list says.
     pub fn set_sensitive_patterns(&mut self, patterns: Vec<String>) -> Result<()> {
         let g = config::lock(&self.home)?;
         self.reload(&g)?;
@@ -2481,14 +2965,48 @@ impl Engine {
         if stored == self.cfg.sensitive_patterns {
             return Ok(());
         }
+        let locked = encryption_on(&self.cfg)
+            && self
+                .identity
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none();
+        let next = stored
+            .clone()
+            .unwrap_or_else(|| lines_owned(project::SECRET_PATTERNS));
+        let current = self.sensitive_patterns();
+        let drops_custom = current
+            .iter()
+            .filter(|l| !project::SECRET_PATTERNS.contains(&l.as_str()))
+            .any(|l| !next.contains(l));
+        if locked && drops_custom {
+            bail!("Unlock Dotlore to remove a sensitive pattern");
+        }
+        // A `!` line, or a reorder that moves one last (the last match wins),
+        // shrinks what counts as sensitive too: only a plain append may pass.
+        let appends =
+            next.starts_with(&current) && next[current.len()..].iter().all(|l| !l.starts_with('!'));
+        if locked && !appends {
+            bail!("Unlock Dotlore to change sensitive exceptions");
+        }
         self.cfg.sensitive_patterns = stored;
         self.save_setting(&g, key, before)
     }
 
     /// Matcher for the effective sensitive list. A stored list that no longer
-    /// builds falls back to the builtin one.
-    pub(crate) fn sensitive_matcher(&self) -> SensitiveMatcher {
-        sensitive_matcher_of(&self.cfg)
+    /// builds falls back to the builtin one. Built once per pattern list and
+    /// shared: the key is compared on every call, so a reload or a settings
+    /// merge that changes the list builds a new one.
+    pub(crate) fn sensitive_matcher(&self) -> Arc<SensitiveMatcher> {
+        let mut memo = self.matcher.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*memo {
+            Some((key, m)) if *key == self.cfg.sensitive_patterns => Arc::clone(m),
+            _ => {
+                let m = Arc::new(sensitive_matcher_of(&self.cfg));
+                *memo = Some((self.cfg.sensitive_patterns.clone(), Arc::clone(&m)));
+                m
+            }
+        }
     }
 
     /// `slug`'s include-list and ignore text, the two inputs of the mirror walk.
@@ -2500,7 +3018,7 @@ impl Engine {
         ))
     }
 
-    /// `slug`'s capture guard, `None` when its project list has no `!` line.
+    /// `slug`'s capture guard (see [`Repo::reinclude_guard`]).
     pub(crate) fn reinclude_guard(&self, slug: &str) -> Result<Option<mirror::ReincludeGuard>> {
         self.repo_for(&self.root_cfg(slug)?)?.reinclude_guard()
     }
@@ -2770,6 +3288,23 @@ impl Engine {
         Ok(snap)
     }
 
+    /// The whole plaintext of one conflict side by its pinned `blob`, for a
+    /// side the snapshot held by size only. One this Mac cannot open is
+    /// refused ([`mirror::Locked`]), never returned sealed.
+    pub fn conflict_blob(&mut self, slug: &str, rel: &Path, blob: &str) -> Result<Vec<u8>> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let repo = self.repo_for(&self.root_cfg(slug)?)?;
+        let bytes = opened(&repo, rel, blob_bytes(&repo.git, blob)?);
+        drop(g);
+        if crypt::is_envelope(&bytes) {
+            return Err(anyhow::Error::new(mirror::Locked {
+                paths: vec![rel.to_path_buf()],
+            }));
+        }
+        Ok(bytes)
+    }
+
     /// Save a resolution, but only if every version still matches `snapshot`.
     ///
     /// `selected_siblings` must be a subset of the siblings the snapshot
@@ -2825,7 +3360,12 @@ impl Engine {
         }
         // `conflict::resolve` commits unconditionally, and an empty commit is
         // an error; a no-op save is simply already done.
-        if selected_siblings.is_empty() && content == snapshot.live_bytes {
+        // Not when the live side was over the cap: `live_bytes` is then an
+        // empty placeholder, not the file.
+        if selected_siblings.is_empty()
+            && snapshot.live_too_large.is_none()
+            && content == snapshot.live_bytes
+        {
             return Ok(ResolveOutcome::Applied(root_status(&repo)?));
         }
 
@@ -3669,6 +4209,10 @@ impl Engine {
         // The cloud lost this slug under us: list it again so other devices
         // can link it; `publish` then sends the whole history.
         facts.main = repo.git.rev("refs/heads/main");
+        #[cfg(feature = "bench-counters")]
+        if facts.main.is_some() {
+            eprintln!("dotlore-bench: has_bundles {}", root.slug);
+        }
         if facts.main.is_some() && !cloud.has_bundles(&root.slug, &self.cfg.device_id)? {
             cloud.write_manifest_once(&Manifest {
                 slug: root.slug.clone(),
@@ -4052,11 +4596,40 @@ impl Engine {
     fn reload_with(&mut self, g: &HomeLock, full: bool) -> Result<()> {
         self.cfg = Config::load(&self.home)?;
         self.set_cloud_root()?;
+        self.seed_trusted_recipient(g)?;
         if let Err(e) = self.evaluate_epoch_locked(g, full) {
             self.cloud.gate().set_open(false);
             eprintln!("dotlore: epoch check: {e:#}");
         }
         Ok(())
+    }
+
+    /// A config with no trusted recipient for this cloud folder (one written
+    /// before the field existed) trusts the joined encrypted epoch's
+    /// recipient, or the one a provider switch carried there before any
+    /// join, saved at once: it runs before any rejoin, so it is never taken
+    /// from an epoch this Mac has not joined yet. Never overwrites.
+    fn seed_trusted_recipient(&mut self, g: &HomeLock) -> Result<()> {
+        let Some(provider) = self.cfg.provider_dir.as_deref() else {
+            return Ok(());
+        };
+        let key = top_key(&cloud_folder(provider));
+        if self.cfg.trusted_recipients.contains_key(&key) {
+            return Ok(());
+        }
+        let joined = self.cfg.joined_epoch.get(&key);
+        let Some(r) = joined
+            .or_else(|| self.cfg.carried_from.get(&key))
+            .and_then(|j| {
+                j.recipient
+                    .clone()
+                    .filter(|_| j.format == cloud::EPOCH_FORMAT_ENCRYPTED)
+            })
+        else {
+            return Ok(());
+        };
+        self.cfg.trusted_recipients.insert(key, r);
+        self.save(g)
     }
 
     /// The one place the `cloud` field is set: the joined epoch directory
@@ -4278,7 +4851,7 @@ impl Engine {
             let with_git = full || timers.suspected_wipe_since.is_some();
             let suspected = epoch_lost
                 || self.cfg.roots.iter().any(|r| {
-                    self.own_data_gone(&self.cloud, &r.slug, with_git)
+                    self.own_data_gone(&self.cloud, &r.slug, with_git, false)
                         .unwrap_or(false)
                 });
             if !suspected {
@@ -4294,6 +4867,12 @@ impl Engine {
             }
             true
         };
+        // R1: a rejoin that would re-key or drop this Mac's trusted
+        // recipient waits for the user; its pending record keeps the gate
+        // closed and `ensure_epoch` from running it.
+        if self.epoch_error.is_none() {
+            self.epoch_error = self.pending_change(&key).map(|c| c.message().to_string());
+        }
         // A pending rejoin closes the gate, whatever rows 4-8 found.
         let open = open && !self.cfg.rejoin_pending.contains_key(&key);
         // Switched here from an encrypted epoch and joined none here yet: a
@@ -4400,6 +4979,10 @@ impl Engine {
         if !self.pending_adds.is_empty() {
             return Ok(());
         }
+        // R1: never past the user's approval (see `pending_change`).
+        if self.pending_change(key).is_some() {
+            return Ok(());
+        }
         let Some(mut p) = self.cfg.rejoin_pending.get(key).cloned() else {
             return Ok(());
         };
@@ -4490,7 +5073,10 @@ impl Engine {
                 continue;
             }
             let link = if listed.contains(&slug) {
-                let arrived = readable && !permit.list_bundles(&slug).is_empty();
+                let arrived = readable
+                    && !permit
+                        .list_bundles_requesting(&slug, cloud::StubRequest::All)
+                        .is_empty();
                 if !arrived && !grace_over {
                     continue;
                 }
@@ -4597,20 +5183,83 @@ impl Engine {
     /// Stricter than `own_data_lost` alone: once we published, a peer's
     /// bundle carrying what we sent does not count, since a wipe deletes
     /// those too, just later.
-    fn own_data_gone(&self, cloud: &Cloud, slug: &str, with_git: bool) -> Result<bool> {
-        if cloud.has_bundles(slug, &self.cfg.device_id)? {
-            return Ok(false);
-        }
-        if !self.home.join("repos").join(slug).join(".git").exists() {
+    ///
+    /// Memoized per slug in two stages, each under a key read before its
+    /// check runs. `has_bundles` for this device is kept while its bundle
+    /// directory stats the same (one stat, as cheap as the readdir it
+    /// saves). Only without own bundles, the published / `sent` fallback is
+    /// kept under an [`OwnDataKey`]. An idle pass then re-checks unchanged
+    /// state from stats and directory entries alone. `fresh` reads this
+    /// device's bundle directory again whatever the memo holds: every write
+    /// asks that way.
+    fn own_data_gone(
+        &self,
+        cloud: &Cloud,
+        slug: &str,
+        with_git: bool,
+        fresh: bool,
+    ) -> Result<bool> {
+        // `None` when the directory cannot be keyed: `has_bundles` runs.
+        let own_dir = cloud
+            .slug_dir(slug)
+            .ok()
+            .map(|d| d.join("devices").join(&self.cfg.device_id));
+        let own_stat = own_dir.as_deref().and_then(|d| dir_stat(d).ok());
+        let mut memo = self.own_data.lock().unwrap_or_else(PoisonError::into_inner);
+        let m = memo.entry(slug.to_string()).or_default();
+        let kept = match (&m.own, &own_dir, own_stat) {
+            (Some((dir, stat, own)), Some(d), Some(s)) if !fresh && dir == d && *stat == s => {
+                Some(*own)
+            }
+            _ => None,
+        };
+        let own = match kept {
+            Some(own) => own,
+            None => {
+                #[cfg(feature = "bench-counters")]
+                eprintln!("dotlore-bench: has_bundles {slug}");
+                let own = cloud.has_bundles(slug, &self.cfg.device_id)?;
+                m.own = own_dir.zip(own_stat).map(|(d, s)| (d, s, own));
+                own
+            }
+        };
+        let staging = self.home.join("repos").join(slug);
+        if own || !staging.join(".git").exists() {
             return Ok(false);
         }
         let Some(root) = self.cfg.roots.iter().find(|r| r.slug == slug) else {
             return Ok(false);
         };
+        let key = OwnDataKey {
+            base: cloud.base.clone(),
+            staging: repo::own_data_print(&staging, cloud),
+            bundles: cloud.bundle_listing(slug).entries,
+        };
+        if m.key.as_ref() != Some(&key) {
+            m.key = Some(key);
+            m.published = None;
+            m.lost = None;
+        }
         // Published here, or `sent` (set by adoption too) carried by nothing
         // left in the cloud; git runs only for the second.
-        let repo = self.repo_for(root)?;
-        Ok(repo.published_to(cloud)? || (with_git && repo.own_data_lost(cloud)?))
+        let mut repo = None;
+        let published = match m.published {
+            Some(p) => p,
+            None => *m
+                .published
+                .insert(repo.insert(self.repo_for(root)?).published_to(cloud)?),
+        };
+        if published || !with_git {
+            return Ok(published);
+        }
+        if m.lost.is_none() {
+            let repo = match repo {
+                Some(r) => r,
+                None => self.repo_for(root)?,
+            };
+            m.lost = Some(repo.own_data_lost(cloud)?);
+        }
+        Ok(m.lost == Some(true))
     }
 
     /// Refuse a cycle's next cloud write when the gate is closed, or when
@@ -4621,7 +5270,7 @@ impl Engine {
         if !cloud.gate().is_open() {
             return Err(anyhow::Error::new(CloudRefused));
         }
-        if !self.own_data_gone(cloud, slug, true)? {
+        if !self.own_data_gone(cloud, slug, true, true)? {
             return Ok(());
         }
         let since = self
@@ -4856,7 +5505,7 @@ impl Engine {
             .rev("HEAD")
             .ok_or_else(|| anyhow!("{slug} has no commit yet"))?;
         let (live_blob, live_executable) = tree_entry(&repo.git, "HEAD", live)?;
-        let live_bytes = opened(repo, live, blob_bytes(&repo.git, &live_blob)?);
+        let (live_bytes, live_too_large) = conflict_side(repo, live, &live_blob)?;
         let names = cloud.device_names(slug);
         let mut siblings = Vec::new();
         for c in conflict::list(&repo.git)? {
@@ -4864,8 +5513,10 @@ impl Engine {
                 continue;
             }
             let (blob, _) = tree_entry(&repo.git, "HEAD", &c.sibling)?;
+            let (bytes, too_large) = conflict_side(repo, &c.sibling, &blob)?;
             siblings.push(SiblingView {
-                bytes: opened(repo, &c.sibling, blob_bytes(&repo.git, &blob)?),
+                bytes,
+                too_large,
                 blob,
                 path: c.sibling,
                 loser_name: device_name(&names, &c.loser_id8),
@@ -4880,6 +5531,7 @@ impl Engine {
             live_blob,
             live_executable,
             live_bytes,
+            live_too_large,
             root: root_state(&live_root_path(repo, live)?)?,
             siblings,
         })
@@ -5070,6 +5722,12 @@ fn carry_epoch(
         base: cloud_folder(dest),
     };
     let key = top_key(&top.base);
+    // The key this Mac takes along is the one it trusts there, joined now
+    // or by the later rejoin, which waits for approval to change it.
+    match src.recipient.clone() {
+        Some(r) => cfg.trusted_recipients.insert(key.clone(), r),
+        None => cfg.trusted_recipients.remove(&key),
+    };
     // An epoch joined there on an earlier visit counts only with `src`'s
     // key: plain or another key, it would let the gate open there with
     // none, so the folder is joined afresh, as on a first visit.
@@ -5307,6 +5965,32 @@ fn current_wrap(home: &Path, cfg: &Config) -> Result<CurrentWrap> {
         seq,
         wrap,
         cached,
+    })
+}
+
+/// The newest key wrap of `epoch` (a pending one, never joined here) in
+/// its own `_keys/` under `top`: no cached wrap stands in for it.
+fn pending_wrap(top: &CloudTop, epoch: &EpochRef) -> Result<CurrentWrap> {
+    let hex = epoch
+        .recipient
+        .as_deref()
+        .ok_or_else(|| anyhow!("the new epoch names no recipient"))?;
+    let recipient = Recipient::parse(hex).map_err(|e| anyhow!("the new epoch's recipient: {e}"))?;
+    let cloud = Cloud::new_open(top.epoch_dir(&epoch.id)?);
+    let (seq, wrap) = match cloud.newest_key_wrap(&epoch.id, &recipient) {
+        cloud::KeyLookup::Found { seq, wrap, .. } => (seq, wrap),
+        cloud::KeyLookup::Stub => {
+            bail!("the key for the new epoch is still downloading; try again shortly")
+        }
+        cloud::KeyLookup::None => bail!("no key exists for the new epoch"),
+    };
+    Ok(CurrentWrap {
+        epoch_id: epoch.id.clone(),
+        fingerprint: fingerprint_hex(&recipient),
+        recipient,
+        seq,
+        wrap,
+        cached: None,
     })
 }
 
@@ -5649,6 +6333,21 @@ fn ignored_prefix(ignore: &ignore::gitignore::Gitignore, rel: &Path) -> Option<(
     None
 }
 
+/// Whether git config text sets `symlinks = false` in its `[core]` section.
+fn symlinks_off(config: &str) -> bool {
+    let mut core = false;
+    config.lines().map(str::trim).any(|line| {
+        if line.starts_with('[') {
+            core = line.eq_ignore_ascii_case("[core]");
+            return false;
+        }
+        core && line
+            .split_whitespace()
+            .collect::<String>()
+            .eq_ignore_ascii_case("symlinks=false")
+    })
+}
+
 fn root_present(path: &Path) -> bool {
     match fs::symlink_metadata(path) {
         Ok(md) => md.is_dir(),
@@ -5826,6 +6525,43 @@ fn opened(repo: &Repo, rel: &Path, bytes: Vec<u8>) -> Vec<u8> {
         }
         _ => bytes,
     }
+}
+
+/// One conflict side as the resolver holds it: its bytes as [`opened`]
+/// returns them, or no bytes and `Some(size)` when they are over
+/// [`MAX_PREVIEW_BYTES`]. An over-cap blob is never read whole. One that is
+/// an envelope this Mac cannot open keeps its header instead, so the
+/// resolver refuses it as it does a smaller one.
+fn conflict_side(repo: &Repo, rel: &Path, oid: &str) -> Result<(Vec<u8>, Option<u64>)> {
+    // An envelope's plaintext is this much shorter, so one that may still
+    // fit is read whole.
+    let overhead = (crypt::HEADER_LEN + POLY1305_TAG_LEN) as u64;
+    let cap = MAX_PREVIEW_BYTES.saturating_add(overhead);
+    let (mut bytes, over) = repo.git.run_capped(&["cat-file", "blob", oid], cap)?;
+    if over {
+        let sealed = crypt::is_envelope(&bytes);
+        if sealed && !repo.codec().is_some_and(|c| repo::can_open(c, &bytes)) {
+            bytes.truncate(crypt::HEADER_LEN);
+            return Ok((bytes, None));
+        }
+        let size = repo.git.ok(&["cat-file", "-s", oid])?;
+        let size: u64 = size
+            .parse()
+            .with_context(|| format!("unexpected blob size {size:?}"))?;
+        let size = if sealed {
+            size.saturating_sub(overhead)
+        } else {
+            size
+        };
+        return Ok((Vec::new(), Some(size)));
+    }
+    let bytes = opened(repo, rel, bytes);
+    let len = bytes.len() as u64;
+    // Still sealed: kept, so the resolver refuses it.
+    if len > MAX_PREVIEW_BYTES && !crypt::is_envelope(&bytes) {
+        return Ok((Vec::new(), Some(len)));
+    }
+    Ok((bytes, None))
 }
 
 const MAIN: &str = "refs/heads/main";
@@ -7018,6 +7754,44 @@ mod tests {
         );
     }
 
+    /// A staging repo from an older build lacks `core.symlinks=false`:
+    /// `migrate_root` sets it, and a later run leaves the config as it is.
+    #[test]
+    fn migrate_root_turns_symlinks_off_in_an_old_staging_repo_once() {
+        let provider = TempDir::new().unwrap();
+        let (mut a, _user) = pre_rev1_claude(provider.path(), "home-claude");
+        let staging = a.home.path().join("repos/home-claude");
+        let git = crate::git::Git::new(staging.clone(), "n", &"a".repeat(32));
+        git.ok(&["config", "--unset", "core.symlinks"]).unwrap();
+        let cfg_path = staging.join(".git/config");
+        assert!(!symlinks_off(&fs::read_to_string(&cfg_path).unwrap()));
+        let root = a.engine.root_cfg("home-claude").unwrap();
+
+        let g = config::lock(a.home.path()).unwrap();
+        a.engine.migrate_root(&g, &root).unwrap();
+        assert_eq!(
+            git.ok(&["config", "--get", "core.symlinks"]).unwrap(),
+            "false"
+        );
+        let once = fs::read(&cfg_path).unwrap();
+        a.engine.migrate_root(&g, &root).unwrap();
+
+        assert_eq!(fs::read(&cfg_path).unwrap(), once);
+    }
+
+    /// Only `symlinks = false` inside `[core]` counts as set.
+    #[test]
+    fn symlinks_off_reads_only_core_symlinks_false() {
+        for (text, want) in [
+            ("[core]\n\tbare = false\n\tsymlinks = false\n", true),
+            ("[core]\n\tbare = false\n", false),
+            ("[core]\n\tsymlinks = true\n", false),
+            ("[other]\n\tsymlinks = false\n", false),
+        ] {
+            assert_eq!(symlinks_off(text), want, "{text:?}");
+        }
+    }
+
     /// Writing before a root's first history arrives would fork it: an
     /// initializing root, or one whose staging has no `main`, is left as is.
     #[test]
@@ -7093,6 +7867,41 @@ mod tests {
         );
 
         fs::remove_file(codex.join("memories/auth.json")).unwrap();
+        a.engine.sync_root("home-codex").unwrap();
+        assert_eq!(
+            rels(&a.engine.tracked_files("home-codex").unwrap()),
+            ["AGENTS.md", "memories/MEMORY.md"]
+        );
+    }
+
+    /// A refusal is remembered while nothing it was decided from moves. A
+    /// secret removed deep in the folder leaves the folder's own stat as it
+    /// was, so the next staging change is what checks again.
+    #[test]
+    fn a_refused_builtin_folder_is_checked_again_after_a_staging_change() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        let user_home = TempDir::new().unwrap();
+        a.engine.home_dir = crate::portable::canonicalize(user_home.path()).unwrap();
+        let codex = a.engine.home_dir.join(".codex");
+        fs::create_dir_all(&codex).unwrap();
+        fs::write(codex.join("AGENTS.md"), "a\n").unwrap();
+        a.engine.add_root(&codex, Some("home-codex")).unwrap();
+        fs::create_dir_all(codex.join("memories/deep")).unwrap();
+        fs::write(codex.join("memories/MEMORY.md"), "m\n").unwrap();
+        fs::write(codex.join("memories/deep/auth.json"), "{}\n").unwrap();
+        a.engine.sync_root("home-codex").unwrap();
+        assert_eq!(
+            rels(&a.engine.tracked_files("home-codex").unwrap()),
+            ["AGENTS.md"]
+        );
+        // Settles the staging fingerprint the refusal is remembered under.
+        a.engine.sync_root("home-codex").unwrap();
+
+        fs::remove_file(codex.join("memories/deep/auth.json")).unwrap();
+        fs::write(codex.join("AGENTS.md"), "b\n").unwrap();
+        // The first cycle commits the edit; the next one sees it.
+        a.engine.sync_root("home-codex").unwrap();
         a.engine.sync_root("home-codex").unwrap();
         assert_eq!(
             rels(&a.engine.tracked_files("home-codex").unwrap()),
@@ -7209,7 +8018,7 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_sensitive_list_replaces_the_builtin_secret_patterns() {
+    fn a_custom_sensitive_list_adds_to_the_builtin_secret_patterns() {
         let provider = TempDir::new().unwrap();
         let mut a = device(provider.path(), 'a');
         write(&a, "CLAUDE.md", b"one\n");
@@ -7228,7 +8037,15 @@ mod tests {
         let files = a.engine.tracked_files("proj-claude").unwrap();
         let tier = |rel: &str| files.iter().find(|f| f.rel == rel).unwrap().sensitivity;
         assert_eq!(tier("docs/x.secret"), Some(project::Sensitivity::Secret));
-        assert_ne!(tier("docs/.env"), Some(project::Sensitivity::Secret));
+        assert_eq!(tier("docs/.env"), Some(project::Sensitivity::Secret));
+
+        // A custom `!` line cannot unmark a builtin match.
+        a.engine
+            .set_sensitive_patterns(vec!["*.secret".into(), "!.env".into()])
+            .unwrap();
+        let files = a.engine.tracked_files("proj-claude").unwrap();
+        let tier = |rel: &str| files.iter().find(|f| f.rel == rel).unwrap().sensitivity;
+        assert_eq!(tier("docs/.env"), Some(project::Sensitivity::Secret));
     }
 
     #[test]
@@ -7267,6 +8084,51 @@ mod tests {
         let after = fs::read(a.home.path().join("config.json")).unwrap();
         assert_eq!(before, after);
         assert_eq!(a.engine.sensitive_patterns(), vec!["*.secret".to_string()]);
+    }
+
+    /// While encryption is locked a write may add sensitive lines, never
+    /// drop a custom one: that would unmark files without the password.
+    #[test]
+    fn a_locked_mac_cannot_remove_a_sensitive_pattern() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let mut lines = lines_owned(project::SECRET_PATTERNS);
+        lines.push("*.secret".into());
+        a.engine.set_sensitive_patterns(lines.clone()).unwrap();
+        a.engine.lock();
+        let config = a.home.path().join("config.json");
+        let before = fs::read(&config).unwrap();
+
+        let err = a
+            .engine
+            .set_sensitive_patterns(lines_owned(project::SECRET_PATTERNS))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Unlock Dotlore to remove a sensitive pattern"
+        );
+        assert_eq!(fs::read(&config).unwrap(), before);
+
+        // Nor shrink what counts: an added `!` line, or a reorder that moves
+        // a negation last (in gitignore the last match wins).
+        let mut negated = lines.clone();
+        negated.push("!notes.secret".into());
+        let mut reordered = lines.clone();
+        let at = reordered.iter().position(|l| l.starts_with('!')).unwrap();
+        let negation = reordered.remove(at);
+        reordered.push(negation);
+        for refused in [negated, reordered] {
+            let err = a.engine.set_sensitive_patterns(refused).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Unlock Dotlore to change sensitive exceptions"
+            );
+            assert_eq!(fs::read(&config).unwrap(), before);
+        }
+
+        lines.push("*.vault".into());
+        a.engine.set_sensitive_patterns(lines.clone()).unwrap();
+        assert_eq!(a.engine.sensitive_patterns(), lines);
     }
 
     #[test]
@@ -7483,6 +8345,49 @@ mod tests {
         assert!(
             !staged.lines().any(|l| l == "docs/huge.bin"),
             "too-large file must not be in git ls-files:\n{staged}"
+        );
+    }
+
+    #[test]
+    fn tracked_stats_match_the_tracked_file_list() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        write(&a, "README.md", b"not in the include-list\n");
+        write(&a, "docs/a.md", b"aaaa");
+        write(&a, "docs/gone.md", b"staged, then deleted\n");
+        write(&a, "docs/credentials.json", b"{}\n");
+        write(&a, "docs/cache/x.md", b"ignored\n");
+        add(&mut a);
+        a.engine
+            .set_project_ignore("proj-claude", "docs/cache/\n".into())
+            .unwrap();
+        a.engine.set_max_file_mb(1).unwrap();
+        write(&a, "docs/huge.bin", &vec![b'x'; 1024 * 1024 + 1]);
+        fs::remove_file(a.root.path().join("docs/gone.md")).unwrap();
+
+        let files = a.engine.tracked_files("proj-claude").unwrap();
+        let tier = |rel: &str| files.iter().find(|f| f.rel == rel).map(|f| f.state);
+        assert_eq!(tier("docs/gone.md"), Some(FileSync::Pending));
+        assert_eq!(tier("docs/huge.bin"), Some(FileSync::TooLarge));
+        assert!(files
+            .iter()
+            .any(|f| f.sensitivity == Some(project::Sensitivity::Secret)));
+        assert_eq!(tier("docs/cache/x.md"), None);
+        assert_eq!(tier("README.md"), None);
+
+        let stats = a
+            .engine
+            .tracked_plan("proj-claude")
+            .unwrap()
+            .stats()
+            .unwrap();
+        assert_eq!(
+            stats,
+            TrackedStats {
+                files: files.len(),
+                bytes: files.iter().map(|f| f.bytes).sum(),
+            }
         );
     }
 
@@ -7924,6 +8829,68 @@ mod tests {
         );
     }
 
+    /// A peer-committed never-list without the credential lines cannot let
+    /// a tracked `.credentials.json`, or a `.claude.json` copy under
+    /// `backups/`, into staging: `NEVER_FLOOR` holds.
+    #[test]
+    fn a_peer_never_list_cannot_drop_the_credential_floor() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        write(&a, ".credentials.json", b"{\"token\":\"x\"}\n");
+        write(
+            &a,
+            "backups/.claude.json.backup.1",
+            b"{\"oauthAccount\":{}}\n",
+        );
+        write(&a, "notes.md", b"keep\n");
+        add(&mut a);
+        // As a merge lands them: committed straight into staging.
+        let staging = staging(&a);
+        let never = crate::project::DEFAULT_NEVER_IGNORE
+            .replace("/.credentials.json\n", "")
+            .replace("/auth.json\n", "")
+            .replace("/.claude.json\n", "")
+            .replace("/backups/\n", "");
+        fs::write(staging.join(crate::project::IGNORE_FILE), never).unwrap();
+        let mut file = crate::project::read(&staging).unwrap();
+        for key in [".credentials.json", "backups/", "notes.md"] {
+            file.entries.insert(
+                key.to_string(),
+                crate::project::EntryRecord {
+                    gen: 1,
+                    state: crate::project::State::Tracked,
+                },
+            );
+        }
+        crate::project::write(&staging, &file).unwrap();
+        let repo = a
+            .engine
+            .repo_for(&a.engine.root_cfg("proj-claude").unwrap())
+            .unwrap();
+        repo.git
+            .ok(&[
+                "add",
+                "--",
+                crate::project::IGNORE_FILE,
+                crate::project::PROJECT_FILE,
+            ])
+            .unwrap();
+        repo.git.ok(&["commit", "-m", "peer lists"]).unwrap();
+
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+        let staged = staged_files(&a);
+        assert!(staged.contains(&"notes.md".into()), "{staged:?}");
+        assert!(!staged.contains(&".credentials.json".into()), "{staged:?}");
+        assert!(
+            !staged.contains(&"backups/.claude.json.backup.1".into()),
+            "{staged:?}"
+        );
+    }
+
     #[test]
     fn apply_default_ignore_keeps_the_project_list() {
         let provider = TempDir::new().unwrap();
@@ -8170,6 +9137,81 @@ mod tests {
         let b_root = b.root.path().to_path_buf();
         b.engine.link_root("proj-claude", &b_root).unwrap();
         assert_eq!(fs::read(b_root.join("CLAUDE.md")).unwrap(), b"one\n");
+    }
+
+    /// The own-data memo answers idle passes, never past a change in the
+    /// slug's cloud bundles: own bundles vanishing between two passes, with
+    /// the staging repo untouched, still start the wipe grace.
+    #[test]
+    fn own_bundles_vanishing_between_passes_start_the_grace() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let cloud = cloud_of(&a);
+        let suspected = |a: &Dev| {
+            Config::load(a.home.path())
+                .unwrap()
+                .epoch_timers
+                .get(&top_key(&cloud.base))
+                .and_then(|t| t.suspected_wipe_since)
+        };
+        // Two passes, so the second one answers from the memo.
+        a.engine.ensure_epoch().unwrap();
+        a.engine.ensure_epoch().unwrap();
+        assert_eq!(suspected(&a), None);
+        assert!(a.engine.cloud.gate().is_open());
+
+        let own = cloud
+            .slug_dir("proj-claude")
+            .unwrap()
+            .join("devices")
+            .join("a".repeat(32));
+        fs::remove_dir_all(own).unwrap();
+        a.engine.ensure_epoch().unwrap();
+        assert!(
+            suspected(&a).is_some(),
+            "a memo hit hid the vanished bundles"
+        );
+        assert!(!a.engine.cloud.gate().is_open());
+    }
+
+    /// The same for a root this Mac only received: the peer bundles that
+    /// carry its `sent` vanishing, with its staging repo untouched, still
+    /// start the wipe grace.
+    #[test]
+    fn peer_bundles_vanishing_under_a_received_root_start_the_grace() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let mut b = device(provider.path(), 'b');
+        let b_root = b.root.path().to_path_buf();
+        b.engine.link_root("proj-claude", &b_root).unwrap();
+        let cloud = cloud_of(&b);
+        let devices = cloud.slug_dir("proj-claude").unwrap().join("devices");
+        assert!(
+            !cloud.has_bundles("proj-claude", &"b".repeat(32)).unwrap(),
+            "B published"
+        );
+        let suspected = |b: &Dev| {
+            Config::load(b.home.path())
+                .unwrap()
+                .epoch_timers
+                .get(&top_key(&cloud.base))
+                .and_then(|t| t.suspected_wipe_since)
+        };
+        b.engine.ensure_epoch().unwrap();
+        b.engine.ensure_epoch().unwrap();
+        assert_eq!(suspected(&b), None);
+
+        fs::remove_dir_all(devices.join("a".repeat(32))).unwrap();
+        b.engine.ensure_epoch().unwrap();
+        assert!(
+            suspected(&b).is_some(),
+            "a memo hit hid the vanished peer bundles"
+        );
+        assert!(!b.engine.cloud.gate().is_open());
     }
 
     #[test]
@@ -9895,6 +10937,345 @@ mod tests {
         a.engine.lock();
         assert!(a.engine.unlock("not the password").is_err());
         a.engine.unlock(password).unwrap();
+    }
+
+    /// R1: the recipient this Mac trusts is the one it made when it turned
+    /// encryption on; a config from before the field is seeded from the
+    /// joined encrypted epoch on the next reload; a plain wipe drops it.
+    #[test]
+    fn trusted_recipient_is_recorded_seeded_and_cleared() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        a.engine.set_supported_format(cloud::EPOCH_FORMAT_ENCRYPTED);
+        a.engine.set_kdf_params(KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        });
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+
+        a.engine
+            .enable_encryption("fake test password", None)
+            .unwrap();
+        let cfg = cfg_of(&a);
+        let joined = cfg.joined_epoch[&key].recipient.clone().unwrap();
+        assert_eq!(cfg.trusted_recipients.get(&key), Some(&joined));
+
+        // A config.json written before the field existed still loads.
+        let path = a.home.path().join("config.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("trusted_recipients");
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(cfg_of(&a).trusted_recipients.is_empty());
+        a.engine.ensure_epoch().unwrap();
+        assert_eq!(cfg_of(&a).trusted_recipients.get(&key), Some(&joined));
+
+        a.engine.wipe_cloud_data().unwrap();
+        a.engine.ensure_epoch().unwrap();
+        assert!(cfg_of(&a).trusted_recipients.is_empty());
+    }
+
+    const R1_PASSWORD: &str = "fake test password";
+    const R1_FORGED_PASSWORD: &str = "fake forged password";
+
+    /// A device with one root, encryption turned on with [`R1_PASSWORD`].
+    fn r1_encrypted(provider: &Path) -> Dev {
+        let mut a = device(provider, 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        a.engine.set_supported_format(cloud::EPOCH_FORMAT_ENCRYPTED);
+        a.engine.set_kdf_params(KdfParams {
+            m_kib: 64,
+            t: 1,
+            p: 1,
+        });
+        a.engine.enable_encryption(R1_PASSWORD, None).unwrap();
+        a
+    }
+
+    /// A cloud writer's newer epoch, listing no slug: sealed to `forged`
+    /// (its key wrap under [`R1_FORGED_PASSWORD`]), or plain when `None`.
+    fn r1_forge(dev: &Dev, forged: Option<&crypt::Identity>) -> String {
+        r1_forge_by(dev, forged, &"f".repeat(32))
+    }
+
+    /// [`r1_forge`], claiming `created_by` for the epoch and its key wrap.
+    fn r1_forge_by(dev: &Dev, forged: Option<&crypt::Identity>, created_by: &str) -> String {
+        let base = dev.engine.cloud_top_dir().unwrap();
+        let joined = cfg_of(dev).joined_epoch[&top_key(&base)].clone();
+        let epoch = Epoch {
+            id: new_epoch_id().unwrap(),
+            format: if forged.is_some() {
+                cloud::EPOCH_FORMAT_ENCRYPTED
+            } else {
+                cloud::EPOCH_FORMAT
+            },
+            created_at: joined.created_at + 1,
+            created_by: created_by.to_owned(),
+            recipient: forged.map(|i| i.recipient().to_hex()),
+            slugs: Vec::new(),
+        };
+        let top = CloudTop { base };
+        top.write_epoch_once(&epoch).unwrap();
+        if let Some(identity) = forged {
+            let params = KdfParams {
+                m_kib: 64,
+                t: 1,
+                p: 1,
+            };
+            let wrap = crypt::wrap_with(identity, R1_FORGED_PASSWORD, &epoch.id, params).unwrap();
+            Cloud::new_open(top.epoch_dir(&epoch.id).unwrap())
+                .write_key_wrap(created_by, 1, &wrap)
+                .unwrap();
+        }
+        epoch.id
+    }
+
+    /// Every file under `dir` with its bytes.
+    fn r1_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in fs::read_dir(&d).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.insert(p.clone(), fs::read(&p).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// The forged change is pending: nothing joined, no staging archived,
+    /// nothing written to the cloud even with a local edit to publish, and
+    /// the root reports the epoch error.
+    fn r1_assert_waiting(a: &mut Dev, joined_id: &str, want: PendingChange) {
+        let provider = a.engine.cfg.provider_dir.clone().unwrap();
+        let before = r1_files(&provider);
+        write(a, "CLAUDE.md", b"edited while waiting\n");
+        a.engine.ensure_epoch().unwrap();
+        let st = a.engine.sync_root("proj-claude").unwrap();
+        assert!(matches!(st, RootStatus::Error(_)), "{st:?}");
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let cfg = cfg_of(a);
+        assert_eq!(cfg.joined_epoch[&key].id, joined_id, "joined the change");
+        assert!(cfg.rejoin_pending.contains_key(&key));
+        assert!(!a.home.path().join("recovery").exists(), "staging archived");
+        assert!(staging(a).join(".git").is_dir());
+        assert_eq!(r1_files(&provider), before, "wrote to the cloud");
+        assert_eq!(
+            a.engine.encryption_status().unwrap().pending_change,
+            Some(want)
+        );
+    }
+
+    /// R1: a cloud writer's newer epoch sealed to another key is never
+    /// joined on its own; the wrong password approves nothing, the right
+    /// one joins it and trusts its recipient.
+    #[test]
+    fn a_forged_rekey_waits_for_the_new_password() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let joined = cfg_of(&a).joined_epoch[&key].id.clone();
+        let forged = crypt::generate().unwrap();
+        let forged_id = r1_forge(&a, Some(&forged));
+
+        r1_assert_waiting(&mut a, &joined, PendingChange::Rekey);
+        assert!(a.engine.confirm_downgrade().is_err());
+        let from = a.engine.encryption_status().unwrap().pending_from;
+        assert_eq!(from.map(|f| f.claims_this_mac), Some(false));
+
+        let config = a.home.path().join("config.json");
+        let cfg_before = fs::read(&config).unwrap();
+        assert!(a.engine.approve_rekey(R1_PASSWORD).is_err());
+        assert_eq!(fs::read(&config).unwrap(), cfg_before, "state changed");
+
+        a.engine.approve_rekey(R1_FORGED_PASSWORD).unwrap();
+        let cfg = cfg_of(&a);
+        assert_eq!(cfg.joined_epoch[&key].id, forged_id);
+        assert_eq!(
+            cfg.trusted_recipients.get(&key),
+            Some(&forged.recipient().to_hex())
+        );
+        assert!(cfg.rejoin_pending.is_empty(), "{:?}", cfg.rejoin_pending);
+        assert_eq!(a.engine.encryption_status().unwrap().pending_change, None);
+        let unlocked = a
+            .engine
+            .identity
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|i| i.recipient());
+        assert_eq!(unlocked, Some(forged.recipient()));
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+    }
+
+    /// R1: an approval whose rejoin fails puts the trusted recipient back,
+    /// so no trust in the new key outlives the failed approval.
+    #[test]
+    fn a_failed_rekey_approval_rolls_the_trust_back() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let cfg = cfg_of(&a);
+        let joined = cfg.joined_epoch[&key].id.clone();
+        let trusted = cfg.trusted_recipients[&key].clone();
+        let forged = crypt::generate().unwrap();
+        r1_forge(&a, Some(&forged));
+        r1_assert_waiting(&mut a, &joined, PendingChange::Rekey);
+        // The rejoin refuses to archive a staging entry that is not a directory.
+        let stale = staging(&a);
+        fs::remove_dir_all(&stale).unwrap();
+        fs::write(&stale, b"not a dir").unwrap();
+
+        let err = a.engine.approve_rekey(R1_FORGED_PASSWORD).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing to delete"), "{err:#}");
+        let cfg = cfg_of(&a);
+        assert_eq!(cfg.joined_epoch[&key].id, joined);
+        assert_eq!(cfg.trusted_recipients[&key], trusted);
+    }
+
+    /// R1: an epoch's `created_by` is untrusted; a forged re-key that claims
+    /// this Mac made it still waits, and the trusted recipient stays.
+    #[test]
+    fn a_forged_rekey_claiming_this_mac_still_waits() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let cfg = cfg_of(&a);
+        let joined = cfg.joined_epoch[&key].id.clone();
+        let trusted = cfg.trusted_recipients[&key].clone();
+        let forged = crypt::generate().unwrap();
+        let forged_id = r1_forge_by(&a, Some(&forged), &a.engine.device_id());
+
+        r1_assert_waiting(&mut a, &joined, PendingChange::Rekey);
+        assert_eq!(cfg_of(&a).trusted_recipients[&key], trusted);
+        // The UI names the claim, never trusts it, says it names this Mac,
+        // and prints the name on one clean line.
+        let mut cfg = cfg_of(&a);
+        cfg.device_name = "Mac\nEvil \u{202e}gpj.exe".into();
+        cfg.save(a.home.path()).unwrap();
+        let created_at = cfg.rejoin_pending[&key].epoch.created_at;
+        assert_eq!(cfg.rejoin_pending[&key].epoch.id, forged_id);
+        assert_eq!(
+            a.engine.encryption_status().unwrap().pending_from,
+            Some(PendingFrom {
+                name: Some("Mac Evil gpj.exe".into()),
+                created_at: Some(created_at),
+                claims_this_mac: true,
+            })
+        );
+        assert_eq!(cfg_of(&a).trusted_recipients[&key], trusted);
+    }
+
+    /// R1: a cloud writer's newer plain epoch is never joined on its own;
+    /// confirming the downgrade joins it and drops the trusted recipient.
+    #[test]
+    fn a_forged_downgrade_waits_for_confirmation() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let joined = cfg_of(&a).joined_epoch[&key].id.clone();
+        let forged_id = r1_forge(&a, None);
+
+        r1_assert_waiting(&mut a, &joined, PendingChange::Downgrade);
+        assert!(a.engine.approve_rekey(R1_PASSWORD).is_err());
+
+        a.engine.confirm_downgrade().unwrap();
+        let cfg = cfg_of(&a);
+        assert_eq!(cfg.joined_epoch[&key].id, forged_id);
+        assert!(cfg.trusted_recipients.is_empty());
+        assert!(cfg.rejoin_pending.is_empty(), "{:?}", cfg.rejoin_pending);
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+    }
+
+    /// R1's way out: a refused re-key stays pending, and an encrypting wipe
+    /// with no `seen` (Settings while a change waits), run while locked,
+    /// puts a fresh key of this Mac's own in place and syncs again.
+    #[test]
+    fn a_wipe_while_a_rekey_waits_puts_this_macs_key_back() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let joined = cfg_of(&a).joined_epoch[&key].id.clone();
+        let forged = crypt::generate().unwrap();
+        let forged_id = r1_forge(&a, Some(&forged));
+        r1_assert_waiting(&mut a, &joined, PendingChange::Rekey);
+        a.engine.lock();
+
+        let report = a.engine.enable_encryption(R1_PASSWORD, None).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let cfg = cfg_of(&a);
+        let now = &cfg.joined_epoch[&key];
+        assert!(now.id != joined && now.id != forged_id, "{now:?}");
+        assert_eq!(cfg.trusted_recipients.get(&key), now.recipient.as_ref());
+        assert_ne!(now.recipient, Some(forged.recipient().to_hex()));
+        assert!(cfg.rejoin_pending.is_empty(), "{:?}", cfg.rejoin_pending);
+        assert_eq!(a.engine.encryption_status().unwrap().pending_change, None);
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+    }
+
+    /// R1's plain way out: while a re-key waits, a choice dialog's wipe
+    /// (`seen`) is still refused, and a plain wipe with no `seen` (Settings
+    /// while a change waits) joins a fresh plain epoch, trusts no key and
+    /// clears the pending change.
+    #[test]
+    fn a_plain_wipe_while_a_rekey_waits_clears_it() {
+        let provider = TempDir::new().unwrap();
+        let mut a = r1_encrypted(provider.path());
+        let key = top_key(&a.engine.cloud_top_dir().unwrap());
+        let joined = cfg_of(&a).joined_epoch[&key].id.clone();
+        let forged = crypt::generate().unwrap();
+        let forged_id = r1_forge(&a, Some(&forged));
+        r1_assert_waiting(&mut a, &joined, PendingChange::Rekey);
+        a.engine.lock();
+
+        let seen = Seen {
+            epoch_id: Some(joined.clone()),
+            choice: Some("encrypted".into()),
+        };
+        let err = a
+            .engine
+            .wipe_cloud_data_with(
+                cloud::EPOCH_FORMAT,
+                None,
+                Some(seen),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), ALREADY_DECIDED);
+
+        let report = a.engine.wipe_cloud_data().unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let cfg = cfg_of(&a);
+        let now = &cfg.joined_epoch[&key];
+        assert!(now.id != joined && now.id != forged_id, "{now:?}");
+        assert_eq!(now.format, cloud::EPOCH_FORMAT);
+        assert!(cfg.trusted_recipients.is_empty());
+        assert!(cfg.rejoin_pending.is_empty(), "{:?}", cfg.rejoin_pending);
+        let status = a.engine.encryption_status().unwrap();
+        assert_eq!(status.pending_change, None);
+        assert_eq!(status.pending_from, None);
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
     }
 
     // --- settings sync ------------------------------------------------------

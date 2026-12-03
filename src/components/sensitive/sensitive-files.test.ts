@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { listRoots, trackedFiles } from "@/lib/ipc";
 import type { RootRow, TrackedFile } from "@/lib/types";
 
-import { loadSensitiveFiles } from "./sensitive-files";
+import { loadSensitiveFiles, sensitiveReloadKey } from "./sensitive-files";
 
 vi.mock("@/lib/ipc", () => ({
   listRoots: vi.fn(),
@@ -46,8 +46,9 @@ describe("loadSensitiveFiles", () => {
     };
     trackedFilesMock.mockImplementation(async (slug) => files[slug]);
 
-    const groups = await loadSensitiveFiles();
+    const { projects: groups, failed } = await loadSensitiveFiles();
 
+    expect(failed).toEqual([]);
     expect(groups).toEqual([
       {
         slug: "zeta",
@@ -64,15 +65,31 @@ describe("loadSensitiveFiles", () => {
     ]);
   });
 
-  it("skips a project whose tracked files fail to load", async () => {
+  it("reports a project whose tracked files fail to load instead of dropping it", async () => {
     listRootsMock.mockResolvedValue([root("broken", "Broken"), root("ok", "Ok")]);
     trackedFilesMock.mockImplementation(async (slug) => {
       if (slug === "broken") throw new Error("root missing");
       return [file("app.env", "secret")];
     });
 
-    const groups = await loadSensitiveFiles();
+    const { projects, failed } = await loadSensitiveFiles();
 
-    expect(groups.map((g) => g.slug)).toEqual(["ok"]);
+    expect(projects.map((g) => g.slug)).toEqual(["ok"]);
+    expect(failed).toEqual([{ slug: "broken", displayName: "Broken", error: "root missing" }]);
+  });
+});
+
+describe("sensitiveReloadKey", () => {
+  it("stays put when a cycle leaves every rev unchanged, and moves with a rev", () => {
+    const rows = [
+      { ...root("alpha", "Alpha"), rev: "1" },
+      { ...root("beta", "Beta"), rev: "2" },
+    ];
+    const key = sensitiveReloadKey(rows);
+
+    // A cycle start pushes a new status with the same rev.
+    const checking = rows.map((row): RootRow => ({ ...row, status: { kind: "Checking" } }));
+    expect(sensitiveReloadKey(checking)).toBe(key);
+    expect(sensitiveReloadKey([rows[0], { ...rows[1], rev: "3" }])).not.toBe(key);
   });
 });
