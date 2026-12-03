@@ -1,3 +1,20 @@
+## v0.11.0 (2026-12-03)
+
+### Platform
+
+- **Dotlore for Windows.** The same app now runs on Windows 11, as an x64 build and an ARM64 build. Download `Dotlore-windows-x64-setup.exe` or `Dotlore-windows-arm64-setup.exe` from the release; the installers are not signed with a Windows certificate, so SmartScreen asks once to confirm ("More info" → "Run anyway"). It needs Git for Windows. A Mac and a Windows PC sync through the same cloud folder (OneDrive or any folder your sync client keeps), and a project on both reads the same. [#0e49e2d5](https://github.com/Coprimal/dotlore/commit/0e49e2d5) [#3bb6ddc4](https://github.com/Coprimal/dotlore/commit/3bb6ddc4) [#926f492c](https://github.com/Coprimal/dotlore/commit/926f492c) [#58b1f065](https://github.com/Coprimal/dotlore/commit/58b1f065)
+- **Windows app shell.** A native title bar, a system tray icon in place of the menu-bar item, start at login, and the lock policy that locks sensitive files when the screen locks or the PC sleeps. Updates download and run the new installer. [#926f492c](https://github.com/Coprimal/dotlore/commit/926f492c)
+
+### Sync
+
+- **Files stay the same across Mac and Windows.** Line endings are kept as written, and a script's executable bit survives a round trip: a file rewritten on Windows keeps its mode on the Mac. Sensitive files are encrypted the same way on both, and a Mac can read what a PC wrote and the other way round. [#cd12de41](https://github.com/Coprimal/dotlore/commit/cd12de41) [#c4a4da4d](https://github.com/Coprimal/dotlore/commit/c4a4da4d)
+- **Names Windows cannot hold are reported, never deleted.** A file such as `CON.md` or `a:b.md`, a name that differs from another only by case, or a name that is not valid text is not written on a PC. It stays on your Mac and in the cloud, and shows under Notices on the PC with the reason. [#86eda7c2](https://github.com/Coprimal/dotlore/commit/86eda7c2) [#c4a4da4d](https://github.com/Coprimal/dotlore/commit/c4a4da4d)
+- **The no-symlink and no-hang protections apply on Windows too.** A project folder is walked without following links or junctions, and a link planted in a cloud file or in a staging path is refused. [#cd12de41](https://github.com/Coprimal/dotlore/commit/cd12de41) [#b32e3362](https://github.com/Coprimal/dotlore/commit/b32e3362)
+
+### Desktop app
+
+- **Wording follows the computer.** On a PC the window says "this PC" and "your other PCs" and shows Windows paths such as `~\DotloreQA\...`; on a Mac it reads exactly as before. A separate Notices entry in the sidebar lists the names a PC cannot hold. [#677200ba](https://github.com/Coprimal/dotlore/commit/677200ba) [#c0014a72](https://github.com/Coprimal/dotlore/commit/c0014a72)
+
 ## v0.10.2 (2026-12-02)
 
 ### Sensitive files
