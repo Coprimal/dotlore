@@ -55,7 +55,7 @@
         "image": "https://dotlore.coprimal.dev/og-image.jpg",
         "description": "Keep AI files and custom patterns out of git, and sync them across your machines through iCloud, Google Drive, Dropbox, OneDrive, or any folder your cloud app syncs.",
         "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "macOS",
+        "operatingSystem": "macOS, Windows",
         "license": "https://opensource.org/licenses/MIT",
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
       }
@@ -142,7 +142,27 @@
               href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg"
               target="_blank"
               rel="noopener noreferrer"
-              >Download</a
+              aria-label="Download for macOS"
+              title="Download for macOS"
+              >Download for macOS</a
+            >
+            <a
+              class="btn btn-outline"
+              href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-x64-setup.exe"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Download for Windows x64"
+              title="Download for Windows x64"
+              >Windows x64</a
+            >
+            <a
+              class="btn btn-outline"
+              href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-arm64-setup.exe"
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Download for Windows ARM64"
+              title="Download for Windows ARM64"
+              >Windows ARM64</a
             >
             <a
               class="btn btn-outline"
@@ -153,10 +173,15 @@
             >
           </div>
           <p class="note note--brew">
-            Or with Homebrew: <code>brew install --cask coprimal/tap/dotlore</code>
+            On macOS, also with Homebrew:
+            <code>brew install --cask coprimal/tap/dotlore</code>
           </p>
           <p class="note">
-            macOS is the current priority. Windows &amp; Linux are coming soon.
+            macOS (universal) and Windows 11 (x64, ARM64). Windows needs
+            <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer"
+              >Git for Windows</a
+            >; the installer is not code-signed, so SmartScreen asks first:
+            choose "More info" → "Run anyway".
           </p>
         </section>
 
@@ -206,6 +231,53 @@
               Desktop app, menu bar status item, and a CLI
               (<code>add</code>, <code>sync</code>, <code>status</code>,
               <code>daemon</code>).
+            </li>
+          </ul>
+        </section>
+
+        <section id="platforms">
+          <h2>macOS and Windows</h2>
+          <p class="section-lead">
+            Syncing works the same on both, and a Mac and a Windows PC can share
+            one cloud folder. What differs:
+          </p>
+          <ul class="what">
+            <li>
+              Builds: macOS universal (Apple silicon and Intel), signed and
+              notarized; Windows 11 x64 and ARM64, not code-signed (SmartScreen:
+              "More info" → "Run anyway").
+            </li>
+            <li>
+              Windows needs
+              <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer"
+                >Git for Windows</a
+              >. On macOS, the system <code>git</code> is used.
+            </li>
+            <li>
+              The Windows installer is per-user: it installs into
+              <code>%LOCALAPPDATA%\Dotlore</code> with no admin rights. A silent
+              <code>/S</code> install also creates a desktop shortcut, which the
+              uninstaller removes. The uninstaller's "Delete the application
+              data" removes <code>%LOCALAPPDATA%\dev.dinhanhthi.dotlore</code>.
+            </li>
+            <li>
+              Start at login: a per-user LaunchAgent on macOS, the per-user
+              <code>Run</code> registry key on Windows.
+            </li>
+            <li>
+              macOS only: the iCloud upload status ("Synced to cloud"), the
+              download of iCloud placeholder files, and the native About panel.
+            </li>
+            <li>
+              The executable bit is kept for your Macs, but cannot be set on
+              Windows.
+            </li>
+            <li>
+              Names Windows cannot hold (reserved device names such as
+              <code>CON.md</code>, a <code>:</code> in a name, a trailing dot or
+              space, names that differ only in case) are reported in the Notices
+              panel and never written on Windows. They are never deleted from
+              your other computers.
             </li>
           </ul>
         </section>

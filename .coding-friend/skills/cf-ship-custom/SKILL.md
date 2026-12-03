@@ -139,14 +139,14 @@ git remote get-url origin          # confirm it is the canonical repo, not a for
 pnpm release --expect-version <version>
 ```
 
-**Run the release with the Bash tool's `run_in_background: true`** and wait for its exit notification. It takes ~25-35 minutes, almost all of it the universal Rust build and Apple's notarization round-trip, which is beyond the 10-minute foreground cap. Never poll it, never start a second run while one is going. `codesign` or `security` can raise a one-time Keychain "Always Allow" prompt on this Mac; a run blocked on it never exits, so if nothing has arrived after ~40 minutes, check for that prompt before assuming a hang.
+**Run the release with the Bash tool's `run_in_background: true`** and wait for its exit notification. The macOS part takes ~25-35 minutes, almost all of it the universal Rust build and Apple's notarization round-trip, and the two Windows cross-builds come on top, which is beyond the 10-minute foreground cap. Never poll it, never start a second run while one is going. `codesign` or `security` can raise a one-time Keychain "Always Allow" prompt on this Mac; a run blocked on it never exits, so if nothing has arrived well past the usual run time, check for that prompt before assuming a hang.
 
 What it does, in order — and it tags only after the build and every check pass:
 
-1. Preflight: `gh auth`, the `origin` repo, `src-tauri/Cargo.toml` version == `<version>`, a non-empty `## v<version>` section in `CHANGELOG.md`; on `main`, clean tree, `HEAD` == `origin/main`, the tag absent locally and on origin; both Apple Rust targets, the Developer ID identity, the App Store Connect key and the Keychain items; push rights on the Homebrew tap `Coprimal/homebrew-tap` and `scripts/publish-cask.sh` executable.
-2. `scripts/build.sh` with Developer ID signing, notarization and updater signing, then checks the built app: version, universal `lipo -archs`, signing authority, stapled ticket, Gatekeeper `Notarized Developer ID`, the tarball and its `.sig`, exactly one versioned `.dmg`, and a generated and validated `latest.json`.
+1. Preflight: `gh auth`, the `origin` repo, `src-tauri/Cargo.toml` version == `<version>`, a non-empty `## v<version>` section in `CHANGELOG.md`; on `main`, clean tree, `HEAD` == `origin/main`, the tag absent locally and on origin; both Apple and both Windows Rust targets (`aarch64-pc-windows-msvc`, `x86_64-pc-windows-msvc`), `cargo xwin` and `makensis`, the Developer ID identity, the App Store Connect key and the Keychain items; push rights on the Homebrew tap `Coprimal/homebrew-tap` and `scripts/publish-cask.sh` executable.
+2. `scripts/build.sh` with Developer ID signing, notarization and updater signing, then `DOTLORE_TARGET=x86_64-pc-windows-msvc` and `DOTLORE_TARGET=aarch64-pc-windows-msvc` `scripts/build.sh` for the two NSIS setup.exe files (updater-signed, not Authenticode-signed). Then it checks the built app: version, universal `lipo -archs`, signing authority, stapled ticket, Gatekeeper `Notarized Developer ID`, the tarball and its `.sig`, exactly one versioned `.dmg`, exactly one `Dotlore_<version>_x64-setup.exe` and one `Dotlore_<version>_arm64-setup.exe`, each with a non-empty `.sig`, and a `latest.json` generated and validated by `scripts/latest_json.py` (`build`, then `check`). makensis always prints `warning 5202: -OUTPUTCHARSET is disabled for non Win32 platforms.` on a Mac: that line is expected and is not a failure.
 3. Re-checks that `HEAD`, the tree and `origin/main` did not move, then creates the tag `v<version>` on the release SHA and pushes it.
-4. Creates a **draft** release with the `CHANGELOG.md` section as notes, uploads the five assets, publishes it, and checks it is GitHub's latest stable release.
+4. Creates a **draft** release with the `CHANGELOG.md` section as notes, uploads the eleven assets, publishes it, and checks it is GitHub's latest stable release.
 5. Dispatches the website deploy: `gh workflow run pages.yml --ref main`. A failed dispatch only warns and prints that command; run it yourself then.
 6. `scripts/publish-cask.sh <version>` writes `Casks/dotlore.rb` to the tap `Coprimal/homebrew-tap` (`brew install --cask coprimal/tap/dotlore`) through the GitHub API, with the sha256 GitHub reports for the release DMG; it does nothing when the tap already has it. Nothing changes in this repo.
 
@@ -173,7 +173,7 @@ tag_sha="$(git ls-remote --tags origin "refs/tags/v<version>" | awk '{print $1}'
 
 gh release view v<version> --json isDraft,isPrerelease,assets
 
-# latest.json must carry a non-empty signature under BOTH platform keys. An empty
+# latest.json must carry a non-empty signature under ALL FIVE platform keys. An empty
 # one is the silent failure mode of updater signing: the release looks complete
 # and every client refuses the update.
 gh release download v<version> -p latest.json -O - | python3 -m json.tool
@@ -184,8 +184,8 @@ xcrun stapler validate "<mounted>/Dotlore.app"                   # expect: The v
 lipo -archs "<mounted>/Dotlore.app/Contents/MacOS/dotlore"       # expect: x86_64 arm64
 ```
 
-- **`isDraft: false`** and **`isPrerelease: false`**, and **five assets**. `isDraft` must be `false` because `/releases/latest` does not serve drafts, which would strand the stable channel on the previous version. `isPrerelease` must be `false` because that is the whole channel mechanism here: the app reads `/releases/latest/download/latest.json`, and GitHub's "latest" excludes prereleases — a stable release published as a prerelease would never reach a single client.
-- **`latest.json` carries a non-empty `signature` under both `darwin-aarch64` and `darwin-x86_64`.** The updater looks up `{target}-{arch}`, so a missing or empty signature for either one is the silent failure above.
+- **`isDraft: false`** and **`isPrerelease: false`**, and **eleven assets**: `Dotlore_<version>_universal.dmg`, `Dotlore-universal.dmg`, `Dotlore.app.tar.gz`, `Dotlore.app.tar.gz.sig`, `Dotlore_<version>_x64-setup.exe`, `Dotlore_<version>_x64-setup.exe.sig`, `Dotlore-windows-x64-setup.exe`, `Dotlore_<version>_arm64-setup.exe`, `Dotlore_<version>_arm64-setup.exe.sig`, `Dotlore-windows-arm64-setup.exe` and `latest.json`. `isDraft` must be `false` because `/releases/latest` does not serve drafts, which would strand the stable channel on the previous version. `isPrerelease` must be `false` because that is the whole channel mechanism here: the app reads `/releases/latest/download/latest.json`, and GitHub's "latest" excludes prereleases — a stable release published as a prerelease would never reach a single client.
+- **`latest.json` carries a non-empty `signature` under all five platform keys: `darwin-aarch64`, `darwin-x86_64`, `darwin-universal`, `windows-x86_64` and `windows-aarch64`.** The updater looks up `{target}-{arch}`, so a missing or empty signature for any one is the silent failure above. The two `windows-*` URLs point at the versioned `Dotlore_<version>_x64-setup.exe` and `Dotlore_<version>_arm64-setup.exe`.
 - The shipped app has **one** binary, `Contents/MacOS/dotlore`.
 - **The Homebrew cask** is at this version: `gh api repos/Coprimal/homebrew-tap/contents/Casks/dotlore.rb --jq .content | base64 -D | grep -qF 'version "<version>"'` succeeds. If it fails and B7 did not already rerun it, run `GH_REPO=Coprimal/dotlore scripts/publish-cask.sh <version>` once and check again. A cask that still fails does not fail B8 (the release is out): report it in B9 as `Homebrew: not updated: <reason>`.
 

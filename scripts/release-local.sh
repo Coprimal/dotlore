@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
 # Release Dotlore from this Mac: build a signed + notarized universal bundle
+# and the two Windows NSIS setup.exe files (x64, arm64; unsigned, updater-signed)
 # through scripts/build.sh, check every artifact, push the tag, publish the
 # GitHub release (draft, upload, publish), dispatch the website deploy and update the
 # Homebrew cask in the tap Coprimal/homebrew-tap (scripts/publish-cask.sh).
@@ -74,6 +75,9 @@ export GH_REPO="$repo"
 # Only the App Store Connect API key path may notarize; an ambient Apple ID or
 # certificate would make Tauri pick another path or run its own keychain import.
 unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+# scripts/build.sh takes its Windows route whenever DOTLORE_TARGET is set; the
+# macOS build must never be skipped by one left in this shell.
+unset DOTLORE_TARGET
 
 tmp="$(mktemp -d)"
 tag_pushed=0
@@ -158,9 +162,15 @@ fi
 if [ "$mode" != "publish-only" ]; then
 	# Fail, not warn: scripts/build.sh degrades to a single-arch bundle.
 	installed="$(rustup target list --installed)"
-	for t in aarch64-apple-darwin x86_64-apple-darwin; do
+	for t in aarch64-apple-darwin x86_64-apple-darwin aarch64-pc-windows-msvc x86_64-pc-windows-msvc; do
 		grep -qx "$t" <<<"$installed" || fail "rust target $t is not installed. Run once: rustup target add $t"
 	done
+	# The Windows route of scripts/build.sh (see CONTRIBUTING "Windows builds").
+	cargo xwin --version >/dev/null 2>&1 || fail "cargo-xwin is not installed. Run once: cargo install --locked cargo-xwin"
+	command -v makensis >/dev/null 2>&1 || fail "makensis is not installed. Run once: brew install nsis"
+	# `brew --prefix llvm` prints the path even when llvm is missing, and the
+	# xwin clang shim would only fail after the macOS build and notarization.
+	[ -x "$(brew --prefix llvm 2>/dev/null)/bin/clang" ] || fail "llvm is not installed. Run once: brew install llvm"
 	identities="$(security find-identity -v -p codesigning)"
 	grep -qF "$identity" <<<"$identities" || fail "signing identity not in the login keychain: $identity"
 	[ -s "$key_path" ] ||
@@ -196,6 +206,15 @@ if [ "$mode" != "publish-only" ]; then
 		TAURI_SIGNING_PRIVATE_KEY="$updater_key_text" \
 		TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$updater_pw" \
 		bash scripts/build.sh
+	# Judged by exit status only: makensis prints "warning 5202" on every Mac
+	# build, so no output line may be read as a failure.
+	for t in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+		echo "==> building $tag for $t"
+		DOTLORE_TARGET="$t" \
+			TAURI_SIGNING_PRIVATE_KEY="$updater_key_text" \
+			TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$updater_pw" \
+			bash scripts/build.sh
+	done
 	unset issuer updater_pw updater_key_text
 fi
 
@@ -236,79 +255,35 @@ shopt -u nullglob
 dmg="${dmgs[0]}"
 [[ "$(basename "$dmg")" == *"_${ver}_"* ]] || fail "$dmg does not carry version $ver"
 
+# The Windows setup.exe files. scripts/build.sh clears each nsis folder before
+# it builds, so exactly one versioned setup.exe and its .sig must be there.
+windows_setup() {
+	local triple="$1" arch="$2" dir setups
+	dir="$target_dir/$triple/release/bundle/nsis"
+	shopt -s nullglob
+	setups=("$dir"/*-setup.exe)
+	shopt -u nullglob
+	[ "${#setups[@]}" -eq 1 ] || fail "expected exactly one setup.exe in $dir, found ${#setups[@]}"
+	[ "${setups[0]}" = "$dir/Dotlore_${ver}_${arch}-setup.exe" ] ||
+		fail "${setups[0]} is not Dotlore_${ver}_${arch}-setup.exe"
+	[ -s "${setups[0]}" ] || fail "${setups[0]} is empty"
+	[ -s "${setups[0]}.sig" ] || fail "missing or empty updater signature: ${setups[0]}.sig"
+	echo "${setups[0]}"
+}
+win_x64="$(windows_setup x86_64-pc-windows-msvc x64)"
+win_arm64="$(windows_setup aarch64-pc-windows-msvc arm64)"
+
 # The updater manifest. Version and tag come from --expect-version, which the
 # Cargo.toml check above already matched.
-python3 - "$ver" "$tag" "$repo" "$app.tar.gz.sig" >"$tmp/latest.json" <<'PY'
-import datetime, json, sys
-
-version, tag, repo, sig_path = sys.argv[1:5]
-signature = open(sig_path).read().strip()
-url = f"https://github.com/{repo}/releases/download/{tag}/Dotlore.app.tar.gz"
-
-# The updater looks up "{target}-{arch}", so BOTH darwin keys must be
-# present even though one universal tarball serves them. darwin-universal
-# is harmless and is what newer clients prefer.
-entry = {"signature": signature, "url": url}
-print(json.dumps({
-    "version": version,
-    "pub_date": datetime.datetime.now(datetime.timezone.utc)
-        .replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-    "platforms": {
-        "darwin-aarch64": entry,
-        "darwin-x86_64": entry,
-        "darwin-universal": entry,
-    },
-}, indent=2))
-PY
-
-python3 - "$tmp/latest.json" "$ver" <<'PY'
-import base64, json, sys
-
-manifest = json.load(open(sys.argv[1]))
-expected = sys.argv[2]
-if manifest["version"] != expected:
-    sys.exit(f"error: latest.json version {manifest['version']!r} != tag version {expected!r}")
-for key in ("darwin-aarch64", "darwin-x86_64"):
-    platform = manifest["platforms"].get(key)
-    if not platform:
-        sys.exit(f"error: latest.json has no {key} entry — the updater would never resolve an update for it.")
-    signature = platform.get("signature", "").strip()
-    if not signature:
-        sys.exit(f"error: latest.json {key} has an empty signature — every client would silently refuse the update.")
-    # The client base64-decodes this string and parses the result as a
-    # minisign signature file. Putting the raw file in instead of its
-    # base64 is the shape mistake that still LOOKS like a signature in
-    # the manifest, and it fails on every client, not in CI.
-    try:
-        decoded = base64.b64decode(signature, validate=True).decode()
-    except Exception as e:
-        sys.exit(f"error: latest.json {key} signature is not valid base64 ({e}) — it must be the .sig file's contents verbatim.")
-    if not decoded.lstrip().startswith("untrusted comment:"):
-        sys.exit(f"error: latest.json {key} signature does not decode to a minisign signature file.")
-    if not platform.get("url", "").startswith("https://"):
-        sys.exit(f"error: latest.json {key} has no https url.")
-
-# Informational, never fatal. plugins.updater.requireSignedVersion is
-# left unset (defaults false) until this line proves the bundler stamps
-# a version into the signature's trusted comment on this toolchain.
-# Turning it on without that would strand every install, exactly the way
-# a wrong pubkey would. Read this in the first release's log, then decide.
-trusted = base64.b64decode(
-    manifest["platforms"]["darwin-aarch64"]["signature"]).decode()
-stamped = [ln for ln in trusted.splitlines() if ln.startswith("trusted comment:")]
-print(f"trusted comment: {stamped[0] if stamped else '(none)'}")
-print("requireSignedVersion is safe to enable"
-      if stamped and "version:" in stamped[0]
-      else "requireSignedVersion must stay off — no version: in the trusted comment")
-
-print("latest.json asserted: both darwin keys present, signatures decode as minisign.")
-PY
+python3 scripts/latest_json.py build "$ver" "$tag" "$repo" \
+	"$app.tar.gz.sig" "$win_x64.sig" "$win_arm64.sig" >"$tmp/latest.json"
+python3 scripts/latest_json.py check "$tmp/latest.json" "$ver"
 
 if [ "$mode" = "build-only" ]; then
 	cp "$tmp/latest.json" "$bundle/latest.json"
 	cat "$bundle/latest.json"
 	echo "build only: every check passed for $tag"
-	for f in "$app" "$app.tar.gz" "$app.tar.gz.sig" "$dmg" "$bundle/latest.json"; do
+	for f in "$app" "$app.tar.gz" "$app.tar.gz.sig" "$dmg" "$win_x64" "$win_x64.sig" "$win_arm64" "$win_arm64.sig" "$bundle/latest.json"; do
 		echo "artifact: $f"
 	done
 	exit 0
@@ -340,9 +315,14 @@ if [ "$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null || echo no
 	gh release delete "$tag" --yes
 fi
 gh release create "$tag" --draft --verify-tag --title "Dotlore v$ver" --notes-file "$tmp/notes.md"
-# The version-less alias the website's Download button links.
+# The version-less aliases the website's Download buttons link.
 cp "$dmg" "$tmp/Dotlore-universal.dmg"
-gh release upload "$tag" "$dmg" "$tmp/Dotlore-universal.dmg" "$app.tar.gz" "$app.tar.gz.sig" "$tmp/latest.json"
+cp "$win_x64" "$tmp/Dotlore-windows-x64-setup.exe"
+cp "$win_arm64" "$tmp/Dotlore-windows-arm64-setup.exe"
+gh release upload "$tag" "$dmg" "$tmp/Dotlore-universal.dmg" "$app.tar.gz" "$app.tar.gz.sig" \
+	"$win_x64" "$win_x64.sig" "$tmp/Dotlore-windows-x64-setup.exe" \
+	"$win_arm64" "$win_arm64.sig" "$tmp/Dotlore-windows-arm64-setup.exe" \
+	"$tmp/latest.json"
 gh release edit "$tag" --draft=false
 
 # /releases/latest serves neither drafts nor prereleases.
