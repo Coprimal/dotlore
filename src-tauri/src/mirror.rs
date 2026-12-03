@@ -25,8 +25,8 @@ use sha2::{Digest, Sha256};
 
 use crate::crypt::{self, IdentityHandle, Recipient};
 use crate::nofollow::{
-    is_unsafe_open, list_dir, listing_replace_hook, open_chain, open_child, open_dir_nofollow,
-    open_root_dir, read_dir_fd, replace_hook,
+    held_open, in_use, is_unsafe_open, list_dir, listing_replace_hook, open_chain, open_child,
+    open_dir_nofollow, open_root_dir, read_dir_fd, replace_hook,
 };
 #[cfg(test)]
 use crate::nofollow::{with_listing_hook, with_replace_hook};
@@ -75,6 +75,11 @@ pub struct MirrorReport {
     /// incoming waits to be applied, and the next pass that can compare
     /// captures the live file (an edit made meanwhile included).
     pub locked: Vec<PathBuf>,
+    /// Windows: wanted files and folders another program holds open
+    /// without sharing them (or refuses to let this app read). Opaque like
+    /// evicted files: not read, not pruned from staging, retried by the next
+    /// pass. Always empty elsewhere.
+    pub in_use: Vec<PathBuf>,
 }
 
 /// Keeps sensitive files out of capture when a project `!` line re-included
@@ -263,7 +268,11 @@ pub struct Locked {
 
 impl std::fmt::Display for Locked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<_> = self.paths.iter().map(|p| p.display().to_string()).collect();
+        let names: Vec<_> = self
+            .paths
+            .iter()
+            .map(|p| crate::portable::git_rel(p))
+            .collect();
         write!(
             f,
             "encrypted files wait for the password (locked, or sealed to another key): {}",
@@ -741,15 +750,24 @@ fn mirror_root(
                 if let Some(cache) = cache {
                     cache.entries.remove(rel);
                 }
-                copy_held(root, rel, &dst, hold, codec)?
+                copy_held(root, rel, &dst, hold, codec)
             }
             (None, Some(codec), cache) => {
-                copy_if_changed_codec(root, rel, &dst, walked, cache, codec, &mut locked)?
+                copy_if_changed_codec(root, rel, &dst, walked, cache, codec, &mut locked)
             }
             (None, None, Some(cache)) => {
-                copy_if_changed_cached(root, rel, &dst, walked, Some(cache))?
+                copy_if_changed_cached(root, rel, &dst, walked, Some(cache))
             }
-            (None, None, None) => copy_if_changed(root, rel, &dst)?,
+            (None, None, None) => copy_if_changed(root, rel, &dst),
+        };
+        let copied = match copied {
+            // Windows: taken (or locked) by another program since the walk;
+            // staging keeps its copy until the next pass.
+            Err(e) if in_use(&*e, true) => {
+                report.in_use.push(rel.clone());
+                continue;
+            }
+            other => other?,
         };
         match copied {
             Some(changed) => report.changed |= changed,
@@ -873,14 +891,21 @@ pub fn apply_to_root_codec(
         let expected = snap
             .get(rel)
             .ok_or_else(|| anyhow!("no apply expectation for {}", rel.display()))?;
-        let current = match current_state(&target)? {
-            Some(state) => state,
+        let current = match current_state(&target) {
+            Ok(Some(state)) => state,
             // A directory where a file belongs, or a file where a parent
-            // directory belongs: never ours to replace.
-            None => {
+            // directory belongs: never ours to replace. Windows: or a file
+            // another program holds open without sharing it, retried next
+            // cycle.
+            Ok(None) => {
                 skipped.push(rel.clone());
                 continue;
             }
+            Err(e) if in_use(&*e, false) => {
+                skipped.push(rel.clone());
+                continue;
+            }
+            Err(e) => return Err(e),
         };
 
         // Evicted by macOS: its bytes are still in iCloud, so neither a
@@ -890,6 +915,13 @@ pub fn apply_to_root_codec(
             continue;
         }
         if &current != expected {
+            skipped.push(rel.clone());
+            continue;
+        }
+        // Windows: a live file another program holds open without sharing
+        // delete cannot be replaced or removed. Skipped before its trash
+        // copy, so retries never pile up copies; retried next cycle.
+        if current.is_some() && held_open(&target) {
             skipped.push(rel.clone());
             continue;
         }
@@ -910,9 +942,18 @@ pub fn apply_to_root_codec(
                         if let Some(old) = &current {
                             keep_in_trash(trash, rel, old)?;
                         }
-                        match plain {
-                            Some(bytes) => write_atomic_bytes(&bytes, exec_of(&md), &target)?,
-                            None => write_atomic(&src, &target)?,
+                        let written = match plain {
+                            Some(bytes) => write_atomic_bytes(&bytes, exec_of(&md), &target),
+                            None => write_atomic(&src, &target),
+                        };
+                        match written {
+                            Ok(()) => {}
+                            // Windows: taken by another program after the
+                            // probe above (the rename over it is refused).
+                            Err(e) if in_use(&*e, true) && held_open(&target) => {
+                                skipped.push(rel.clone())
+                            }
+                            Err(e) => return Err(e),
                         }
                     }
                     _ => skipped.push(rel.clone()),
@@ -925,6 +966,7 @@ pub fn apply_to_root_codec(
                 match fs::remove_file(&target) {
                     Ok(()) => {}
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) if in_use(&e, true) && held_open(&target) => skipped.push(rel.clone()),
                     Err(e) => {
                         return Err(e).with_context(|| format!("removing {}", target.display()))
                     }
@@ -1260,9 +1302,25 @@ fn walk(
 ) -> Result<()> {
     // Missing tracked directories are ordinary deletions; a missing or
     // unsafe root has nothing to list and nothing to mark.
-    let (dir, names) = match list_at(root, parent, rel)? {
-        None => return Ok(()),
-        Some(Err(())) => {
+    let (dir, names) = match list_at(root, parent, rel) {
+        // Off unix `mirror_root` found the root through Win32, which drops a
+        // trailing dot or space (`<root>.` reaches `<root>`), while the walk
+        // opens each name exactly: a root it cannot find was never listed,
+        // and reading it as empty would make the pass delete all of staging.
+        #[cfg(not(unix))]
+        Ok(None) if rel.as_os_str().is_empty() => bail!(
+            "tracked root {} cannot be opened by its exact name",
+            root.display()
+        ),
+        Ok(None) => return Ok(()),
+        // Windows: a folder another program has (see `MirrorReport::in_use`).
+        Err(e) if !rel.as_os_str().is_empty() && in_use(&*e, true) => {
+            opaque.insert(rel.to_path_buf());
+            report.in_use.push(rel.to_path_buf());
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+        Ok(Some(Err(()))) => {
             // Off unix the root is opened as a no-follow chain from its
             // volume's root, so a link (junction, symlink, mount point) or a
             // file on the root's own path makes it unsafe here although
@@ -1282,7 +1340,7 @@ fn walk(
             }
             return Ok(());
         }
-        Some(Ok(listed)) => listed,
+        Ok(Some(Ok(listed))) => listed,
     };
     // A placeholder is staging-private and skipped below; the file it stands
     // for is not in the listing at all.
@@ -1306,7 +1364,27 @@ fn walk(
             continue;
         }
         let child = rel.join(&name);
-        let (node, key) = inspect_at(root, &dir, &child)?;
+        let (node, key) = match inspect_at(root, &dir, &child) {
+            Ok(found) => found,
+            // Windows: a file another program has (see `MirrorReport::in_use`).
+            // Only a path the walk would read counts: an ignored or
+            // unlisted one (a session lock file) is skipped as before.
+            Err(e) if in_use(&*e, true) => {
+                let as_file = entries.contains_rel(&child)
+                    && !ignore
+                        .matched_path_or_any_parents(&child, false)
+                        .is_ignore();
+                let as_dir = (entries.contains_rel(&child)
+                    || entries.has_tracked_descendant(&child))
+                    && !ignore.matched_path_or_any_parents(&child, true).is_ignore();
+                if as_file || as_dir {
+                    opaque.insert(child.clone());
+                    report.in_use.push(child);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         match node {
             Node::Missing => {}
             Node::Opaque => mark_opaque(&child, opaque, report),
@@ -1549,6 +1627,7 @@ fn copy_if_changed_cached(
     // before the read, is the live key a compare records.
     let mut src = match open_chain(root, rel, false) {
         Ok(f) => f,
+        Err(e) if in_use(&e, true) => return Err(e.into()),
         Err(_) => return Ok(None),
     };
     let md = src.metadata()?;
@@ -1611,6 +1690,7 @@ fn copy_if_changed_codec(
     // The same from-root, no-follow read as `copy_if_changed_cached`.
     let mut src = match open_chain(root, rel, false) {
         Ok(f) => f,
+        Err(e) if in_use(&e, true) => return Err(e.into()),
         Err(_) => return Ok(None),
     };
     let md = src.metadata()?;
@@ -1695,6 +1775,7 @@ fn copy_held(
     // The same from-root, no-follow read as `copy_if_changed_cached`.
     let mut src = match open_chain(root, rel, false) {
         Ok(f) => f,
+        Err(e) if in_use(&e, true) => return Err(e.into()),
         Err(_) => return Ok(None),
     };
     let md = src.metadata()?;
@@ -3990,6 +4071,37 @@ mod tests {
             assert_eq!(m.bytes, 0, "{}", bad.display());
         }
         assert_eq!(fs::read(outside.join("inner/docs/a.md")).unwrap(), SENTINEL);
+    }
+
+    /// Bug regression: `<root>.` (and `<root> `) reaches the root through
+    /// Win32, which drops a trailing dot or space, while the no-follow walk
+    /// opens the name exactly and finds nothing. The pass fails; it never
+    /// reads the root as empty and prunes staging.
+    #[cfg(windows)]
+    #[test]
+    fn a_root_reached_only_through_a_win32_alias_fails_the_pass_windows() {
+        let td = TempDir::new().unwrap();
+        let (root, staging) = dirs(&td);
+        put(&root.join("docs/a.md"), "live");
+        to_staging(&root, &staging, &["docs/"], "");
+        assert_eq!(fs::read(staging.join("docs/a.md")).unwrap(), b"live");
+
+        for alias in [".", " "] {
+            let mut bad = root.clone().into_os_string();
+            bad.push(alias);
+            let bad = PathBuf::from(bad);
+            assert!(fs::symlink_metadata(&bad).unwrap().is_dir(), "{bad:?}");
+            let got = root_to_staging(
+                &bad,
+                &staging,
+                &tracked(&["docs/"]),
+                "",
+                Limits::default(),
+                None,
+            );
+            assert!(got.is_err(), "{bad:?}: {got:?}");
+            assert_eq!(fs::read(staging.join("docs/a.md")).unwrap(), b"live");
+        }
     }
 
     #[cfg(windows)]

@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod engine;
 pub mod git;
 pub mod mirror;
+pub mod portable;
 pub mod project;
 pub mod repo;
 pub mod settings;

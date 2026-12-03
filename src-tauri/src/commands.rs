@@ -1966,7 +1966,7 @@ fn utf8_text(bytes: &[u8], binary: bool) -> Option<String> {
 
 fn sibling_dto(view: &SiblingView, me: &str, binary: bool) -> SiblingDto {
     SiblingDto {
-        path: view.path.to_string_lossy().into_owned(),
+        path: crate::portable::git_rel(&view.path),
         device_name: view.loser_name.clone(),
         is_me: view.loser_id8 == me,
         text: utf8_text(&view.bytes, binary),
@@ -1990,7 +1990,7 @@ pub(crate) fn resolution_dto(
     let binary = binary_mode(snap);
     Ok(ResolutionDto {
         slug: snap.slug.clone(),
-        live: snap.live.to_string_lossy().into_owned(),
+        live: crate::portable::git_rel(&snap.live),
         live_text: utf8_text(&snap.live_bytes, binary),
         binary,
         live_bytes_len: snap.live_bytes.len(),
@@ -2045,9 +2045,13 @@ fn picker_rel_ok(rel: &str) -> bool {
 
 /// Rels are `/`-joined by contract. On Windows `\` is a separator and `:`
 /// names a drive or an NTFS alternate data stream, so a rel holding either is
-/// refused. Both are legal in Mac names.
+/// refused, as is any part Windows reads as another name or a device: one
+/// ending in a dot or a space (`notes.md.` opens `notes.md`), a reserved
+/// device name (`CON`, `docs/aux.md`), every other
+/// [`crate::portable::name_issue`]. All are legal in Mac names.
 fn windows_path_form(rel: &str) -> bool {
-    cfg!(windows) && (rel.contains('\\') || rel.contains(':'))
+    cfg!(windows)
+        && (rel.contains('\\') || rel.contains(':') || crate::portable::name_issue(rel).is_some())
 }
 
 /// [`windows_path_form`] for the commands whose rel is checked further down
@@ -2063,7 +2067,7 @@ fn refuse_windows_path_form(rel: &str) -> Result<(), String> {
 fn skipped_dto(rows: &[(PathBuf, u64)]) -> Vec<SkippedFileDto> {
     rows.iter()
         .map(|(p, n)| SkippedFileDto {
-            rel: p.to_string_lossy().into_owned(),
+            rel: crate::portable::git_rel(p),
             bytes: *n,
         })
         .collect()
@@ -2874,7 +2878,7 @@ mod tests {
         fs::create_dir(&dotlore).unwrap();
         assert_eq!(
             cloud_folder_target(provider.path()),
-            dotlore.canonicalize().unwrap()
+            crate::portable::canonicalize(&dotlore).unwrap()
         );
     }
 
@@ -3363,6 +3367,11 @@ mod tests {
             "docs\\a.md",
             "notes.md:x",
             "docs/a:b.md",
+            "notes.md.",
+            "notes.md ",
+            "docs /a.md",
+            "CON",
+            "docs/aux.md",
         ];
         let mut accepted = Vec::new();
         for rel in forms {
@@ -3424,6 +3433,11 @@ mod tests {
             "docs\\a.md",
             "notes.md:x",
             "docs/a.md:x",
+            "notes.md.",
+            "docs/a.md ",
+            "docs./a.md",
+            "NUL",
+            "docs/com1.md",
         ];
         let mut accepted = Vec::new();
         for rel in forms {
@@ -4124,6 +4138,31 @@ mod tests {
         assert!(dto.secret, "a sticky resolution is not marked Secret");
     }
 
+    /// Windows: the live file's rel reaches the Secret patterns through a
+    /// `\`-joined path. A pattern with a `/` still matches it while locked
+    /// (a live-only file has no sealed staged copy, so only the pattern
+    /// can gate it); a file beside it that no pattern names still reads.
+    #[cfg(windows)]
+    #[test]
+    fn a_secret_pattern_with_a_slash_gates_a_subfolder_file_while_locked() {
+        let (mut fx, key) = encrypted_fixture();
+        let (home, slug) = (fx.engine.home.clone(), fx.slug.clone());
+        fx.engine
+            .set_sensitive_patterns(vec!["sub/deep/*.txt".into()])
+            .unwrap();
+        write(&fx, "sub/deep/token.txt", b"fresh\n");
+        write(&fx, "sub/deep/plain.md", b"plain\n");
+        fx.engine.lock();
+        assert!(key.read().unwrap().is_none());
+
+        assert_eq!(
+            read_tracked_file(&home, &key, &slug, "sub/deep/token.txt").map(drop),
+            Err(LOCKED.to_string())
+        );
+        let plain = read_tracked_file(&home, &key, &slug, "sub/deep/plain.md").unwrap();
+        assert_eq!(plain.text.as_deref(), Some("plain\n"));
+    }
+
     #[test]
     fn a_wrong_password_does_not_unlock() {
         let (fx, key) = encrypted_fixture();
@@ -4364,7 +4403,7 @@ mod tests {
             ..Default::default()
         };
         cfg.save(home.path()).unwrap();
-        let user_home = user.path().canonicalize().unwrap();
+        let user_home = crate::portable::canonicalize(user.path()).unwrap();
         let shared: SharedEngine = Arc::new(Mutex::new(
             Engine::new(home.path(), &user_home, cfg).unwrap(),
         ));

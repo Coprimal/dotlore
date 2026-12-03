@@ -4,10 +4,11 @@
 //! following a link (unix: `openat` with `O_NOFOLLOW`; Windows: `NtCreateFile`
 //! relative to the parent handle with `FILE_OPEN_REPARSE_POINT`), so a link
 //! swapped in anywhere along the path cannot redirect the walk. Also holds
-//! the byte <-> path conversions for git's `-z` output.
+//! the path -> byte conversion for git arguments (`crate::portable` reads
+//! git's `-z` output).
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(unix)]
 mod imp {
@@ -231,21 +232,23 @@ mod imp {
     use anyhow::{Context, Result};
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-        FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
     };
     use windows_sys::Win32::Foundation::{
-        RtlNtStatusToDosError, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES,
-        ERROR_PATH_NOT_FOUND, HANDLE, NTSTATUS, STATUS_DELETE_PENDING,
-        STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING,
+        RtlNtStatusToDosError, ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND,
+        ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+        HANDLE, NTSTATUS, STATUS_DELETE_PENDING, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileAttributeTagInfo, FileBasicInfo, FileIdBothDirectoryInfo,
+        FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileIdBothDirectoryInfo,
         FileIdBothDirectoryRestartInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
-        FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, SYNCHRONIZE,
+        SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO,
+        FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, SYNCHRONIZE,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -335,6 +338,16 @@ mod imp {
     /// `NtCreateFile` of `name` relative to `parent`, opening an existing
     /// file only.
     fn nt_open(parent: &File, name: &[u16], options: u32) -> io::Result<OwnedHandle> {
+        nt_open_as(parent, name, ACCESS, options)
+    }
+
+    /// [`nt_open`] with the access rights `access`.
+    fn nt_open_as(
+        parent: &File,
+        name: &[u16],
+        access: u32,
+        options: u32,
+    ) -> io::Result<OwnedHandle> {
         let bytes =
             u16::try_from(name.len() * 2).map_err(|_| invalid("path component too long"))?;
         let object_name = UNICODE_STRING {
@@ -357,7 +370,7 @@ mod imp {
         let status = unsafe {
             NtCreateFile(
                 &mut handle,
-                ACCESS,
+                access,
                 &attributes,
                 &mut iosb,
                 std::ptr::null(),
@@ -508,6 +521,47 @@ mod imp {
         handle_stat(&f)
     }
 
+    /// Whether `e`, or an I/O error in its source chain, says another
+    /// program has the file: open without sharing it
+    /// (`ERROR_SHARING_VIOLATION`) or with a range locked
+    /// (`ERROR_LOCK_VIOLATION`), and with `denied` also
+    /// `ERROR_ACCESS_DENIED`. Such a path is retried next cycle, never an
+    /// error and never read as a deletion.
+    pub(crate) fn in_use(e: &(dyn std::error::Error + 'static), denied: bool) -> bool {
+        std::iter::successors(Some(e), |e| e.source())
+            .filter_map(|e| e.downcast_ref::<io::Error>())
+            .filter_map(io::Error::raw_os_error)
+            .any(|c| {
+                c == ERROR_SHARING_VIOLATION as i32
+                    || c == ERROR_LOCK_VIOLATION as i32
+                    || (denied && c == ERROR_ACCESS_DENIED as i32)
+            })
+    }
+
+    /// Whether the existing, writable regular file `path` is held open by
+    /// another program that refuses its replacement or deletion (opened
+    /// without `FILE_SHARE_DELETE`): an open of the name itself (never
+    /// through a link) for `DELETE` with full sharing fails with a sharing
+    /// violation or access denied. A missing, read-only or non-regular file
+    /// is not "in use": its write fails or succeeds as before.
+    pub(crate) fn held_open(path: &Path) -> bool {
+        match fs::symlink_metadata(path) {
+            Ok(md) if md.is_file() && !md.permissions().readonly() => {}
+            _ => return false,
+        }
+        match fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(SHARE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(_) => false,
+            Err(e) => e.raw_os_error().is_some_and(|c| {
+                c == ERROR_SHARING_VIOLATION as i32 || c == ERROR_ACCESS_DENIED as i32
+            }),
+        }
+    }
+
     /// The volume's root directory (`C:\`, `\\?\C:\`, `\\server\share\`).
     fn open_volume_root(volume: &OsStr) -> io::Result<File> {
         let open = |flags: u32| {
@@ -574,6 +628,43 @@ mod imp {
         } else {
             open_chain(root, rel, true)
         }
+    }
+
+    /// Delete the file `rel` under `root`. Every folder on the way is opened
+    /// without following a link, and the last step is opened on the name
+    /// itself (`FILE_OPEN_REPARSE_POINT`), so a link there is removed, never
+    /// what it points at; a folder is refused. The NT open takes the name
+    /// exactly as given (no trailing dot or space is dropped), but an 8.3
+    /// short name still opens its long name: the caller passes only names
+    /// this computer can hold. `NotFound` when the name is missing.
+    pub(crate) fn remove_file(root: &Path, rel: &Path) -> io::Result<()> {
+        let name = rel
+            .file_name()
+            .ok_or_else(|| invalid("path has no file name"))?;
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        let dir = open_dir_nofollow(root, parent)?;
+        let wide = step_name(name)?;
+        let file = nt_open_as(
+            &dir,
+            &wide,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        )?;
+        let gone = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: `file` is open with DELETE access and `gone` is one
+        // FILE_DISPOSITION_INFO record, the size passed.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&gone as *const FILE_DISPOSITION_INFO).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// List `rel` through a no-follow directory handle. `None` is missing.
@@ -667,9 +758,21 @@ pub(crate) use imp::{
 
 #[cfg(windows)]
 pub(crate) use imp::{
-    handle_stat, is_unsafe_open, list_dir, open_chain, open_child, open_dir_nofollow,
-    open_root_dir, path_stat, read_dir_fd, HandleStat,
+    handle_stat, held_open, in_use, is_unsafe_open, list_dir, open_chain, open_child,
+    open_dir_nofollow, open_root_dir, path_stat, read_dir_fd, remove_file, HandleStat,
 };
+
+/// Windows only (see the Windows `in_use`): never true here.
+#[cfg(not(windows))]
+pub(crate) fn in_use(_: &(dyn std::error::Error + 'static), _denied: bool) -> bool {
+    false
+}
+
+/// Windows only (see the Windows `held_open`): never true here.
+#[cfg(not(windows))]
+pub(crate) fn held_open(_: &Path) -> bool {
+    false
+}
 
 #[cfg(test)]
 thread_local! {
@@ -727,23 +830,6 @@ where
     match out {
         Ok(v) => v,
         Err(e) => std::panic::resume_unwind(e),
-    }
-}
-
-/// The path git printed as raw bytes (`-z` output). Unix paths are bytes, so
-/// this is exact; elsewhere a path is text, so only UTF-8 converts and any
-/// other bytes are an error.
-pub(crate) fn path_from_bytes(bytes: &[u8]) -> io::Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Ok(std::ffi::OsStr::from_bytes(bytes).into())
-    }
-    #[cfg(not(unix))]
-    {
-        std::str::from_utf8(bytes)
-            .map(PathBuf::from)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 }
 
@@ -848,6 +934,7 @@ mod tests {
     use std::fs::{self, File};
     use std::io::{ErrorKind, Read};
     use std::os::windows::fs::{symlink_dir, symlink_file};
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const SENTINEL: &[u8] = b"OUTSIDE-ROOT-SENTINEL";
@@ -1093,6 +1180,23 @@ mod tests {
             read_all(open_child(&dir, OsStr::new("ok.md"), false).unwrap()),
             b"ok"
         );
+    }
+
+    /// A listing is read in 64 KiB batches: a folder whose names take many
+    /// of them is still listed whole (a missed name would read as a
+    /// deletion).
+    #[test]
+    fn a_listing_longer_than_one_batch_is_read_whole_windows() {
+        let td = TempDir::new().unwrap();
+        let root = td.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let want: Vec<String> = (0..3000)
+            .map(|i| format!("{i:05}-{}", "n".repeat(120)))
+            .collect();
+        for name in &want {
+            File::create(root.join(name)).unwrap();
+        }
+        assert_eq!(names(&root, ""), want);
     }
 
     #[test]

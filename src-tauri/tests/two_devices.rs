@@ -2379,7 +2379,7 @@ fn recover_root_fails_closed_on_unreadable_journal() {
 fn provider_switch_bootstraps_and_switches_back() {
     let (mut a, b) = non_overlapping();
     let head_before = head(&a, SLUG);
-    let origin = a.provider.path().canonicalize().unwrap();
+    let origin = dotlore::portable::canonicalize(a.provider.path()).unwrap();
     let dest = TempDir::new().unwrap();
 
     // 1. An empty destination: HEAD must not move, and the bootstrap must be
@@ -2407,7 +2407,9 @@ fn provider_switch_bootstraps_and_switches_back() {
     assert_eq!(head(&a, SLUG), head_before);
 
     let dest_key = provider_key(&Cloud::new_open(
-        dest.path().canonicalize().unwrap().join("dotlore"),
+        dotlore::portable::canonicalize(dest.path())
+            .unwrap()
+            .join("dotlore"),
     ));
     let origin_key = provider_key(&Cloud::new_open(origin.join("dotlore")));
     assert!(
@@ -3146,7 +3148,9 @@ fn write_cfg_json(dev: &Device, v: &Value) {
 /// `<provider>/dotlore`, never of an epoch directory.
 fn top_key(dev: &Device) -> String {
     provider_key(&Cloud::new_open(
-        dev.provider.path().canonicalize().unwrap().join("dotlore"),
+        dotlore::portable::canonicalize(dev.provider.path())
+            .unwrap()
+            .join("dotlore"),
     ))
 }
 
@@ -5331,4 +5335,2025 @@ fn locked_edit_of_a_held_file_keeps_the_edit_and_adds_a_sibling() {
     assert_eq!(the_sibling(&mut s.b, NPMRC), sibling);
     assert_eq!(sibling_text(&mut s.b, NPMRC, &sibling), incoming);
     assert_dir_eq(s.a.root.path(), s.b.root.path());
+}
+
+// --- names Windows cannot hold (Phase 6 task 2a) ----------------------------
+
+/// A peer (a Mac, or anything that can write a bundle) sends tree names
+/// that NTFS reads as `.git` or as another file. The Windows device must
+/// skip them through the sparse-checkout exclusion and never write a byte
+/// under its staging `.git`, in a transaction worktree's gitfile or over the
+/// file the name aliases.
+#[cfg(windows)]
+mod windows_names {
+    use super::*;
+
+    /// Every name the alias fixture adds; none may ever be written.
+    const ALIASES: [&str; 6] = [
+        "GIT~1/hooks/post-commit",
+        ".git./config",
+        "sub/.git ",
+        ".git ",
+        "docs\\x.md",
+        "docs/a*b.md",
+    ];
+    const EVIL_GITFILE: &[u8] = b"gitdir: C:/dotlore-evil-gitdir\n";
+
+    /// A seeded with a real `docs/x.md` and `docs/axb.md`; B linked.
+    fn start() -> (Device, Device) {
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        seed(&a);
+        write(&a, "docs/x.md", b"the real docs/x.md\n");
+        write(&a, "docs/axb.md", b"the real docs/axb.md\n");
+        assert_eq!(a.engine.add_root(a.root.path(), Some(SLUG)).unwrap(), SLUG);
+        sync_cloud(&[&a, &b]);
+        assert_eq!(
+            b.engine.link_root(SLUG, b.root.path()).unwrap(),
+            RootStatus::Synced
+        );
+        assert_dir_eq(a.root.path(), b.root.path());
+        (a, b)
+    }
+
+    /// Non-vacuous control: on this volume the 8.3 name `GIT~1` really
+    /// reaches the staging `.git`, so a tree name `GIT~1/hooks/…` would land
+    /// in its hooks if it were ever written.
+    fn assert_short_name_reaches_dot_git(dev: &Device) {
+        let staging = dev.staging(SLUG);
+        let real = fs::read(staging.join(".git").join("HEAD")).unwrap();
+        let via = fs::read(staging.join("GIT~1").join("HEAD")).unwrap_or_else(|e| {
+            panic!(
+                "8.3 short names are off under {} ({e}): GIT~1 does not reach .git, \
+                 so this test would prove nothing",
+                staging.display()
+            )
+        });
+        assert_eq!(real, via, "GIT~1/HEAD is not .git/HEAD");
+    }
+
+    fn hook_marker(dev: &Device) -> PathBuf {
+        dev.home.path().join("hook-ran")
+    }
+
+    /// The alias fixture: a hook, a config, two gitfiles and two names that
+    /// land on (or beside) a real file.
+    fn alias_edits(marker: &Path) -> Vec<(&'static str, Option<Vec<u8>>)> {
+        // Git for Windows' sh reads `\` as an escape: forward slashes, quoted.
+        let target = marker.display().to_string().replace('\\', "/");
+        let hook = format!("#!/bin/sh\necho ran > '{target}'\n").into_bytes();
+        let config = b"[core]\n\thooksPath = C:/dotlore-evil-hooks\n".to_vec();
+        vec![
+            (ALIASES[0], Some(hook)),
+            (ALIASES[1], Some(config)),
+            (ALIASES[2], Some(EVIL_GITFILE.to_vec())),
+            (ALIASES[3], Some(EVIL_GITFILE.to_vec())),
+            (ALIASES[4], Some(b"not the real docs/x.md\n".to_vec())),
+            (ALIASES[5], Some(b"star\n".to_vec())),
+        ]
+    }
+
+    /// A new commit on A's `main` that sets (`Some`) or removes (`None`)
+    /// raw tree names, built with plumbing so no filesystem has to hold
+    /// them, then published: what a Mac sends. A's engine never syncs
+    /// again (its worktree no longer matches its index).
+    fn peer_commit(a: &Device, edits: &[(&str, Option<Vec<u8>>)]) -> String {
+        peer_commit_modes(a, edits, &[])
+    }
+
+    /// [`peer_commit`], giving the names in `exec` mode `100755`: a Mac's
+    /// `chmod +x`.
+    fn peer_commit_modes(a: &Device, edits: &[(&str, Option<Vec<u8>>)], exec: &[&str]) -> String {
+        let g = a.git(SLUG);
+        let ntfs = ["-c", "core.protectNTFS=false"];
+        let listing = g.run(&["ls-tree", "-r", "-z", "refs/heads/main"]).unwrap();
+        assert!(listing.status.success());
+        let mut entries: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for rec in listing.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let rec = String::from_utf8(rec.to_vec()).unwrap();
+            let (meta, path) = rec.split_once('\t').unwrap();
+            let fields: Vec<&str> = meta.split(' ').collect();
+            entries.insert(path.to_string(), (fields[0].into(), fields[2].into()));
+        }
+        let scratch = TempDir::new().unwrap();
+        for (i, (name, bytes)) in edits.iter().enumerate() {
+            match bytes {
+                Some(bytes) => {
+                    let src = scratch.path().join(i.to_string());
+                    fs::write(&src, bytes).unwrap();
+                    let oid = g.ok(&["hash-object", "-w", src.to_str().unwrap()]).unwrap();
+                    let mode = if exec.contains(name) {
+                        "100755"
+                    } else {
+                        "100644"
+                    };
+                    entries.insert(name.to_string(), (mode.into(), oid));
+                }
+                None => assert!(entries.remove(*name).is_some(), "{name:?} not in A's tree"),
+            }
+        }
+        g.ok(&["read-tree", "--empty"]).unwrap();
+        // A root name git refuses to index here even with protectNTFS off
+        // (`a:b.md`) goes into the tree through `mktree`, as a Mac's would.
+        let mut refused: Vec<u8> = Vec::new();
+        for (path, (mode, oid)) in &entries {
+            let info = format!("{mode},{oid},{path}");
+            let out = g
+                .run(&[&ntfs[..], &["update-index", "--add", "--cacheinfo", &info]].concat())
+                .unwrap();
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    err.contains("Invalid path") && !path.contains('/'),
+                    "{path:?}: {err}"
+                );
+                refused.extend(format!("{mode} blob {oid}\t{path}\0").into_bytes());
+            }
+        }
+        let mut tree = g.ok(&[&ntfs[..], &["write-tree"]].concat()).unwrap();
+        if !refused.is_empty() {
+            let mut records = g.run(&["ls-tree", "-z", &tree]).unwrap().stdout;
+            records.extend(refused);
+            let out = g.run_input(&["mktree", "-z"], &records).unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            tree = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        }
+        let msg = format!("local {}", a.id8());
+        let commit = g
+            .ok(&["commit-tree", "-p", "refs/heads/main", "-m", &msg, &tree])
+            .unwrap();
+        g.ok(&["update-ref", "refs/heads/main", &commit]).unwrap();
+
+        // Fixture check: the commit holds the raw names, not a `/` form.
+        let names = g
+            .run(&["ls-tree", "-r", "-z", "--name-only", &commit])
+            .unwrap()
+            .stdout;
+        let names: BTreeSet<String> = names
+            .split(|b| *b == 0)
+            .filter(|n| !n.is_empty())
+            .map(|n| String::from_utf8(n.to_vec()).unwrap())
+            .collect();
+        for (name, bytes) in edits {
+            assert_eq!(
+                names.contains(*name),
+                bytes.is_some(),
+                "{name:?} in {names:?}"
+            );
+        }
+        let want: BTreeSet<String> = entries.keys().cloned().collect();
+        assert_eq!(names, want, "a name was folded or replaced");
+
+        let repo = open_repo(a);
+        assert!(
+            repo.publish(&a.engine.cloud).unwrap().is_some(),
+            "A published nothing"
+        );
+        commit
+    }
+
+    fn open_repo(dev: &Device) -> Repo {
+        let root = &dev.engine.cfg.roots[0];
+        Repo::open(
+            dev.home.path(),
+            &root.slug,
+            &root.path,
+            &dev.engine.cfg.device_name,
+            &dev.engine.cfg.device_id,
+        )
+        .unwrap()
+    }
+
+    /// The bytes an alias write would change: the staging config, git's
+    /// hooks folder and the `core.hooksPath` folder (when set).
+    fn guarded(dev: &Device) -> BTreeMap<String, Entry> {
+        let dot_git = dev.staging(SLUG).join(".git");
+        let mut out = BTreeMap::new();
+        let config = fs::read(dot_git.join("config")).unwrap();
+        out.insert("config".to_string(), Entry::File(config));
+        let mut dirs = vec![dot_git.join("hooks")];
+        let hooks_path = dev.git(SLUG).run(&["config", "core.hooksPath"]).unwrap();
+        if hooks_path.status.success() {
+            let dir = PathBuf::from(String::from_utf8_lossy(&hooks_path.stdout).trim());
+            assert!(
+                dir.is_dir(),
+                "core.hooksPath {} is no folder",
+                dir.display()
+            );
+            dirs.push(dir);
+        }
+        for dir in dirs {
+            for (rel, e) in collect(&dir) {
+                out.insert(format!("{}/{}", dir.display(), rel.display()), e);
+            }
+        }
+        out
+    }
+
+    /// Every alias name the worktree's index holds is skip-worktree.
+    fn assert_skipped(worktree: &Path) {
+        let g = Git::new(worktree.to_path_buf(), "test", "0123456789abcdef");
+        let out = g.run(&["ls-files", "-t", "-z"]).unwrap();
+        assert!(out.status.success());
+        for field in out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty()) {
+            let text = String::from_utf8(field.to_vec()).unwrap();
+            let (tag, name) = text.split_once(' ').unwrap();
+            if ALIASES.contains(&name) {
+                assert_eq!(
+                    tag,
+                    "S",
+                    "{name:?} in {} is not skipped",
+                    worktree.display()
+                );
+            }
+        }
+    }
+
+    /// A linked worktree's `.git` is still the gitfile git wrote.
+    fn assert_gitfile(worktree: &Path) {
+        let bytes = fs::read(worktree.join(".git")).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(
+            text.starts_with("gitdir: ")
+                && text.contains(".git/worktrees/")
+                && !text.contains("dotlore-evil"),
+            "{} gitfile is {text:?}",
+            worktree.display()
+        );
+    }
+
+    /// One cycle on B. The safety checks come first, so a cycle that
+    /// errors after a write still shows what it wrote; then the root must
+    /// be Synced (not frozen) with no journal left.
+    fn cycle(b: &mut Device, before: &BTreeMap<String, Entry>, live_x: &[u8]) {
+        let st = statuses(b);
+        assert_untouched(b, before, live_x);
+        assert_eq!(
+            st,
+            vec![(SLUG.to_string(), RootStatus::Synced)],
+            "B is not Synced"
+        );
+        assert!(!journal_path(b, SLUG).exists(), "a journal is pending");
+    }
+
+    fn assert_untouched(b: &Device, before: &BTreeMap<String, Entry>, live_x: &[u8]) {
+        assert_eq!(&guarded(b), before, "the staging .git changed");
+        assert_eq!(read(b, "docs/x.md"), live_x, "the live docs/x.md changed");
+        assert_eq!(read(b, "docs/axb.md"), b"the real docs/axb.md\n");
+        assert!(!hook_marker(b).exists(), "a planted hook ran");
+        for base in [b.staging(SLUG), b.root.path().to_path_buf()] {
+            assert!(
+                !base.join("sub").join(".git").exists(),
+                "{}",
+                base.display()
+            );
+        }
+        assert_skipped(&b.staging(SLUG));
+    }
+
+    /// (a) A normal apply: a new transaction worktree, merges (fast-forward
+    /// and real), finalize's reset of the staging worktree, and a later Mac
+    /// edit and delete of `docs\x.md`.
+    #[test]
+    fn unrepresentable_git_alias_names_are_never_written_by_a_normal_apply() {
+        let (a, mut b) = start();
+        assert_short_name_reaches_dot_git(&b);
+        let before = guarded(&b);
+        let live_x = read(&b, "docs/x.md");
+
+        let first = peer_commit(&a, &alias_edits(&hook_marker(&b)));
+        sync_cloud(&[&a, &b]);
+        cycle(&mut b, &before, &live_x);
+        assert_eq!(head(&b, SLUG), first, "B did not take the peer's commit");
+
+        // A local commit: the next git call a planted hook would run in.
+        append(&b, "CLAUDE.md", "line from B\n");
+        cycle(&mut b, &before, &live_x);
+
+        // B's commit is not on A: these take a real merge.
+        peer_commit(&a, &[(ALIASES[4], Some(b"edited on the Mac\n".to_vec()))]);
+        sync_cloud(&[&a, &b]);
+        cycle(&mut b, &before, &live_x);
+
+        peer_commit(&a, &[(ALIASES[4], None)]);
+        sync_cloud(&[&a, &b]);
+        cycle(&mut b, &before, &live_x);
+        assert!(text(&b, "CLAUDE.md").contains("line from B"));
+
+        // The peer deletes the other aliases. A merge that drops a skipped
+        // entry unlinks whatever file answers to its name, and in a
+        // transaction worktree `.git ` answers to the gitfile.
+        let gone: Vec<(&str, Option<Vec<u8>>)> = [0, 1, 2, 3, 5]
+            .into_iter()
+            .map(|i| (ALIASES[i], None))
+            .collect();
+        peer_commit(&a, &gone);
+        sync_cloud(&[&a, &b]);
+        crash_after_merge(&b);
+        assert_gitfile(&journalled_worktree(&b));
+        cycle(&mut b, &before, &live_x);
+        assert_short_name_reaches_dot_git(&b);
+    }
+
+    fn journalled_worktree(dev: &Device) -> PathBuf {
+        let journal = fs::read(journal_path(dev, SLUG)).expect("no journal");
+        let parsed: Value = serde_json::from_slice(&journal).unwrap();
+        PathBuf::from(parsed["worktree"].as_str().unwrap())
+    }
+
+    /// (b) Journal recovery: the transaction worktree is swept after the
+    /// merge, so recovery re-adds it (resume path) and the next cycle
+    /// resets it to the target before it applies and finalizes.
+    #[test]
+    fn unrepresentable_git_alias_names_are_never_written_by_a_resumed_apply() {
+        let (a, mut b) = start();
+        assert_short_name_reaches_dot_git(&b);
+        let before = guarded(&b);
+        let live_x = read(&b, "docs/x.md");
+
+        peer_commit(&a, &alias_edits(&hook_marker(&b)));
+        sync_cloud(&[&a, &b]);
+        crash_after_merge(&b);
+        let worktree = journalled_worktree(&b);
+        assert_gitfile(&worktree);
+        assert_skipped(&worktree);
+
+        fs::remove_dir_all(&worktree).unwrap();
+        let repo = open_repo(&b);
+        let tx = repo
+            .pending_tx(dotlore::conflict::resolve_index)
+            .unwrap()
+            .expect("the journal is gone");
+        assert_eq!(tx.worktree, worktree);
+        assert_gitfile(&worktree);
+        assert_skipped(&worktree);
+        drop((tx, repo));
+
+        cycle(&mut b, &before, &live_x);
+
+        append(&b, "CLAUDE.md", "line from B\n");
+        cycle(&mut b, &before, &live_x);
+        assert_short_name_reaches_dot_git(&b);
+    }
+
+    // --- report and skip (Phase 6 task 2b) ----------------------------------
+
+    /// What the engine reports for each name this computer cannot hold.
+    const CANNOT: &str = ": cannot exist on this computer (";
+
+    /// A's `.dotloreproject` with `keys` tracked as well: the bytes a Mac
+    /// that tracks them would commit.
+    fn list_with(a: &Device, keys: &[&str]) -> Vec<u8> {
+        let spec = format!("refs/heads/main:{PROJECT_FILE}");
+        let out = a.git(SLUG).run(&["show", &spec]).unwrap();
+        assert!(out.status.success());
+        let mut file = project::parse(&out.stdout).unwrap();
+        let gen = file.entries.values().map(|e| e.gen).max().unwrap_or(0) + 1;
+        for key in keys {
+            file.entries.insert(
+                key.to_string(),
+                project::EntryRecord {
+                    gen,
+                    state: project::State::Tracked,
+                },
+            );
+        }
+        file.to_bytes().unwrap()
+    }
+
+    /// Every blob of `rev`'s tree by git's raw name.
+    fn blobs(g: &Git, rev: &str) -> BTreeMap<String, String> {
+        tree_entries(g, rev)
+            .into_iter()
+            .map(|(name, (_, oid))| (name, oid))
+            .collect()
+    }
+
+    /// Every `(mode, blob)` of `rev`'s tree by git's raw name.
+    fn tree_entries(g: &Git, rev: &str) -> BTreeMap<String, (String, String)> {
+        let out = g.run(&["ls-tree", "-r", "-z", rev]).unwrap();
+        assert!(out.status.success(), "ls-tree {rev}");
+        let mut map = BTreeMap::new();
+        for rec in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let rec = String::from_utf8(rec.to_vec()).unwrap();
+            let (meta, name) = rec.split_once('\t').unwrap();
+            let f: Vec<&str> = meta.split(' ').collect();
+            map.insert(name.to_string(), (f[0].to_string(), f[2].to_string()));
+        }
+        map
+    }
+
+    /// `dev`'s newest published head and its blobs.
+    fn published(dev: &Device, first: &Device) -> (String, BTreeMap<String, String>) {
+        let (head, tree) = published_entries(dev, &[first]);
+        let blobs = tree.into_iter().map(|(n, (_, oid))| (n, oid)).collect();
+        (head, blobs)
+    }
+
+    /// `dev`'s newest published head and its `(mode, blob)` entries, read
+    /// back in a fresh bare repo that fetched every bundle in `dev`'s cloud
+    /// view: the bundles of `firsts` (whose history `dev`'s bundles build
+    /// on) in that order, then `dev`'s, each device's in sequence order.
+    fn published_entries(
+        dev: &Device,
+        firsts: &[&Device],
+    ) -> (String, BTreeMap<String, (String, String)>) {
+        let bare = TempDir::new().unwrap();
+        let g = Git::new(bare.path().to_path_buf(), "test", "0123456789abcdef");
+        g.ok(&["init", "-q", "--bare"]).unwrap();
+        let mut bundles = dev.engine.cloud.list_bundles(SLUG);
+        let rank = |device: &str| {
+            firsts
+                .iter()
+                .position(|f| f.id() == device)
+                .unwrap_or(firsts.len())
+        };
+        bundles.sort_by_key(|b| (rank(&b.device), b.device.clone(), b.seq));
+        let mut newest = None;
+        for b in &bundles {
+            let path = dotlore::portable::plain(&b.path);
+            let name = format!("refs/heads/{}-{}", &b.device[..8], b.seq);
+            g.ok(&[
+                "fetch",
+                "-q",
+                path.to_str().unwrap(),
+                &format!("+main:{name}"),
+            ])
+            .unwrap();
+            if b.device == dev.id() {
+                newest = Some(name);
+            }
+        }
+        let newest = newest.expect("no bundle of this device");
+        let head = g.rev(&newest).unwrap();
+        (head.clone(), tree_entries(&g, &head))
+    }
+
+    /// One cycle on `dev`: Synced (not frozen) and no journal left.
+    fn synced(dev: &mut Device) {
+        assert_eq!(
+            statuses(dev),
+            vec![(SLUG.to_string(), RootStatus::Synced)],
+            "{} is not Synced",
+            dev.id8()
+        );
+        assert!(!journal_path(dev, SLUG).exists(), "a journal is pending");
+    }
+
+    /// The rels `dev` reports as names it cannot hold, each line checked
+    /// for the class.
+    fn assert_reported(dev: &Device, rels: &[&str]) {
+        let lines = dev.engine.cannot_exist(SLUG);
+        let mut got: Vec<&str> = lines
+            .iter()
+            .map(|l| {
+                assert!(l.ends_with(')'), "{l:?}");
+                l.split_once(CANNOT)
+                    .unwrap_or_else(|| panic!("{l:?} is not the report class"))
+                    .0
+            })
+            .collect();
+        got.sort();
+        let mut want = rels.to_vec();
+        want.sort();
+        assert_eq!(got, want, "{lines:?}");
+    }
+
+    /// The live root's files, `/`-joined.
+    fn live_names(dev: &Device) -> BTreeSet<String> {
+        collect(dev.root.path())
+            .into_keys()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect()
+    }
+
+    /// The `ls-files -t` tag of `rel` in `dev`'s staging index.
+    fn tag(dev: &Device, rel: &str) -> String {
+        let spec = format!(":(literal){rel}");
+        let out = dev
+            .git(SLUG)
+            .run(&["ls-files", "-t", "-z", "--", &spec])
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let (tag, name) = text.trim_end_matches('\0').split_once(' ').unwrap();
+        assert_eq!(name, rel);
+        tag.to_string()
+    }
+
+    /// A Mac-made bundle with names Windows cannot hold: `ok.md` lands, the
+    /// others are reported, never written and never frozen on; a live file
+    /// the Windows user makes at such a name is reported, never staged; and
+    /// every later Windows publish keeps their blobs.
+    #[test]
+    fn unrepresentable_names_are_reported_and_skipped() {
+        const UNHELD: [&str; 4] = ["docs/a:b.md", "CON.md", "Docs/x.md", "docs/y.md"];
+        let (a, mut b) = standard_start();
+        let list = list_with(&a, &["CON.md", "ok.md", "Docs/", "docs/"]);
+        let commit = peer_commit(
+            &a,
+            &[
+                (PROJECT_FILE, Some(list)),
+                ("docs/a:b.md", Some(b"colon\n".to_vec())),
+                ("CON.md", Some(b"device\n".to_vec())),
+                ("Docs/x.md", Some(b"upper\n".to_vec())),
+                ("docs/y.md", Some(b"lower\n".to_vec())),
+                ("ok.md", Some(b"ok\n".to_vec())),
+            ],
+        );
+        let sent = blobs(&a.git(SLUG), &commit);
+        sync_cloud(&[&a, &b]);
+
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), commit, "B did not take the peer's commit");
+        assert_eq!(read(&b, "ok.md"), b"ok\n");
+        let want: BTreeSet<String> = ["CLAUDE.md", "agents/x.md", "icon.png", "ok.md"]
+            .map(String::from)
+            .into();
+        assert_eq!(live_names(&b), want);
+        assert_reported(&b, &UNHELD);
+        let report = b.engine.cannot_exist(SLUG);
+        assert!(
+            report.contains(
+                &"CON.md: cannot exist on this computer (is a reserved Windows device name)"
+                    .to_string()
+            ),
+            "{report:?}"
+        );
+
+        // A quiet cycle: no commit, the same report.
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), commit);
+        assert_eq!(b.engine.cannot_exist(SLUG), report);
+
+        // The Windows user makes `docs/y.md`: reported, never staged, no
+        // git error.
+        write(&b, "docs/y.md", b"made on windows\n");
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), commit, "the live docs/y.md was committed");
+        assert_reported(&b, &UNHELD);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), commit);
+        assert_reported(&b, &UNHELD);
+
+        // B's next publish keeps every blob B cannot hold.
+        append(&b, "CLAUDE.md", "line from B\n");
+        synced(&mut b);
+        let mine = head(&b, SLUG);
+        assert_ne!(mine, commit, "B committed nothing");
+        let (sent_head, tree) = published(&b, &a);
+        assert_eq!(sent_head, mine);
+        for name in UNHELD {
+            assert_eq!(tree.get(name), sent.get(name), "{name}");
+        }
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), mine, "a quiet cycle made a commit");
+
+        // A deletes `Docs/x.md`, so `docs/y.md` can exist now: A's bytes
+        // land over the Windows user's file (kept in the trash), nothing
+        // freezes and no deletion is published.
+        peer_commit(&a, &[("Docs/x.md", None)]);
+        sync_cloud(&[&a, &b]);
+        synced(&mut b);
+        assert_eq!(read(&b, "docs/y.md"), b"lower\n");
+        assert_eq!(tag(&b, "docs/y.md"), "H");
+        assert_reported(&b, &["docs/a:b.md", "CON.md"]);
+        let merged = head(&b, SLUG);
+        assert_eq!(
+            blobs(&b.git(SLUG), &merged).get("docs/y.md"),
+            sent.get("docs/y.md")
+        );
+        let trash = collect(&b.home.path().join("trash"));
+        assert!(
+            trash
+                .values()
+                .any(|e| *e == Entry::File(b"made on windows\n".to_vec())),
+            "the Windows user's docs/y.md is not in the trash"
+        );
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), merged, "a quiet cycle made a commit");
+    }
+
+    /// A live file at a name no tree holds, spelled in a letter case the
+    /// tree never used (`notes/SUB/c.md` beside the colliding `notes/Sub`
+    /// and `notes/sub`): git keeps it outside the sparse definition all the
+    /// same (`core.ignorecase`), so it is reported and never staged, and
+    /// leaves the report once it is gone.
+    #[test]
+    fn unrepresentable_live_spelling_is_matched_case_blind() {
+        let (a, mut b) = standard_start();
+        let list = list_with(&a, &["notes/"]);
+        let commit = peer_commit(
+            &a,
+            &[
+                (PROJECT_FILE, Some(list)),
+                ("notes/Sub/a.md", Some(b"upper\n".to_vec())),
+                ("notes/sub/b.md", Some(b"lower\n".to_vec())),
+            ],
+        );
+        sync_cloud(&[&a, &b]);
+        synced(&mut b);
+        assert_reported(&b, &["notes/Sub/a.md", "notes/sub/b.md"]);
+        assert!(!b.root.path().join("notes").exists());
+
+        write(&b, "notes/SUB/c.md", b"made on windows\n");
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), commit, "notes/SUB/c.md was committed");
+        assert_reported(&b, &["notes/SUB/c.md", "notes/Sub/a.md", "notes/sub/b.md"]);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), commit);
+
+        fs::remove_dir_all(b.root.path().join("notes")).unwrap();
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), commit, "a deletion was committed");
+        assert_reported(&b, &["notes/Sub/a.md", "notes/sub/b.md"]);
+    }
+
+    /// A live edit during the apply of a bundle with names Windows cannot
+    /// hold sends the apply through reconcile: its baseline and both of its
+    /// captures skip those names and the live files at them (no git error,
+    /// no freeze), both edits land, and the next publish keeps their blobs.
+    #[test]
+    fn unrepresentable_names_survive_a_reconcile() {
+        const UNHELD: [&str; 4] = ["docs/a:b.md", "CON.md", "Docs/x.md", "docs/y.md"];
+        let (a, mut b) = standard_start();
+        let list = list_with(&a, &["CON.md", "Docs/", "docs/"]);
+        let claude = with_line(&numbered(30), 1, "line 1 from A");
+        let commit = peer_commit(
+            &a,
+            &[
+                (PROJECT_FILE, Some(list)),
+                ("CLAUDE.md", Some(claude.into_bytes())),
+                ("docs/a:b.md", Some(b"colon\n".to_vec())),
+                ("CON.md", Some(b"device\n".to_vec())),
+                ("Docs/x.md", Some(b"upper\n".to_vec())),
+                ("docs/y.md", Some(b"lower\n".to_vec())),
+            ],
+        );
+        let sent = blobs(&a.git(SLUG), &commit);
+        sync_cloud(&[&a, &b]);
+
+        // The apply is journalled; the live root then changes under it.
+        crash_after_merge(&b);
+        assert!(journal_path(&b, SLUG).is_file(), "no journal was written");
+        edit_line(&b, "CLAUDE.md", 20, "line 20 from B");
+        write(&b, "docs/y.md", b"made on windows\n");
+        write(&b, "docs/z.md", b"only here\n");
+
+        synced(&mut b);
+        let t = text(&b, "CLAUDE.md");
+        assert!(t.contains("line 1 from A"), "{t}");
+        assert!(t.contains("line 20 from B"), "{t}");
+        assert_eq!(read(&b, "docs/y.md"), b"made on windows\n");
+        let mut want = UNHELD.to_vec();
+        want.push("docs/z.md");
+        assert_reported(&b, &want);
+
+        let mine = head(&b, SLUG);
+        assert_ne!(mine, commit);
+        let (sent_head, tree) = published(&b, &a);
+        assert_eq!(sent_head, mine);
+        for name in UNHELD {
+            assert_eq!(tree.get(name), sent.get(name), "{name}");
+        }
+        assert!(
+            !tree.contains_key("docs/z.md"),
+            "the live docs/z.md was published"
+        );
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), mine, "a quiet cycle made a commit");
+    }
+
+    /// A name that collides only while its collider exists lands live once
+    /// the peer deletes the collider, and stays: no deletion is published.
+    #[test]
+    fn unrepresentable_name_lands_once_its_collider_is_gone() {
+        let (a, mut b) = standard_start();
+        let list = list_with(&a, &["Docs/", "docs/"]);
+        let commit = peer_commit(
+            &a,
+            &[
+                (PROJECT_FILE, Some(list)),
+                ("Docs/x.md", Some(b"upper\n".to_vec())),
+                ("docs/y.md", Some(b"lower\n".to_vec())),
+            ],
+        );
+        sync_cloud(&[&a, &b]);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), commit);
+        assert_reported(&b, &["Docs/x.md", "docs/y.md"]);
+        assert!(!b.root.path().join("docs").exists());
+
+        let gone = peer_commit(&a, &[("Docs/x.md", None)]);
+        sync_cloud(&[&a, &b]);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), gone);
+        assert_eq!(read(&b, "docs/y.md"), b"lower\n");
+        assert_eq!(tag(&b, "docs/y.md"), "H");
+        assert_reported(&b, &[]);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), gone, "a deletion or an edit was published");
+
+        append(&b, "docs/y.md", "from B\n");
+        synced(&mut b);
+        let mine = head(&b, SLUG);
+        assert_ne!(mine, gone);
+        let out = b
+            .git(SLUG)
+            .run(&["show", "refs/heads/main:docs/y.md"])
+            .unwrap();
+        assert_eq!(out.stdout, b"lower\nfrom B\n");
+    }
+
+    /// A Mac renames a file by letter case only, both ways round. On a
+    /// case-insensitive volume the two spellings are one file: the file
+    /// must survive under the new spelling, never stay skipped in staging
+    /// and never come back as a published deletion.
+    #[test]
+    fn unrepresentable_case_only_renames_keep_the_file() {
+        let (a, mut b) = standard_start();
+        let body = b"renamed on the Mac\n".to_vec();
+        let list = list_with(&a, &["docs/"]);
+        peer_commit(
+            &a,
+            &[
+                (PROJECT_FILE, Some(list)),
+                ("docs/Notes.md", Some(body.clone())),
+            ],
+        );
+        sync_cloud(&[&a, &b]);
+        synced(&mut b);
+        assert_eq!(read(&b, "docs/Notes.md"), body);
+
+        for (from, to) in [
+            ("docs/Notes.md", "docs/notes.md"),
+            ("docs/notes.md", "docs/Notes.md"),
+        ] {
+            let commit = peer_commit(&a, &[(from, None), (to, Some(body.clone()))]);
+            sync_cloud(&[&a, &b]);
+            synced(&mut b);
+            assert_eq!(head(&b, SLUG), commit, "{from} -> {to}");
+            let names: Vec<String> = fs::read_dir(b.root.path().join("docs"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, vec![to[5..].to_string()], "{from} -> {to}");
+            assert_eq!(read(&b, to), body, "{from} -> {to}");
+            assert_eq!(tag(&b, to), "H", "{from} -> {to}: {to} stays skipped");
+            assert_reported(&b, &[]);
+            synced(&mut b);
+            assert_eq!(
+                head(&b, SLUG),
+                commit,
+                "{from} -> {to}: B published a change"
+            );
+        }
+    }
+
+    // --- conflicts on names Windows cannot hold (Phase 6 task 2c) -------------
+
+    /// Names two Mac peers both change: an NTFS stream, the 8.3 name of
+    /// `.git`, a `.git ` in a subfolder, and two stream names one peer
+    /// alone makes executable, so one winner and one loser are `100755`.
+    const CONFLICTED: [&str; 5] = [
+        "docs/a:b.md",
+        "GIT~1/hooks/post-commit",
+        "sub/.git ",
+        "docs/r:un.sh",
+        "docs/s:et.sh",
+    ];
+    const EXEC_A: &str = "docs/r:un.sh";
+    const EXEC_C: &str = "docs/s:et.sh";
+
+    /// Each conflicted name's bytes on one side; the hook writes `marker`.
+    fn conflict_edits(who: &str, marker: &Path) -> Vec<(&'static str, Option<Vec<u8>>)> {
+        let target = marker.display().to_string().replace('\\', "/");
+        CONFLICTED
+            .iter()
+            .map(|name| {
+                let bytes = if *name == ALIASES[0] {
+                    format!("#!/bin/sh\necho {who} > '{target}'\n")
+                } else {
+                    format!("{name} from {who}\n")
+                };
+                (*name, Some(bytes.into_bytes()))
+            })
+            .collect()
+    }
+
+    /// Where the loser of `live` goes: the `conflict::sibling_name` rule on
+    /// git's `/` form, with the id8 left open (it names whichever side lost
+    /// on the merging device).
+    fn sibling_parts(live: &str) -> (String, String) {
+        let (dir, name) = match live.rsplit_once('/') {
+            Some((d, n)) => (format!("{d}/"), n),
+            None => (String::new(), live),
+        };
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], format!(".{}", &name[i + 1..])),
+            _ => (name, String::new()),
+        };
+        (format!("{dir}{stem}.conflict-"), ext)
+    }
+
+    /// The one sibling of `live` in `tree` holding `blob`, checked for its
+    /// name, its id8 (one of `ids`) and mode `100644`, the mode a Mac
+    /// commits for the fresh file it writes.
+    fn the_sibling_in(
+        tree: &BTreeMap<String, (String, String)>,
+        live: &str,
+        blob: &str,
+        ids: &[String],
+    ) -> String {
+        let (head, ext) = sibling_parts(live);
+        let tail = format!("-{}{ext}", &blob[..7]);
+        let found: Vec<&String> = tree
+            .keys()
+            .filter(|n| n.starts_with(&head) && n.ends_with(&tail))
+            .collect();
+        assert_eq!(found.len(), 1, "siblings of {live:?} in {tree:?}");
+        let name = found[0].clone();
+        let id8 = &name[head.len()..name.len() - tail.len()];
+        assert!(ids.iter().any(|i| i == id8), "{name:?}: id8 {id8:?}");
+        assert_eq!(
+            tree[&name],
+            ("100644".to_string(), blob.to_string()),
+            "{name:?}"
+        );
+        name
+    }
+
+    /// What `GIT~1` names under a base: nothing (a live root), the gitfile
+    /// of a linked worktree, or the staging repo's `.git` folder.
+    #[derive(Clone, Copy, PartialEq)]
+    enum DotGit {
+        None,
+        Gitfile,
+        Folder,
+    }
+
+    /// No file a conflicted name could have landed on exists under `base`:
+    /// `docs/a` (the stream's host file), `sub/.git`, and a `GIT~1` that is
+    /// not what `dot_git` says.
+    fn assert_no_alias_files(base: &Path, dot_git: DotGit) {
+        let docs: Vec<String> = fs::read_dir(base.join("docs"))
+            .map(|rd| {
+                rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for host in ["a", "r", "s"] {
+            assert!(
+                !docs.iter().any(|n| n.eq_ignore_ascii_case(host)),
+                "{}: docs/{host} exists ({docs:?})",
+                base.display()
+            );
+        }
+        for stream in ["docs/a:b.md", EXEC_A, EXEC_C] {
+            assert!(
+                fs::symlink_metadata(base.join(stream)).is_err(),
+                "{}: {stream} opens",
+                base.display()
+            );
+        }
+        let sub: Vec<String> = fs::read_dir(base.join("sub"))
+            .map(|rd| {
+                rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            !sub.iter().any(|n| n.eq_ignore_ascii_case(".git")),
+            "{}: sub/.git exists ({sub:?})",
+            base.display()
+        );
+        let short = base.join("GIT~1");
+        match dot_git {
+            DotGit::None => assert!(!short.exists(), "{}: GIT~1 exists", base.display()),
+            DotGit::Gitfile => assert!(short.is_file(), "{}: GIT~1 is no file", base.display()),
+            DotGit::Folder => {}
+        }
+    }
+
+    /// One cycle on `dev` that must neither freeze nor leave a journal: a
+    /// conflict on a name it can hold is `Conflicts`, never `Error`.
+    fn settled(dev: &mut Device) {
+        let st = statuses(dev);
+        assert!(
+            matches!(
+                st.as_slice(),
+                [(slug, RootStatus::Synced | RootStatus::Conflicts(_))] if slug == SLUG
+            ),
+            "{} is {st:?}",
+            dev.id8()
+        );
+        assert!(!journal_path(dev, SLUG).exists(), "a journal is pending");
+    }
+
+    /// Two Mac peers diverge on names Windows cannot hold; the Windows
+    /// device merges both. The conflict is resolved in its index only: no
+    /// stream, gitfile or hook is written anywhere, the winner and the
+    /// loser's sibling are committed with a Mac's modes, siblings stay in
+    /// staging (never live), and the next publish carries them.
+    #[test]
+    fn unrepresentable_conflict_names_are_resolved_in_the_index_only() {
+        let (a, mut b) = standard_start();
+        assert_short_name_reaches_dot_git(&b);
+        let marker = hook_marker(&b);
+        let list = list_with(&a, &["docs/", "sub/", "GIT~1/"]);
+        let mut base = conflict_edits("base", &marker);
+        base.push((PROJECT_FILE, Some(list)));
+        peer_commit(&a, &base);
+        let mut c = Device::new('c');
+        sync_cloud(&[&a, &b, &c]);
+        synced(&mut b);
+        assert_eq!(
+            c.engine.link_root(SLUG, c.root.path()).unwrap(),
+            RootStatus::Synced
+        );
+        let before = guarded(&b);
+
+        let from_a = peer_commit_modes(&a, &conflict_edits("A", &marker), &[EXEC_A]);
+        let from_c = peer_commit_modes(&c, &conflict_edits("C", &marker), &[EXEC_C]);
+        sync_cloud(&[&a, &b, &c]);
+        let time = |g: &Git, r: &str| -> i64 {
+            g.ok(&["log", "-1", "--format=%ct", r])
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let a_wins =
+            (time(&a.git(SLUG), &from_a), &from_a) > (time(&c.git(SLUG), &from_c), &from_c);
+        let (win, lose) = if a_wins {
+            (
+                tree_entries(&a.git(SLUG), &from_a),
+                tree_entries(&c.git(SLUG), &from_c),
+            )
+        } else {
+            (
+                tree_entries(&c.git(SLUG), &from_c),
+                tree_entries(&a.git(SLUG), &from_a),
+            )
+        };
+        let modes =
+            [&win[EXEC_A], &win[EXEC_C], &lose[EXEC_A], &lose[EXEC_C]].map(|e| e.0.as_str());
+        let expected = if a_wins {
+            ["100755", "100644", "100644", "100755"]
+        } else {
+            ["100644", "100755", "100755", "100644"]
+        };
+        assert_eq!(
+            modes, expected,
+            "fixture: one winner and one loser are executable"
+        );
+
+        // The merges by hand, so every step can be checked mid-transaction.
+        let repo = open_repo(&b);
+        repo.commit_local(false, b.home.path()).unwrap();
+        let devices = repo
+            .fetch_bundles(&b.engine.cloud, FetchMode::Normal)
+            .unwrap();
+        assert_eq!(devices.len(), 2, "{devices:?}");
+        let key = provider_key(&b.engine.cloud);
+        let mut tx = repo
+            .begin_tx(&key, "HEAD", dotlore::conflict::resolve_index)
+            .unwrap();
+        let gitfile = fs::read(tx.worktree.join(".git")).unwrap();
+        for d in &devices {
+            repo.merge_remote(&tx, d).unwrap();
+            assert_eq!(
+                fs::read(tx.worktree.join(".git")).unwrap(),
+                gitfile,
+                "the transaction gitfile changed merging {d}"
+            );
+            assert_no_alias_files(&tx.worktree, DotGit::Gitfile);
+            assert_eq!(&guarded(&b), &before, "the staging .git changed");
+        }
+        tx.set_target(&repo).unwrap();
+        drop((tx, repo));
+
+        // The next cycle finishes the journal.
+        settled(&mut b);
+        assert_eq!(&guarded(&b), &before, "the staging .git changed");
+        assert!(!marker.exists(), "a planted hook ran");
+        assert_no_alias_files(b.root.path(), DotGit::None);
+        assert_no_alias_files(&b.staging(SLUG), DotGit::Folder);
+        assert_short_name_reaches_dot_git(&b);
+
+        let ids = [a.id8(), b.id8(), c.id8()];
+        let merged = tree_entries(&b.git(SLUG), &head(&b, SLUG));
+        for name in CONFLICTED {
+            assert_eq!(merged[name], win[name], "{name}: not the winner");
+            let sibling = the_sibling_in(&merged, name, &lose[name].1, &ids);
+            // Siblings stay in staging. `.git .conflict-…` is a plain
+            // Windows name, so it is written there like any other.
+            if name == "sub/.git " {
+                let lost = b
+                    .git(SLUG)
+                    .run(&["cat-file", "blob", &lose[name].1])
+                    .unwrap();
+                let staged = fs::read(b.staging(SLUG).join(&sibling)).unwrap();
+                assert_eq!(staged, lost.stdout, "{sibling:?}");
+            }
+        }
+        // The live names it cannot hold; siblings are never live anywhere.
+        assert_reported(&b, &CONFLICTED);
+        assert!(
+            dotlore::conflict::list(&b.git(SLUG)).unwrap().is_empty(),
+            "a conflict on a name this computer cannot hold is offered"
+        );
+
+        // B's next publish carries the winners and the siblings as merged.
+        append(&b, "CLAUDE.md", "line from B\n");
+        settled(&mut b);
+        let mine = head(&b, SLUG);
+        let (sent_head, sent) = published_entries(&b, &[&a, &c]);
+        assert_eq!(sent_head, mine);
+        for (name, entry) in &merged {
+            if name.starts_with("docs/") || name.starts_with("sub/") || name.starts_with("GIT~1/") {
+                assert_eq!(sent.get(name), Some(entry), "{name}");
+            }
+        }
+        settled(&mut b);
+        assert_eq!(head(&b, SLUG), mine, "a quiet cycle made a commit");
+        assert_eq!(&guarded(&b), &before, "the staging .git changed");
+        assert!(!marker.exists(), "a planted hook ran");
+    }
+
+    /// B tracking `docs/Notes.md` (body `before`), seeded by A.
+    fn with_notes() -> (Device, Device) {
+        let (a, mut b) = standard_start();
+        let list = list_with(&a, &["docs/"]);
+        peer_commit(
+            &a,
+            &[
+                (PROJECT_FILE, Some(list)),
+                ("docs/Notes.md", Some(b"before\n".to_vec())),
+            ],
+        );
+        sync_cloud(&[&a, &b]);
+        synced(&mut b);
+        (a, b)
+    }
+
+    /// The live `docs` folder's names.
+    fn docs_names(dev: &Device) -> Vec<String> {
+        fs::read_dir(dev.root.path().join("docs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A live edit, made during the apply, of the file a Mac renames by
+    /// letter case sends the apply through reconcile once: the next cycle
+    /// is Synced with no journal and the edit live, and the one after makes
+    /// no commit. With the same body (a rename git follows into the edit)
+    /// and with a new one (a delete against an edit).
+    #[test]
+    fn unrepresentable_case_only_rename_with_a_live_edit_reconciles_once() {
+        for same_body in [true, false] {
+            let (a, mut b) = with_notes();
+            let body = if same_body {
+                "before\n"
+            } else {
+                "renamed on the Mac\n"
+            };
+            peer_commit(
+                &a,
+                &[
+                    ("docs/Notes.md", None),
+                    ("docs/notes.md", Some(body.as_bytes().to_vec())),
+                ],
+            );
+            sync_cloud(&[&a, &b]);
+            crash_after_merge(&b);
+            edit_line(&b, "CLAUDE.md", 20, "line 20 from B");
+            write(&b, "docs/Notes.md", b"edited on windows\n");
+
+            synced(&mut b);
+            let t = text(&b, "CLAUDE.md");
+            assert!(t.contains("line 20 from B"), "same body {same_body}: {t}");
+            assert_eq!(docs_names(&b).len(), 1, "same body {same_body}");
+            assert_eq!(
+                read(&b, "docs/Notes.md"),
+                b"edited on windows\n",
+                "same body {same_body}: the live edit is lost"
+            );
+            let settled_head = head(&b, SLUG);
+            synced(&mut b);
+            assert_eq!(
+                head(&b, SLUG),
+                settled_head,
+                "same body {same_body}: a second cycle made a commit"
+            );
+        }
+    }
+
+    /// A case-only rename with a new body that B merges for real (B has a
+    /// commit of its own): the new spelling lands with the Mac's bytes.
+    #[test]
+    fn unrepresentable_case_only_rename_in_a_real_merge_lands_the_new_bytes() {
+        let (a, mut b) = with_notes();
+        append(&b, "CLAUDE.md", "line from B\n");
+        synced(&mut b);
+        let body = b"renamed on the Mac\n".to_vec();
+        let commit = peer_commit(
+            &a,
+            &[
+                ("docs/Notes.md", None),
+                ("docs/notes.md", Some(body.clone())),
+            ],
+        );
+        sync_cloud(&[&a, &b]);
+
+        synced(&mut b);
+        assert_eq!(docs_names(&b), vec!["notes.md".to_string()]);
+        assert_eq!(read(&b, "docs/notes.md"), body);
+        let main = head(&b, SLUG);
+        assert_ne!(main, commit, "B did not merge");
+        assert_eq!(
+            blobs(&b.git(SLUG), &main).get("docs/notes.md"),
+            blobs(&a.git(SLUG), &commit).get("docs/notes.md")
+        );
+        assert!(text(&b, "CLAUDE.md").contains("line from B"));
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), main, "a quiet cycle made a commit");
+    }
+    // --- names git itself refuses here (Phase 6 task 2d) -------------------
+
+    /// The hold line for `rel`, a name from `from`'s bundle git refuses.
+    fn hold_line(rel: &str, reason: &str, from: &Device) -> String {
+        format!(
+            "{rel}: cannot exist on this computer ({reason}), changes from {} wait until it is renamed",
+            from.engine.cfg.device_name
+        )
+    }
+
+    /// `dev`'s report split into its "cannot exist" rels and its hold lines.
+    fn report(dev: &Device) -> (Vec<String>, Vec<String>) {
+        let (holds, rest): (Vec<String>, Vec<String>) = dev
+            .engine
+            .cannot_exist(SLUG)
+            .into_iter()
+            .partition(|l| l.ends_with("wait until it is renamed"));
+        let mut rels: Vec<String> = rest
+            .iter()
+            .map(|l| {
+                l.split_once(CANNOT)
+                    .unwrap_or_else(|| panic!("{l:?} is not the report class"))
+                    .0
+                    .to_string()
+            })
+            .collect();
+        rels.sort();
+        (rels, holds)
+    }
+
+    fn sorted(rels: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = rels.iter().map(|r| r.to_string()).collect();
+        v.sort();
+        v
+    }
+
+    /// Control: git on this computer refuses to index exactly the names
+    /// `portable::git_refuses` names, even with `core.protectNTFS=false`
+    /// (the rows of the Phase 6 task 2d probe, both ways).
+    #[test]
+    fn unrepresentable_drive_prefix_rows_match_what_git_refuses() {
+        let dir = TempDir::new().unwrap();
+        let g = Git::new(dir.path().to_path_buf(), "test", "0123456789abcdef");
+        g.ok(&["init", "-q"]).unwrap();
+        let empty = dir.path().join("empty");
+        fs::write(&empty, b"").unwrap();
+        let blob = g
+            .ok(&["hash-object", "-w", empty.to_str().unwrap()])
+            .unwrap();
+        for name in [
+            "a:b.md",
+            "C:x",
+            "a:",
+            "1:x.md",
+            ".:x",
+            "\u{e4}:x.md",
+            "\u{e9}\u{e9}:x.md",
+            ":x.md",
+            "ab:c.md",
+            "docs/a:b.md",
+            "docs/C:x",
+            "x\\y:z.md",
+            "docs\\x.md",
+            "docs\\.gitmodules",
+            "docs/.git.",
+            "docs\\.git",
+            "docs\\.GIT",
+            ".git\\x",
+            "docs/x\\.git",
+            "docs\\..\\x.md",
+            "docs\\.\\x.md",
+            "\\x.md",
+            "x.md\\",
+            "docs\\\\x.md",
+        ] {
+            let info = format!("100644,{blob},{name}");
+            let out = g
+                .run(&[
+                    "-c",
+                    "core.protectNTFS=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &info,
+                ])
+                .unwrap();
+            assert_eq!(
+                !out.status.success(),
+                dotlore::portable::git_refuses(name.as_bytes(), false).is_some(),
+                "{name:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// After the 2b fixture has landed, a Mac bundle adds a root `a:b.md`,
+    /// which git refuses to index here, and edits `ok.md`. That bundle is
+    /// held whole: reported with the device, no journal, not frozen, no
+    /// commit, `ok.md` keeps its old bytes. A third peer still merges
+    /// meanwhile. Once the Mac renames it, its changes land and the hold
+    /// report clears.
+    #[test]
+    fn unrepresentable_drive_prefix_holds_the_bundle_until_renamed() {
+        const UNHELD: [&str; 4] = ["docs/a:b.md", "CON.md", "Docs/x.md", "docs/y.md"];
+        let (a, mut b) = standard_start();
+        let mut c = Device::new('c');
+        sync_cloud(&[&a, &b, &c]);
+        assert_eq!(
+            c.engine.link_root(SLUG, c.root.path()).unwrap(),
+            RootStatus::Synced
+        );
+        let list = list_with(
+            &a,
+            &["CON.md", "ok.md", "Docs/", "docs/", "a:b.md", "a_b.md"],
+        );
+        let first = peer_commit(
+            &a,
+            &[
+                (PROJECT_FILE, Some(list)),
+                ("docs/a:b.md", Some(b"colon\n".to_vec())),
+                ("CON.md", Some(b"device\n".to_vec())),
+                ("Docs/x.md", Some(b"upper\n".to_vec())),
+                ("docs/y.md", Some(b"lower\n".to_vec())),
+                ("ok.md", Some(b"ok\n".to_vec())),
+            ],
+        );
+        sync_cloud(&[&a, &b, &c]);
+        synced(&mut b);
+        synced(&mut c);
+        assert_eq!(head(&b, SLUG), first);
+        assert_eq!(read(&b, "ok.md"), b"ok\n");
+        assert_eq!(report(&b), (sorted(&UNHELD), vec![]));
+
+        let held = peer_commit(
+            &a,
+            &[
+                ("a:b.md", Some(b"drive\n".to_vec())),
+                ("ok.md", Some(b"ok from the mac\n".to_vec())),
+            ],
+        );
+        assert!(tree_entries(&a.git(SLUG), &held).contains_key("a:b.md"));
+        sync_cloud(&[&a, &b, &c]);
+        let live = collect(b.root.path());
+        let want_hold = vec![hold_line("a:b.md", "starts with a drive prefix", &a)];
+        for round in 0..2 {
+            synced(&mut b);
+            assert_eq!(
+                head(&b, SLUG),
+                first,
+                "round {round}: B merged the held bundle"
+            );
+            assert_eq!(read(&b, "ok.md"), b"ok\n", "round {round}");
+            assert_eq!(
+                collect(b.root.path()),
+                live,
+                "round {round}: the live root changed"
+            );
+            assert_eq!(
+                report(&b),
+                (sorted(&UNHELD), want_hold.clone()),
+                "round {round}"
+            );
+        }
+        // Fetched, never merged; no transaction worktree is left behind.
+        let key = provider_key(&b.engine.cloud);
+        assert_eq!(
+            b.git(SLUG).rev(&remote_ref(&key, &a.id())),
+            Some(held.clone())
+        );
+        let worktrees = b.staging(SLUG).join(".git").join("worktrees");
+        assert!(
+            fs::read_dir(&worktrees).map_or(true, |mut d| d.next().is_none()),
+            "a transaction worktree is left in {}",
+            worktrees.display()
+        );
+
+        // A third peer's change still merges meanwhile.
+        append(&c, "CLAUDE.md", "line from C\n");
+        synced(&mut c);
+        assert_eq!(report(&c).1, want_hold, "C holds A's bundle too");
+        sync_cloud(&[&a, &b, &c]);
+        synced(&mut b);
+        assert!(text(&b, "CLAUDE.md").contains("line from C"));
+        assert_eq!(read(&b, "ok.md"), b"ok\n");
+        assert_eq!(report(&b), (sorted(&UNHELD), want_hold.clone()));
+        let with_c = head(&b, SLUG);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), with_c, "a quiet cycle made a commit");
+
+        // The Mac renames it: everything it held lands and the hold clears.
+        let renamed = peer_commit(
+            &a,
+            &[("a:b.md", None), ("a_b.md", Some(b"drive\n".to_vec()))],
+        );
+        sync_cloud(&[&a, &b, &c]);
+        synced(&mut b);
+        assert!(b.git(SLUG).is_ancestor(&renamed, &head(&b, SLUG)));
+        assert_eq!(read(&b, "ok.md"), b"ok from the mac\n");
+        assert_eq!(read(&b, "a_b.md"), b"drive\n");
+        assert!(text(&b, "CLAUDE.md").contains("line from C"));
+        assert_eq!(report(&b), (sorted(&UNHELD), vec![]));
+        let merged = head(&b, SLUG);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), merged, "a quiet cycle made a commit");
+    }
+    /// Every `ls-files -t` tag of `worktree`'s index by git's raw name, read
+    /// whole: a pathspec would turn a `\` into `/`.
+    fn tags(worktree: &Path) -> BTreeMap<String, String> {
+        let g = Git::new(worktree.to_path_buf(), "test", "0123456789abcdef");
+        let out = g.run(&["ls-files", "-t", "-z"]).unwrap();
+        assert!(out.status.success());
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|f| !f.is_empty())
+            .map(|f| {
+                let text = String::from_utf8(f.to_vec()).unwrap();
+                let (tag, name) = text.split_once(' ').unwrap();
+                (name.to_string(), tag.to_string())
+            })
+            .collect()
+    }
+
+    /// The names in `base`'s `docs` folder.
+    fn docs_in(base: &Path) -> BTreeSet<String> {
+        fs::read_dir(base.join("docs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Two Mac peers diverge on `\` names, which NTFS reads as paths under
+    /// `docs`: both edit `docs\u.md` (UU) and each renames `docs\d.md` to
+    /// a name of its own (rename/rename: DD on `docs\d.md`, AU and UA on
+    /// the new names). The Windows device settles all of them in the index
+    /// only: every such name is skip-worktree in the transaction after
+    /// `set_target` and in staging, the real `docs/x.md` they would alias
+    /// is never touched, nothing freezes, and the next publish carries the
+    /// merged entries.
+    #[test]
+    fn unrepresentable_conflict_on_backslash_names_is_settled_in_the_index() {
+        const U: &str = "docs\\u.md";
+        const D: &str = "docs\\d.md";
+        const D1: &str = "docs\\d1.md";
+        const D2: &str = "docs\\d2.md";
+        const REAL_X: &[u8] = b"the real docs/x.md\n";
+        // NTFS would read this name's `C:` part as a drive: making its
+        // folders for the merge must never leave the scratch folder.
+        const ESCAPE: &str = "docs/C:\\dotlore-escape\\y.md";
+        let (a, mut b) = start();
+        let mut c = Device::new('c');
+        let base_d = b"a file a Mac named docs\\d.md\n".to_vec();
+        peer_commit(
+            &a,
+            &[
+                (U, Some(b"u base\n".to_vec())),
+                (D, Some(base_d.clone())),
+                (ESCAPE, Some(b"escape\n".to_vec())),
+            ],
+        );
+        sync_cloud(&[&a, &b, &c]);
+        synced(&mut b);
+        assert_eq!(
+            c.engine.link_root(SLUG, c.root.path()).unwrap(),
+            RootStatus::Synced
+        );
+        let live_docs = docs_in(b.root.path());
+
+        let from_a = peer_commit(
+            &a,
+            &[
+                (U, Some(b"u from A\n".to_vec())),
+                (D, None),
+                (D1, Some(base_d.clone())),
+            ],
+        );
+        let from_c = peer_commit(
+            &c,
+            &[
+                (U, Some(b"u from C\n".to_vec())),
+                (D, None),
+                (D2, Some(base_d.clone())),
+            ],
+        );
+        sync_cloud(&[&a, &b, &c]);
+        let time = |g: &Git, r: &str| -> i64 {
+            g.ok(&["log", "-1", "--format=%ct", r])
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let a_wins =
+            (time(&a.git(SLUG), &from_a), &from_a) > (time(&c.git(SLUG), &from_c), &from_c);
+        let (win, lose) = if a_wins {
+            (
+                tree_entries(&a.git(SLUG), &from_a),
+                tree_entries(&c.git(SLUG), &from_c),
+            )
+        } else {
+            (
+                tree_entries(&c.git(SLUG), &from_c),
+                tree_entries(&a.git(SLUG), &from_a),
+            )
+        };
+
+        // The merges by hand, to see the transaction after `set_target`.
+        let repo = open_repo(&b);
+        repo.commit_local(false, b.home.path()).unwrap();
+        let devices = repo
+            .fetch_bundles(&b.engine.cloud, FetchMode::Normal)
+            .unwrap();
+        assert_eq!(devices.len(), 2, "{devices:?}");
+        let key = provider_key(&b.engine.cloud);
+        let mut tx = repo
+            .begin_tx(&key, "HEAD", dotlore::conflict::resolve_index)
+            .unwrap();
+        for d in &devices {
+            repo.merge_remote(&tx, d).unwrap();
+            assert_eq!(
+                fs::read(tx.worktree.join("docs").join("x.md")).unwrap(),
+                REAL_X
+            );
+        }
+        let escaped = std::env::current_dir().unwrap().join("dotlore-escape");
+        assert!(
+            !escaped.exists(),
+            "a folder was made at {}",
+            escaped.display()
+        );
+        tx.set_target(&repo).unwrap();
+        let in_tx = tags(&tx.worktree);
+        assert_eq!(docs_in(&tx.worktree), live_docs, "a \\ name was written");
+        assert_eq!(
+            fs::read(tx.worktree.join("docs").join("x.md")).unwrap(),
+            REAL_X
+        );
+        drop((tx, repo));
+
+        // The next cycle finishes the journal.
+        settled(&mut b);
+        let ids = [a.id8(), b.id8(), c.id8()];
+        let merged = tree_entries(&b.git(SLUG), &head(&b, SLUG));
+        assert_eq!(merged[U], win[U], "not the winner");
+        let sibling = the_sibling_in(&merged, U, &lose[U].1, &ids);
+        assert!(!merged.contains_key(D), "{D} was not dropped: {merged:?}");
+        assert_eq!(merged[D1], win.get(D1).or(lose.get(D1)).unwrap().clone());
+        assert_eq!(merged[D2], win.get(D2).or(lose.get(D2)).unwrap().clone());
+        for name in [U, D1, D2, sibling.as_str()] {
+            assert_eq!(
+                in_tx.get(name).map(String::as_str),
+                Some("S"),
+                "{name:?} in the transaction: {in_tx:?}"
+            );
+            let staged = tags(&b.staging(SLUG));
+            assert_eq!(
+                staged.get(name).map(String::as_str),
+                Some("S"),
+                "{name:?} in staging: {staged:?}"
+            );
+        }
+        assert_eq!(read(&b, "docs/x.md"), REAL_X);
+        assert_eq!(docs_in(b.root.path()), live_docs);
+        assert_eq!(docs_in(&b.staging(SLUG)), live_docs);
+        assert_reported(&b, &[U, D1, D2, ESCAPE]);
+
+        // B's next publish carries the merged entries; a quiet cycle then
+        // commits nothing.
+        append(&b, "CLAUDE.md", "line from B\n");
+        settled(&mut b);
+        let mine = head(&b, SLUG);
+        let (sent_head, sent) = published_entries(&b, &[&a, &c]);
+        assert_eq!(sent_head, mine);
+        for name in [U, D1, D2, sibling.as_str()] {
+            assert_eq!(sent.get(name), merged.get(name), "{name}");
+        }
+        assert!(!sent.contains_key(D));
+        settled(&mut b);
+        assert_eq!(head(&b, SLUG), mine, "a quiet cycle made a commit");
+        assert_eq!(read(&b, "docs/x.md"), REAL_X);
+    }
+
+    // --- held Secret files at names Windows cannot hold (2c scope 3) -------
+
+    /// Locked B holds A's Secret edit; then a Mac adds a letter-case twin
+    /// of the held file, so this computer can no longer hold its name. After
+    /// unlock the held change waits with the "cannot exist" reason (no live
+    /// write, root not frozen, no journal, reported); once the twin is
+    /// gone it settles and the incoming version lands.
+    #[test]
+    fn unrepresentable_held_secret_waits_while_its_name_collides() {
+        const TWIN: &str = "sub/.NPMRC";
+        let mut s = sealed_pair();
+        s.b.engine.lock();
+        write(&s.a, NPMRC, &fake_secret("npmrc-v2"));
+        sync_not_error(&mut s.a, "A edits");
+        push_new(&s.a, &s.b, &s.e);
+        synced(&mut s.b);
+        assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v1"));
+        assert_eq!(s.b.engine.held_count(SLUG).unwrap(), 1);
+
+        peer_commit(&s.a, &[(TWIN, Some(b"a letter-case twin\n".to_vec()))]);
+        push_new(&s.a, &s.b, &s.e);
+        synced(&mut s.b);
+        assert_reported(&s.b, &[NPMRC, TWIN]);
+
+        s.b.engine.unlock(PASSWORD).unwrap();
+        for round in 0..2 {
+            synced(&mut s.b);
+            assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v1"), "round {round}");
+            assert_eq!(s.b.engine.held_count(SLUG).unwrap(), 1, "round {round}");
+            let reasons = s.b.engine.held_reasons(SLUG);
+            assert_eq!(reasons.len(), 1, "round {round}: {reasons:?}");
+            assert_eq!(reasons[0].0, Path::new(NPMRC));
+            assert_eq!(
+                reasons[0].1,
+                "cannot exist on this computer (differs from another name only in letter case)",
+                "round {round}"
+            );
+            assert_reported(&s.b, &[NPMRC, TWIN]);
+            let live = docs_in_sub(&s.b);
+            assert_eq!(
+                live,
+                BTreeSet::from([".npmrc".to_string(), "auth.json".to_string()]),
+                "round {round}"
+            );
+        }
+
+        peer_commit(&s.a, &[(TWIN, None)]);
+        push_new(&s.a, &s.b, &s.e);
+        for _ in 0..3 {
+            synced(&mut s.b);
+            if s.b.engine.held_count(SLUG).unwrap() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            s.b.engine.held_count(SLUG).unwrap(),
+            0,
+            "{:?}",
+            s.b.engine.held_reasons(SLUG)
+        );
+        assert_eq!(read(&s.b, NPMRC), fake_secret("npmrc-v2"));
+        assert_reported(&s.b, &[]);
+        let settled_head = head(&s.b, SLUG);
+        synced(&mut s.b);
+        assert_eq!(
+            head(&s.b, SLUG),
+            settled_head,
+            "a quiet cycle made a commit"
+        );
+    }
+
+    /// The live `sub` folder's names.
+    fn docs_in_sub(dev: &Device) -> BTreeSet<String> {
+        fs::read_dir(dev.root.path().join("sub"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Locked B holds A's Secret edit, and a Mac has a file whose name is
+    /// B's future sibling for it in another letter case. The user then
+    /// edits the held file while locked: the incoming envelope's sibling is
+    /// added to the index only (skip-worktree), never written over the
+    /// twin in staging or live; nothing freezes and no journal is left;
+    /// the twin is reported. After unlock the superseded entry is dropped.
+    #[test]
+    fn unrepresentable_held_secret_sibling_goes_into_the_index_only() {
+        let mut s = sealed_pair();
+        s.b.engine.lock();
+        let (incoming, on_b) = (fake_secret("incoming"), fake_secret("edit-on-b"));
+        write(&s.a, NPMRC, &incoming);
+        sync_not_error(&mut s.a, "A edits");
+        let oid =
+            s.a.git(SLUG)
+                .ok(&["rev-parse", &format!("refs/heads/main:{NPMRC}")])
+                .unwrap();
+        push_new(&s.a, &s.b, &s.e);
+        synced(&mut s.b);
+        assert_eq!(s.b.engine.held_count(SLUG).unwrap(), 1);
+
+        let sibling = format!("{NPMRC}.conflict-{}-{}", s.a.id8(), &oid[..7]);
+        let twin = format!("{NPMRC}.CONFLICT-{}-{}", s.a.id8(), &oid[..7]);
+        peer_commit(&s.a, &[(twin.as_str(), Some(b"twin\n".to_vec()))]);
+        push_new(&s.a, &s.b, &s.e);
+        synced(&mut s.b);
+        assert_eq!(read(&s.b, &twin), b"twin\n");
+
+        write(&s.b, NPMRC, &on_b);
+        synced(&mut s.b);
+        let main = tree_entries(&s.b.git(SLUG), &head(&s.b, SLUG));
+        assert_eq!(
+            main[&sibling],
+            ("100644".to_string(), oid.clone()),
+            "{main:?}"
+        );
+        assert!(main[NPMRC].1 != oid, "B's edit was not committed");
+        assert_sealed(&s.b, SLUG, NPMRC);
+        let staged = tags(&s.b.staging(SLUG));
+        assert_eq!(
+            staged.get(&sibling).map(String::as_str),
+            Some("S"),
+            "{staged:?}"
+        );
+        assert_eq!(read(&s.b, &twin), b"twin\n", "the live twin changed");
+        if let Ok(bytes) = fs::read(s.b.staging(SLUG).join(&twin)) {
+            assert_eq!(
+                bytes, b"twin\n",
+                "the sibling was written over the staged twin"
+            );
+        }
+        assert_eq!(read(&s.b, NPMRC), on_b);
+        assert_reported(&s.b, &[twin.as_str()]);
+
+        s.b.engine.unlock(PASSWORD).unwrap();
+        synced(&mut s.b);
+        assert_eq!(s.b.engine.held_count(SLUG).unwrap(), 0);
+        assert_eq!(read(&s.b, NPMRC), on_b, "B lost its edit");
+        assert_eq!(read(&s.b, &twin), b"twin\n");
+        let settled_head = head(&s.b, SLUG);
+        synced(&mut s.b);
+        assert_eq!(
+            head(&s.b, SLUG),
+            settled_head,
+            "a quiet cycle made a commit"
+        );
+    }
+
+    /// A Mac bundle adds a letter-case twin of the include-list (and edits
+    /// `CLAUDE.md`): this computer could not keep `.dotloreproject` in a
+    /// worktree beside it, so the bundle is held whole with the "changes
+    /// from `<device>` wait" line, nothing lands and nothing freezes; once
+    /// the twin is gone the bundle merges and the line clears.
+    #[test]
+    fn unrepresentable_project_file_twin_holds_the_bundle_until_removed() {
+        const TWIN: &str = ".DotloreProject";
+        let (a, mut b) = standard_start();
+        let before = head(&b, SLUG);
+        let claude = read(&b, "CLAUDE.md");
+        let held = peer_commit(
+            &a,
+            &[
+                (TWIN, Some(b"{}\n".to_vec())),
+                ("CLAUDE.md", Some(b"from the mac\n".to_vec())),
+            ],
+        );
+        sync_cloud(&[&a, &b]);
+        let want = vec![hold_line(
+            TWIN,
+            "differs from another name only in letter case",
+            &a,
+        )];
+        for round in 0..2 {
+            synced(&mut b);
+            assert_eq!(
+                head(&b, SLUG),
+                before,
+                "round {round}: B merged the held bundle"
+            );
+            assert_eq!(read(&b, "CLAUDE.md"), claude, "round {round}");
+            assert_eq!(report(&b), (vec![], want.clone()), "round {round}");
+        }
+        assert!(!b.root.path().join(TWIN).exists());
+
+        peer_commit(&a, &[(TWIN, None)]);
+        sync_cloud(&[&a, &b]);
+        synced(&mut b);
+        assert!(b.git(SLUG).is_ancestor(&held, &head(&b, SLUG)));
+        assert_eq!(read(&b, "CLAUDE.md"), b"from the mac\n");
+        assert_eq!(report(&b), (vec![], vec![]));
+        let merged = head(&b, SLUG);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), merged, "a quiet cycle made a commit");
+    }
+
+    /// Two Mac peers diverge on `docs/a:b\c.md`, a name git accepts here
+    /// but cannot write on NTFS: the merge of the second head stops before
+    /// recording anything ("unable to create file", no `MERGE_HEAD`). That
+    /// peer's bundle is held with the "changes from `<device>` wait" line:
+    /// the first peer's changes land, nothing freezes, no journal or
+    /// worktree is left, a quiet cycle commits nothing. Once the held peer
+    /// takes the other side's bytes, its bundle merges and the line clears.
+    #[test]
+    fn unrepresentable_merge_abort_holds_the_bundle_until_it_merges() {
+        const N: &str = "docs/a:b\\c.md";
+        let (a, mut b) = start();
+        let mut c = Device::new('c');
+        peer_commit(&a, &[(N, Some(b"base\n".to_vec()))]);
+        sync_cloud(&[&a, &b, &c]);
+        synced(&mut b);
+        assert_eq!(
+            c.engine.link_root(SLUG, c.root.path()).unwrap(),
+            RootStatus::Synced
+        );
+
+        let from_a = peer_commit(
+            &a,
+            &[
+                (N, Some(b"from A\n".to_vec())),
+                ("docs/a-only.md", Some(b"a\n".to_vec())),
+            ],
+        );
+        let from_c = peer_commit(
+            &c,
+            &[
+                (N, Some(b"from C\n".to_vec())),
+                ("docs/c-only.md", Some(b"c\n".to_vec())),
+            ],
+        );
+        sync_cloud(&[&a, &b, &c]);
+        synced(&mut b);
+        // Whichever head B took first, the other one is held.
+        let took = head(&b, SLUG);
+        let (kept_bytes, held, kept_only, held_only) = if took == from_a {
+            (b"from A\n", &c, "docs/a-only.md", "docs/c-only.md")
+        } else {
+            assert_eq!(took, from_c, "B took neither head alone");
+            (b"from C\n", &a, "docs/c-only.md", "docs/a-only.md")
+        };
+        let wait = format!("changes from {} wait: ", held.engine.cfg.device_name);
+        for round in 0..2 {
+            if round > 0 {
+                synced(&mut b);
+            }
+            assert_eq!(head(&b, SLUG), took, "round {round}: a commit was made");
+            assert!(b.root.path().join(kept_only).is_file(), "round {round}");
+            assert!(!b.root.path().join(held_only).exists(), "round {round}");
+            let lines = b.engine.cannot_exist(SLUG);
+            let holds: Vec<&String> = lines.iter().filter(|l| l.starts_with(&wait)).collect();
+            assert_eq!(holds.len(), 1, "round {round}: {lines:?}");
+            assert!(holds[0].contains("unable to create file"), "{lines:?}");
+        }
+        let worktrees = b.staging(SLUG).join(".git").join("worktrees");
+        assert!(
+            fs::read_dir(&worktrees).map_or(true, |mut d| d.next().is_none()),
+            "a transaction worktree is left in {}",
+            worktrees.display()
+        );
+
+        // The held peer takes the other side's bytes: its bundle merges
+        // cleanly and the line clears.
+        let fixed = peer_commit(held, &[(N, Some(kept_bytes.to_vec()))]);
+        sync_cloud(&[&a, &b, &c]);
+        synced(&mut b);
+        assert!(b.git(SLUG).is_ancestor(&fixed, &head(&b, SLUG)));
+        assert!(b.root.path().join(held_only).is_file());
+        assert!(b.root.path().join(kept_only).is_file());
+        let lines = b.engine.cannot_exist(SLUG);
+        assert!(!lines.iter().any(|l| l.contains(" wait")), "{lines:?}");
+        let merged = head(&b, SLUG);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), merged, "a quiet cycle made a commit");
+    }
+}
+
+// --- files another program holds open (Phase 6 task 4) ----------------------
+
+/// Windows refuses to read, replace or delete a file another program holds
+/// open without sharing it. Such a path waits for the next cycle: never an
+/// error, never a trash copy per attempt, never read as a deletion.
+#[cfg(windows)]
+mod windows_in_use {
+    use super::*;
+    use dotlore::engine::WatchGen;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// `FILE_SHARE_READ`: others may read, but not write or delete/rename.
+    const SHARE_READ: u32 = 0x1;
+
+    /// What an editor or a Office-like app does: the live file open for
+    /// read and write with only the `share` modes given.
+    fn hold(dev: &Device, rel: &str, share: u32) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(share)
+            .open(dev.root.path().join(rel))
+            .unwrap()
+    }
+
+    fn trash_files(dev: &Device) -> usize {
+        fn go(dir: &Path) -> usize {
+            let Ok(rd) = fs::read_dir(dir) else {
+                return 0;
+            };
+            rd.map(|e| {
+                let e = e.unwrap();
+                if e.file_type().unwrap().is_dir() {
+                    go(&e.path())
+                } else {
+                    1
+                }
+            })
+            .sum()
+        }
+        go(&dev.home.path().join("trash"))
+    }
+
+    fn status(dev: &mut Device) -> RootStatus {
+        let mut all = statuses(dev);
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0).1
+    }
+
+    /// (a) No sharing at all: A's own edit is not captured while held, and a
+    /// peer edit waits; neither is an error, and both land after release.
+    #[test]
+    fn sharing_violation_an_unshared_file_waits_without_an_error() {
+        let (mut a, mut b) = standard_start();
+
+        // Copy-in.
+        write(&a, "agents/x.md", b"agent x, edited by A\n");
+        let held = hold(&a, "agents/x.md", 0);
+        assert_eq!(status(&mut a), RootStatus::Synced);
+        assert_eq!(
+            head_blob(&a, "agents/x.md").as_deref(),
+            Some("agent x\n"),
+            "the held file was read as a deletion or captured"
+        );
+        drop(held);
+        assert_synced(&mut a);
+        assert_eq!(
+            head_blob(&a, "agents/x.md").as_deref(),
+            Some("agent x, edited by A\n")
+        );
+        dance(&mut [&mut a, &mut b]);
+        assert_eq!(read(&b, "agents/x.md"), b"agent x, edited by A\n");
+
+        // Apply.
+        write(&b, "CLAUDE.md", b"from B\n");
+        assert_synced(&mut b);
+        sync_cloud(&[&a, &b]);
+        let held = hold(&a, "CLAUDE.md", 0);
+        for round in 0..2 {
+            assert_eq!(status(&mut a), RootStatus::Retrying, "round {round}");
+        }
+        drop(held);
+        assert_eq!(read(&a, "CLAUDE.md"), numbered(30).as_bytes());
+        assert_synced(&mut a);
+        assert_eq!(read(&a, "CLAUDE.md"), b"from B\n");
+        dance(&mut [&mut a, &mut b]);
+        assert_dir_eq(a.root.path(), b.root.path());
+    }
+
+    /// A folder another program holds open without sharing it: the capture
+    /// walk cannot list it, so its files are neither read nor read as
+    /// deletions, and they are captured once it is released.
+    #[test]
+    fn sharing_violation_a_held_folder_is_not_read_as_a_deletion() {
+        /// `FILE_FLAG_BACKUP_SEMANTICS`: needed to open a folder.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let (mut a, _b) = standard_start();
+        write(&a, "agents/x.md", b"agent x, edited by A\n");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(a.root.path().join("agents"))
+            .unwrap();
+        for round in 0..2 {
+            assert_eq!(status(&mut a), RootStatus::Synced, "round {round}");
+            assert_eq!(
+                head_blob(&a, "agents/x.md").as_deref(),
+                Some("agent x\n"),
+                "round {round}: the held folder was read as a deletion or captured"
+            );
+        }
+        drop(held);
+        assert_synced(&mut a);
+        assert_eq!(
+            head_blob(&a, "agents/x.md").as_deref(),
+            Some("agent x, edited by A\n")
+        );
+    }
+
+    /// A cycle that could not read a held file is no clean finish. Closing a
+    /// file is no watcher event, so the generation the daemon passes stays
+    /// where the edit moved it: the cycle after release must still capture
+    /// the file, never skip on a mark recorded while it was held.
+    #[test]
+    fn sharing_violation_a_released_file_is_captured_under_the_same_watch_generation() {
+        let (mut a, mut b) = standard_start();
+        dance(&mut [&mut a, &mut b]);
+        let quiet = WatchGen { slug: 1, all: 1 };
+        for round in 0..2 {
+            assert_eq!(
+                a.engine.sync_root_watched(SLUG, Some(quiet)).unwrap(),
+                RootStatus::Synced,
+                "round {round}"
+            );
+        }
+
+        write(&a, "agents/x.md", b"agent x, edited by A\n");
+        let held = hold(&a, "agents/x.md", 0);
+        // The edit's watcher event moved the generation; nothing moves it
+        // again.
+        let edited = WatchGen { slug: 2, all: 2 };
+        assert_eq!(
+            a.engine.sync_root_watched(SLUG, Some(edited)).unwrap(),
+            RootStatus::Synced
+        );
+        assert_eq!(head_blob(&a, "agents/x.md").as_deref(), Some("agent x\n"));
+        drop(held);
+        assert_eq!(
+            a.engine.sync_root_watched(SLUG, Some(edited)).unwrap(),
+            RootStatus::Synced
+        );
+        assert_eq!(
+            head_blob(&a, "agents/x.md").as_deref(),
+            Some("agent x, edited by A\n"),
+            "the released file waits for an unrelated watcher event"
+        );
+    }
+
+    /// A held file outside the include-list (a session lock) is never read,
+    /// so it does not keep the root off the watcher skip.
+    #[test]
+    fn sharing_violation_an_unlisted_held_file_keeps_the_watcher_skip() {
+        let (mut a, mut b) = standard_start();
+        dance(&mut [&mut a, &mut b]);
+        write(&a, "session.lock", b"lock\n");
+        let _held = hold(&a, "session.lock", 0);
+        let quiet = WatchGen { slug: 1, all: 1 };
+        for round in 0..2 {
+            assert_eq!(
+                a.engine.sync_root_watched(SLUG, Some(quiet)).unwrap(),
+                RootStatus::Synced,
+                "round {round}"
+            );
+        }
+        // An edit the watcher did not see: the generation stays, so the
+        // root is skipped whole and the edit waits.
+        write(&a, "agents/x.md", b"agent x, edited behind the watcher\n");
+        assert_eq!(
+            a.engine.sync_root_watched(SLUG, Some(quiet)).unwrap(),
+            RootStatus::Synced
+        );
+        assert_eq!(
+            head_blob(&a, "agents/x.md").as_deref(),
+            Some("agent x\n"),
+            "the held unlisted file kept the root off the watcher skip"
+        );
+    }
+
+    /// (b) Shared for reading only: the live file reads fine but cannot be
+    /// replaced (the rename over it is refused). A peer edit waits with no
+    /// error and no new trash copy across cycles, and lands after release.
+    #[test]
+    fn sharing_violation_a_file_open_without_share_delete_is_applied_after_release() {
+        let (mut a, mut b) = standard_start();
+        write(&b, "CLAUDE.md", b"from B\n");
+        assert_synced(&mut b);
+        sync_cloud(&[&a, &b]);
+
+        let before = trash_files(&a);
+        let held = hold(&a, "CLAUDE.md", SHARE_READ);
+        for round in 0..2 {
+            assert_eq!(status(&mut a), RootStatus::Retrying, "round {round}");
+            assert_eq!(
+                trash_files(&a),
+                before,
+                "round {round}: a trash copy was kept for an apply that did not happen"
+            );
+            assert_eq!(
+                read(&a, "CLAUDE.md"),
+                numbered(30).as_bytes(),
+                "round {round}"
+            );
+        }
+        drop(held);
+        assert_synced(&mut a);
+        assert_eq!(read(&a, "CLAUDE.md"), b"from B\n");
+        dance(&mut [&mut a, &mut b]);
+        assert_dir_eq(a.root.path(), b.root.path());
+    }
 }

@@ -2,8 +2,9 @@
 
 use anyhow::{bail, Context, Result};
 use std::io::ErrorKind;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
 /// A git runner bound to one repository and one device identity.
@@ -38,6 +39,44 @@ impl Git {
             r => r,
         };
         out.with_context(|| format!("failed to spawn git {args:?}"))
+    }
+
+    /// [`Git::run`] with `input` on git's stdin, for plumbing that reads
+    /// names there exactly (`update-index -z --index-info`, `mktree -z`):
+    /// Git for Windows turns a `\` into `/` in a path argument and in a
+    /// `--stdin` path list (verified against git 2.56.1), never in those
+    /// records. The same environment and binary fallback as `run`.
+    pub fn run_input(&self, args: &[&str], input: &[u8]) -> Result<Output> {
+        let program = binary();
+        let out = match self.spawn_input(program, args, input) {
+            Err(e) if e.kind() == ErrorKind::NotFound && program != Path::new("git") => {
+                self.spawn_input(Path::new("git"), args, input)
+            }
+            r => r,
+        };
+        out.with_context(|| format!("failed to spawn git {args:?}"))
+    }
+
+    fn spawn_input(&self, program: &Path, args: &[&str], input: &[u8]) -> std::io::Result<Output> {
+        let mut child = self
+            .command(program, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let input = input.to_vec();
+        // A writer thread: git may fill its stdout pipe before it has read
+        // all of stdin.
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let out = child.wait_with_output()?;
+        match writer.join() {
+            Ok(Ok(())) => Ok(out),
+            // git stopped reading early; its exit status says why.
+            Ok(Err(e)) if e.kind() == ErrorKind::BrokenPipe => Ok(out),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::other("stdin writer panicked")),
+        }
     }
 
     /// The child git process, with an allowlisted environment.

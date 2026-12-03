@@ -14,7 +14,7 @@ set -euo pipefail
 VM_ID="0BD5AC68-96DB-4DA1-96AA-900EE148BA1C"
 VM_NAME="Windows VM 2"
 VMPAL_BIN="/Applications/VMPal.app/Contents/Helpers/VMPalMachine.app/Contents/MacOS/VMPalMachine"
-GUEST_TIMEOUT="30m"
+GUEST_TIMEOUT="60m"
 
 usage() {
   echo "usage: $0 <aarch64|x86_64> <lib|two_devices|all> [filter]" >&2

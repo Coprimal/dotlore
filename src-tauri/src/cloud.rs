@@ -398,11 +398,7 @@ impl Cloud {
         if let Ok(entries) = fs::read_dir(&self.base) {
             for e in entries.flatten() {
                 if e.path().join("manifest.json").is_file() {
-                    if let Some(name) = e
-                        .file_name()
-                        .to_str()
-                        .filter(|n| !n.chars().any(char::is_control))
-                    {
+                    if let Some(name) = listed_name(&e.file_name()) {
                         out.push(self.slug_info(name));
                     }
                 }
@@ -1015,6 +1011,13 @@ impl Cloud {
     }
 }
 
+/// A slug directory name [`Cloud::list_slugs`] lists: another device's
+/// bytes, shown as-is, so a name that is not UTF-8 or holds a control
+/// character is never listed.
+fn listed_name(name: &std::ffi::OsStr) -> Option<&str> {
+    name.to_str().filter(|n| !n.chars().any(char::is_control))
+}
+
 /// A device name or a manifest `display_name` comes from another device, so
 /// it is as untrusted as any other cloud byte, and every renderer prints it
 /// as one field of one line. Filtering here rather than in each renderer is
@@ -1546,18 +1549,27 @@ mod tests {
     fn a_slug_name_with_control_characters_is_not_listed() {
         let td = TempDir::new().unwrap();
         let c = cloud(&td);
-        for slug in ["good", "\u{1b}]0;evil\u{7}", "two\rlines"] {
-            c.write_manifest_once(&Manifest {
+        let bad = ["\u{1b}]0;evil\u{7}", "two\rlines"];
+        for slug in std::iter::once("good").chain(bad) {
+            let made = c.write_manifest_once(&Manifest {
                 slug: slug.into(),
                 display_name: slug.into(),
                 is_agent: false,
-            })
-            .unwrap();
+            });
+            // NTFS cannot hold a control character in a name (os error
+            // 123): there only the filter itself can be shown.
+            if cfg!(unix) || slug == "good" {
+                made.unwrap();
+            }
         }
 
-        // The directories exist — `plain_name` allows an ESC — so this is the
-        // listing dropping them, not the write failing.
-        assert_eq!(dir_names(&c.base).len(), 3);
+        // On unix the directories exist — `plain_name` allows an ESC — so
+        // this is the listing dropping them, not the write failing.
+        assert_eq!(dir_names(&c.base).len(), if cfg!(unix) { 3 } else { 1 });
+        for slug in bad {
+            assert_eq!(listed_name(std::ffi::OsStr::new(slug)), None, "{slug:?}");
+        }
+        assert_eq!(listed_name(std::ffi::OsStr::new("good")), Some("good"));
         assert_eq!(
             c.list_slugs(),
             vec![SlugInfo {

@@ -514,6 +514,9 @@ struct CycleFacts {
     skipped_too_large: Vec<(PathBuf, u64)>,
     skipped_symlinks: Vec<PathBuf>,
     evicted: Vec<PathBuf>,
+    /// Windows: files the capture could not read because another program
+    /// holds them ([`mirror::MirrorReport::in_use`]).
+    in_use: Vec<PathBuf>,
     /// The live capture ran and succeeded this cycle.
     captured: bool,
     /// The cycle skipped all git work on its root's clean mark; the fields
@@ -711,6 +714,15 @@ pub struct Engine {
     /// reason (sealed to another key, evicted to iCloud, ...). In memory
     /// only; see [`Engine::held_reasons`].
     held_waiting: Mutex<std::collections::HashMap<String, Vec<(PathBuf, String)>>>,
+    /// Per-slug report lines, "`<rel>`: cannot exist on this computer
+    /// (`<reason>`)", for the tree names and live files this computer
+    /// cannot hold (Windows). In memory only; see [`Engine::cannot_exist`].
+    cannot_exist: Mutex<std::collections::HashMap<String, Vec<String>>>,
+    /// Per-slug report lines for the peer bundles a cycle held because git
+    /// cannot take a name in them here (Windows), "`<rel>`: cannot exist on
+    /// this computer (`<reason>`), changes from `<device>` wait until it is
+    /// renamed". In memory only; reported with [`Engine::cannot_exist`].
+    held_bundles: Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// Set by [`Engine::sync_settings_locked`] when it imported with the
     /// gate open and no peer's newest settings file was an iCloud stub.
     /// In memory only; reset by [`Engine::set_cloud_root`] when the cloud
@@ -752,6 +764,8 @@ impl Engine {
             supported_format: cloud::EPOCH_FORMAT_ENCRYPTED,
             kdf_params: KdfParams::DEFAULT,
             held_waiting: Mutex::new(std::collections::HashMap::new()),
+            cannot_exist: Mutex::new(std::collections::HashMap::new()),
+            held_bundles: Mutex::new(std::collections::HashMap::new()),
             settings_merged: false,
             cloud_scope: None,
         };
@@ -1223,6 +1237,13 @@ impl Engine {
         self.marks.remove(slug);
         self.stat_caches.remove(slug);
         let tracked = self.cfg.roots.iter().find(|r| r.slug == slug).cloned();
+        // Its report lines (Windows) go with it: a root added again under
+        // this slug starts with none.
+        for map in [&self.cannot_exist, &self.held_bundles] {
+            map.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(slug);
+        }
         let listed = (tracked.is_none() || forget)
             && self.cloud().slug_dir(slug)?.join("manifest.json").is_file();
         if let Some(removed) = tracked {
@@ -1800,6 +1821,31 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// The names `slug`'s last full cycle found that this computer cannot
+    /// hold, one "`<rel>`: cannot exist on this computer (`<reason>`)" line
+    /// each, sorted: names in `main`'s tree it never writes, and live files
+    /// it never stages; then one line per name that holds a peer's bundle
+    /// back ("…, changes from `<device>` wait until it is renamed"). They
+    /// never stop the root's sync. Always empty off Windows.
+    pub fn cannot_exist(&self, slug: &str) -> Vec<String> {
+        let mut lines = self
+            .cannot_exist
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(slug)
+            .cloned()
+            .unwrap_or_default();
+        lines.extend(
+            self.held_bundles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(slug)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        lines
+    }
+
     /// Whether the root's last cycle in this process skipped all git work
     /// on its clean mark.
     pub fn last_cycle_skipped(&self, slug: &str) -> bool {
@@ -1846,8 +1892,8 @@ impl Engine {
             out.push(ConflictView {
                 loser_name: device_name(&names, &c.loser_id8),
                 loser_is_me: c.loser_id8 == repo.id8(),
-                live: c.live,
-                sibling: c.sibling,
+                live: PathBuf::from(crate::portable::git_rel(&c.live)),
+                sibling: PathBuf::from(crate::portable::git_rel(&c.sibling)),
                 loser_id8: c.loser_id8,
             });
         }
@@ -1884,7 +1930,7 @@ impl Engine {
             .split('\0')
             .filter(|s| !s.is_empty())
             .filter(|s| !is_internal(s))
-            .filter(|s| entries.contains_rel(Path::new(s)))
+            .filter(|s| crate::portable::rel_path(s).is_ok_and(|p| entries.contains_rel(&p)))
             .map(|s| s.to_string())
             .collect();
 
@@ -1893,7 +1939,7 @@ impl Engine {
             for (rel, bytes, too_large) in
                 mirror::list_live(&live_path, &entries, &ignore, limits, guard.as_ref())?
             {
-                let rel = rel.to_string_lossy().into_owned();
+                let rel = crate::portable::git_rel(&rel);
                 if is_internal(&rel) {
                     continue;
                 }
@@ -1922,7 +1968,10 @@ impl Engine {
             });
         }
         for (rel, e) in &held {
-            let Some(file) = rel.to_str().and_then(|r| by_rel.get_mut(r)) else {
+            let Some(file) = rel
+                .to_str()
+                .and_then(|_| by_rel.get_mut(&crate::portable::git_rel(rel)))
+            else {
                 continue;
             };
             if !e.superseded && file.state != FileSync::TooLarge {
@@ -1942,7 +1991,7 @@ impl Engine {
         let mut out: Vec<EntryView> = file
             .entries
             .iter()
-            .filter(|(_, rec)| rec.state == State::Tracked)
+            .filter(|(key, rec)| rec.state == State::Tracked && project::usable_key(key))
             .map(|(key, _)| EntryView {
                 covering: file.covering_keys(key),
                 kind: if key.ends_with('/') {
@@ -2840,7 +2889,7 @@ impl Engine {
                 Some(&codec),
             )? {
                 mirror::Restored::Written(to) => restored.push(RestoredFile {
-                    to: to.to_string_lossy().into_owned(),
+                    to: crate::portable::git_rel(&to),
                     from: rel,
                 }),
                 mirror::Restored::Same => unchanged.push(rel),
@@ -2968,7 +3017,7 @@ impl Engine {
             .deleted_paths(500)?
             .into_iter()
             .map(|(rel, e)| DeletedFile {
-                rel: rel.to_string_lossy().into_owned(),
+                rel: crate::portable::git_rel(&rel),
                 device_name: event_device_name(&names, &e),
                 deleted_at: e.time,
                 commit: e.commit,
@@ -3081,7 +3130,7 @@ impl Engine {
                 });
             }
             mirror::Restored::Written(to) => restored.push(RestoredFile {
-                to: to.to_string_lossy().into_owned(),
+                to: crate::portable::git_rel(&to),
                 from: rel.to_string(),
             }),
             mirror::Restored::Same => unchanged.push(rel.to_string()),
@@ -3230,6 +3279,12 @@ impl Engine {
         watch: Option<WatchGen>,
     ) {
         if !matches!(status, RootStatus::Synced | RootStatus::Conflicts(_)) || !facts.captured {
+            return;
+        }
+        // Windows: a file another program held was not read. No mark, so
+        // the next cycle runs its mirror pass and captures it once released
+        // (closing a file is no watcher event).
+        if !facts.in_use.is_empty() {
             return;
         }
         let Ok(repo) = self.repo_for(root) else {
@@ -3551,7 +3606,11 @@ impl Engine {
             // Before any skip: a placeholder that is still there is asked
             // for again once its throttle has run out.
             self.ask_icloud(&repo, &root.slug, &report.evicted, true);
-            if let Some(mark) = mark {
+            // Windows: a file another program holds was not read, so the
+            // report cannot say it is unchanged. The full cycle then records
+            // no mark (`mark_clean`), and the released file is captured
+            // without waiting for an unrelated watcher event.
+            if let Some(mark) = mark.filter(|_| report.in_use.is_empty()) {
                 let seen = self.observe(&repo, cloud, &key, root, &report);
                 if can_skip(Some(mark), &seen) {
                     return Ok(skip_on(mark, facts));
@@ -3628,6 +3687,7 @@ impl Engine {
             facts.skipped_too_large = report.skipped_too_large;
             facts.skipped_symlinks = report.skipped_symlinks;
             facts.evicted = report.evicted;
+            facts.in_use = report.in_use;
             facts.captured = true;
         }
         // Without a local `main` (a relink after the staging repo was moved
@@ -3646,11 +3706,21 @@ impl Engine {
                 ahead.push(d);
             }
         }
+        // Windows: before any transaction starts, so a held bundle writes
+        // nothing and every arm below (resume, merge, bootstrap) skips it.
+        // The hold lines are kept once per cycle, merge aborts included.
+        #[cfg(windows)]
+        let mut held = self.hold_refused(&repo, cloud, &key, &root.slug, &mut ahead);
 
         let (mut tx, to_merge) = match pending {
             Some(tx) => (tx, ahead),
             None if repo.has_main() => {
                 if ahead.is_empty() {
+                    #[cfg(windows)]
+                    {
+                        self.note_held_bundles(&root.slug, held);
+                        self.note_cannot_exist(&repo, &root.slug);
+                    }
                     self.refuse_if_lost(cloud, &root.slug)?;
                     repo.publish(cloud)?;
                     return root_status_at(&repo, &mut facts.main);
@@ -3662,6 +3732,8 @@ impl Engine {
             // readable bundle yet is normal, not an error.
             None => {
                 let Some((first, rest)) = ahead.split_first() else {
+                    #[cfg(windows)]
+                    self.note_held_bundles(&root.slug, held);
                     return Ok(RootStatus::Pending);
                 };
                 let tx = repo.begin_tx(&key, &remote_ref(&key, first), conflict::resolve_index)?;
@@ -3670,8 +3742,27 @@ impl Engine {
         };
 
         for d in &to_merge {
-            repo.merge_remote(&tx, d)?;
+            match repo.merge_remote(&tx, d) {
+                Ok(_) => {}
+                // Windows: git stopped before merging anything of `d`'s head
+                // (the index is still the transaction's `HEAD`): that bundle
+                // is held like a refused one, and the other peers still merge.
+                #[cfg(windows)]
+                Err(e) if e.downcast_ref::<crate::repo::MergeAborted>().is_some() => {
+                    let why = e
+                        .downcast_ref::<crate::repo::MergeAborted>()
+                        .map(|a| a.detail.clone())
+                        .unwrap_or_default();
+                    held.push(crate::portable::merge_waits(
+                        &peer_label(cloud, &root.slug, d),
+                        &why,
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
         }
+        #[cfg(windows)]
+        self.note_held_bundles(&root.slug, held);
         tx.set_target(&repo)?;
         let left = tx.apply(&repo, &self.home_dir);
         // Read before `?`, so a pending or failed apply still counts (the
@@ -3685,6 +3776,8 @@ impl Engine {
             return Ok(stalled(&root.slug, &tx));
         }
         tx.finalize(&repo)?;
+        #[cfg(windows)]
+        self.note_cannot_exist(&repo, &root.slug);
         self.refuse_if_lost(cloud, &root.slug)?;
         repo.publish(cloud)?;
         root_status_at(&repo, &mut facts.main)
@@ -3728,6 +3821,98 @@ impl Engine {
             Err(e) => {
                 eprintln!("dotlore: {slug}: held files: {e:#}");
                 true
+            }
+        }
+    }
+
+    /// Windows: keep `repo`'s [`Repo::cannot_exist`] as `slug`'s report
+    /// lines, logging them only when the list changed: a name that cannot
+    /// exist here never stops the root's sync, so it is reported, not an
+    /// `Error`. A list that cannot be read keeps the last one.
+    #[cfg(windows)]
+    fn note_cannot_exist(&self, repo: &Repo, slug: &str) {
+        let lines: Vec<String> = match repo.cannot_exist() {
+            Ok(list) => list
+                .into_iter()
+                .map(|(rel, issue)| crate::portable::cannot_exist(&rel, issue))
+                .collect(),
+            Err(e) => {
+                eprintln!("dotlore: {slug}: names this computer cannot hold: {e:#}");
+                return;
+            }
+        };
+        let mut map = self
+            .cannot_exist
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.get(slug).map_or(&[][..], Vec::as_slice) == lines.as_slice() {
+            return;
+        }
+        for line in &lines {
+            eprintln!("dotlore: {slug}: {line}");
+        }
+        if lines.is_empty() {
+            map.remove(slug);
+        } else {
+            map.insert(slug.to_string(), lines);
+        }
+    }
+
+    /// Windows: drop from `ahead` each peer whose newest head this computer
+    /// cannot merge at all ([`Repo::held_bundle`]): its bundle is held, not
+    /// merged, and asked about again in every cycle that reaches here, so a
+    /// newer bundle that renames the name merges as usual. A head whose
+    /// tree cannot be read is held the same way. Returns the hold lines for
+    /// [`Engine::note_held_bundles`]. Never writes to staging or the cloud.
+    #[cfg(windows)]
+    fn hold_refused(
+        &self,
+        repo: &Repo,
+        cloud: &Cloud,
+        key: &str,
+        slug: &str,
+        ahead: &mut Vec<String>,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut keep = Vec::new();
+        for d in ahead.drain(..) {
+            match repo.held_bundle(key, &d) {
+                Ok(refused) if refused.is_empty() => keep.push(d),
+                Ok(refused) => {
+                    let device = peer_label(cloud, slug, &d);
+                    lines.extend(refused.into_iter().map(|(rel, issue)| {
+                        crate::portable::waits_for_rename(&rel, issue, &device)
+                    }));
+                }
+                // That head's tree could not be read: held like the others
+                // (never merged half-known), asked again in the next cycle;
+                // the other peers still merge.
+                Err(e) => lines.push(crate::portable::merge_waits(
+                    &peer_label(cloud, slug, &d),
+                    &format!("{e:#}"),
+                )),
+            }
+        }
+        *ahead = keep;
+        lines
+    }
+
+    /// Windows: keep `lines` as `slug`'s hold lines ([`Engine::hold_refused`]
+    /// and merge aborts), logging them only when they changed.
+    #[cfg(windows)]
+    fn note_held_bundles(&self, slug: &str, lines: Vec<String>) {
+        let mut map = self
+            .held_bundles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.get(slug).map_or(&[][..], Vec::as_slice) != lines.as_slice() {
+            for line in &lines {
+                eprintln!("dotlore: {slug}: {line}");
+            }
+            if lines.is_empty() {
+                map.remove(slug);
+            } else {
+                map.insert(slug.to_string(), lines);
             }
         }
     }
@@ -4577,7 +4762,12 @@ impl Engine {
         if let Some(r) = self.cfg.roots.iter().find(|r| r.slug == slug) {
             bail!("{slug} is already tracked at {}", r.path.display());
         }
-        if let Some(r) = self.cfg.roots.iter().find(|r| r.path == path) {
+        if let Some(r) = self
+            .cfg
+            .roots
+            .iter()
+            .find(|r| crate::portable::same_path(&r.path, path))
+        {
             bail!("{} is already tracked as {}", path.display(), r.slug);
         }
         Ok(())
@@ -4676,11 +4866,13 @@ pub fn configure_provider_with(
 ) -> Result<Vec<(String, RootStatus)>> {
     let g = config::lock(home)?;
     let mut cfg = Config::load(home)?;
-    let dest = path
-        .canonicalize()
+    let dest = crate::portable::canonicalize(path)
         .with_context(|| format!("provider folder {} is unreadable", path.display()))?;
     if !dest.is_dir() {
         bail!("provider folder {} is not a directory", dest.display());
+    }
+    if crate::portable::verbatim_only(&dest) {
+        bail!("provider folder {}", verbatim_only_reason(&dest));
     }
     let home_c = canonical(home);
     if related(&dest, &home_c) {
@@ -4699,7 +4891,11 @@ pub fn configure_provider_with(
             );
         }
     }
-    if cfg.provider_dir.as_deref() == Some(dest.as_path()) {
+    if cfg
+        .provider_dir
+        .as_deref()
+        .is_some_and(|p| crate::portable::same_path(p, &dest))
+    {
         return Ok(Vec::new());
     }
 
@@ -5185,6 +5381,15 @@ fn stalled(slug: &str, tx: &Transaction) -> RootStatus {
     }
 }
 
+/// Windows: how a hold line names peer `device` of `slug`: its device name,
+/// else the first 8 characters of its id.
+#[cfg(windows)]
+fn peer_label(cloud: &Cloud, slug: &str, device: &str) -> String {
+    cloud
+        .device_name(slug, device)
+        .unwrap_or_else(|| device.chars().take(8).collect())
+}
+
 /// The blocked-path message: a live path the user can move aside, plus the
 /// recover hinge for when that does not apply.
 ///
@@ -5206,7 +5411,7 @@ fn stall_message(slug: &str, blocked: &[PathBuf], evicted: &[PathBuf]) -> Option
     if !blocked.is_empty() {
         let names = blocked
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| crate::portable::git_rel(p))
             .collect::<Vec<_>>()
             .join(", ");
         parts.push(format!(
@@ -5230,8 +5435,8 @@ fn stall_message(slug: &str, blocked: &[PathBuf], evicted: &[PathBuf]) -> Option
                 format!(
                     "{} is offloaded to iCloud: open it in Finder to download it, or delete {} \
                      if it is a leftover",
-                    p.display(),
-                    p.with_file_name(stub).display()
+                    crate::portable::git_rel(p),
+                    crate::portable::git_rel(&p.with_file_name(stub))
                 )
             })
             .collect::<Vec<_>>()
@@ -5368,11 +5573,11 @@ fn is_catalog_agent(home_dir: &Path, stored: &Path) -> bool {
 /// The final component is not followed, so a removed directory and a
 /// symlink left in its place still match the path that was stored.
 fn same_agent_path(a: &Path, b: &Path) -> bool {
-    if a == b {
+    if crate::portable::same_path(a, b) {
         return true;
     }
     match (catalog_stored_path(a), catalog_stored_path(b)) {
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) => crate::portable::same_path(&a, &b),
         _ => false,
     }
 }
@@ -5380,7 +5585,7 @@ fn same_agent_path(a: &Path, b: &Path) -> bool {
 fn catalog_stored_path(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
-    Some(parent.canonicalize().ok()?.join(name))
+    Some(crate::portable::canonicalize(parent).ok()?.join(name))
 }
 
 /// Shortest prefix of `rel` that `ignore` matches, and whether it is a folder.
@@ -5413,11 +5618,16 @@ fn check_slug(s: &str) -> Result<()> {
         && !s.contains("--")
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if ok {
-        Ok(())
-    } else {
+    if !ok {
         bail!("invalid slug {s:?}: expected [a-z0-9]+(-[a-z0-9]+)*");
     }
+    // `repos/<slug>` and the cloud folder hold it as a name: a Mac's `con`
+    // is a device here.
+    #[cfg(windows)]
+    if let Some(issue) = crate::portable::name_issue(s) {
+        bail!("{}", crate::portable::cannot_exist(s, issue));
+    }
+    Ok(())
 }
 
 /// An absolute, symlink-free path for a tracked root.
@@ -5428,12 +5638,11 @@ fn resolve_target(path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {
         bail!("empty path");
     }
-    match fs::symlink_metadata(path) {
+    let resolved = match fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_symlink() => {
             bail!("{} is a symlink", path.display())
         }
-        Ok(_) => path
-            .canonicalize()
+        Ok(_) => crate::portable::canonicalize(path)
             .with_context(|| format!("resolving {}", path.display())),
         Err(_) => {
             let name = path
@@ -5446,12 +5655,25 @@ fn resolve_target(path: &Path) -> Result<PathBuf> {
             if !parent.is_dir() {
                 bail!("{} does not exist", parent.display());
             }
-            Ok(parent
-                .canonicalize()
+            Ok(crate::portable::canonicalize(parent)
                 .with_context(|| format!("resolving {}", parent.display()))?
                 .join(name))
         }
+    }?;
+    if crate::portable::verbatim_only(&resolved) {
+        bail!("{}", verbatim_only_reason(&resolved));
     }
+    Ok(resolved)
+}
+
+/// Why a [`crate::portable::verbatim_only`] path is refused (Windows).
+fn verbatim_only_reason(path: &Path) -> String {
+    format!(
+        "{} cannot be used: Windows names it only in its \\\\?\\ form, which git cannot \
+         take (a path of 260 characters or more, a name ending in a dot or a space, a \
+         reserved device name such as CON, or a name that is not valid Unicode)",
+        path.display()
+    )
 }
 
 /// Staging-private names: never listed as tracked files.
@@ -5463,12 +5685,17 @@ fn is_internal(path: &str) -> bool {
 }
 
 fn canonical(p: &Path) -> PathBuf {
-    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+    crate::portable::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// Equal, or one inside the other.
+/// Equal, or one inside the other, whether or not either has a `\\?\`
+/// prefix.
 fn related(a: &Path, b: &Path) -> bool {
-    a == b || a.starts_with(b) || b.starts_with(a)
+    let (a, b) = (
+        crate::portable::without_verbatim(a),
+        crate::portable::without_verbatim(b),
+    );
+    a.starts_with(&b) || b.starts_with(&a)
 }
 
 fn device_name(names: &std::collections::HashMap<String, String>, id8: &str) -> String {
@@ -5579,7 +5806,7 @@ fn history_blob(repo: &Repo, rel: &Path, commit: &str) -> Result<(String, Option
         bail!("{commit} is not in this project's history");
     }
     tree_entry(&repo.git, commit, rel).map_err(|e| {
-        let spec = format!("{commit}:{}", rel.to_string_lossy());
+        let spec = format!("{commit}:{}", crate::portable::git_rel(rel));
         let present = repo
             .git
             .run(&["cat-file", "-e", "--end-of-options", &spec])
@@ -5690,7 +5917,7 @@ fn secret_descendants(
 ) -> Result<(Vec<String>, bool)> {
     let mut entries = project::ProjectFile::default();
     entries.entries.insert(
-        format!("{}/", rel.display()),
+        format!("{}/", crate::portable::git_rel(rel)),
         project::EntryRecord {
             gen: 1,
             state: State::Tracked,
@@ -5700,7 +5927,7 @@ fn secret_descendants(
         mirror::list_live(root, &entries.tracked(), ignore_text, limits, None)?
             .into_iter()
             .filter(|(path, _, _)| matcher.classify(path) == Some(Sensitivity::Secret))
-            .map(|(path, _, _)| path.to_string_lossy().into_owned())
+            .map(|(path, _, _)| crate::portable::git_rel(&path))
             .collect();
     paths.sort();
     let more = paths.len() > 20;
@@ -5786,6 +6013,26 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    /// Windows: a slug this computer cannot hold as a folder name (a Mac's
+    /// project named `con`) is refused with the report line, before Add or
+    /// Link writes anything.
+    #[cfg(windows)]
+    #[test]
+    fn a_slug_windows_cannot_hold_is_reported() {
+        for slug in ["con", "nul", "com1", "lpt9"] {
+            let err = check_slug(slug).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{slug}: cannot exist on this computer (is a reserved Windows device name)"
+                )
+            );
+        }
+        for slug in ["con-notes", "com10", "console"] {
+            check_slug(slug).unwrap();
+        }
+    }
 
     struct Dev {
         home: TempDir,
@@ -6486,7 +6733,7 @@ mod tests {
         let provider = TempDir::new().unwrap();
         let mut a = device(provider.path(), 'a');
         let user_home = TempDir::new().unwrap();
-        a.engine.home_dir = user_home.path().canonicalize().unwrap();
+        a.engine.home_dir = crate::portable::canonicalize(user_home.path()).unwrap();
         let claude = a.engine.home_dir.join(".claude");
         fs::create_dir_all(&claude).unwrap();
         fs::write(claude.join("custom.md"), "hi\n").unwrap();
@@ -6512,7 +6759,7 @@ mod tests {
     fn pre_rev1_claude(provider: &Path, slug: &str) -> (Dev, TempDir) {
         let mut a = device(provider, 'a');
         let user_home = TempDir::new().unwrap();
-        a.engine.home_dir = user_home.path().canonicalize().unwrap();
+        a.engine.home_dir = crate::portable::canonicalize(user_home.path()).unwrap();
         let claude = a.engine.home_dir.join(".claude");
         for (rel, body) in [
             ("CLAUDE.md", "c\n"),
@@ -6679,7 +6926,7 @@ mod tests {
         let provider = TempDir::new().unwrap();
         let mut a = device(provider.path(), 'a');
         let user_home = TempDir::new().unwrap();
-        a.engine.home_dir = user_home.path().canonicalize().unwrap();
+        a.engine.home_dir = crate::portable::canonicalize(user_home.path()).unwrap();
         let claude = a.engine.home_dir.join(".claude");
         for rel in ["CLAUDE.md", "projects/-Users-a-p/memory/MEMORY.md"] {
             let p = claude.join(rel);
@@ -6754,7 +7001,7 @@ mod tests {
         let provider = TempDir::new().unwrap();
         let mut a = device(provider.path(), 'a');
         let user_home = TempDir::new().unwrap();
-        a.engine.home_dir = user_home.path().canonicalize().unwrap();
+        a.engine.home_dir = crate::portable::canonicalize(user_home.path()).unwrap();
         let codex = a.engine.home_dir.join(".codex");
         fs::create_dir_all(&codex).unwrap();
         fs::write(codex.join("AGENTS.md"), "a\n").unwrap();
@@ -7599,6 +7846,81 @@ mod tests {
         assert!(!manifest.is_agent);
     }
 
+    /// Contract (Windows): `fs::canonicalize` answers `\\?\C:\…`; nothing
+    /// stored in the config, and so nothing shown, keeps that prefix.
+    #[cfg(windows)]
+    #[test]
+    fn stored_root_path_has_no_verbatim_prefix() {
+        let verbatim = |p: &Path| p.to_str().unwrap().starts_with(r"\\?\");
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let second = TempDir::new().unwrap();
+        configure_provider(a.home.path(), a.home.path(), second.path()).unwrap();
+
+        let cfg = Config::load(a.home.path()).unwrap();
+        let root = &cfg.roots[0].path;
+        assert!(!verbatim(root), "{}", root.display());
+        let real = fs::canonicalize(a.root.path()).unwrap();
+        assert!(
+            crate::portable::same_path(root, &real),
+            "{}",
+            root.display()
+        );
+        let dir = cfg.provider_dir.as_deref().unwrap();
+        assert!(!verbatim(dir), "{}", dir.display());
+        assert!(!verbatim(&cloud_folder(dir)), "{}", dir.display());
+    }
+
+    /// A folder only the `\\?\` form names (a name ending in a dot or a
+    /// space, a reserved device name, 260 characters or more) cannot be
+    /// handed to git: refused as the provider and as a root (added, or a
+    /// link target that does not exist yet), with nothing stored.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_only_the_verbatim_form_names_is_refused() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        let td = TempDir::new().unwrap();
+        let base = PathBuf::from(format!(
+            r"\\?\{}",
+            crate::portable::canonicalize(td.path()).unwrap().display()
+        ));
+        let long = base.join("x".repeat(130)).join("y".repeat(130));
+        let bad = [
+            base.join("dot."),
+            base.join("space "),
+            base.join("CON"),
+            long.clone(),
+        ];
+        for dir in &bad {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("CLAUDE.md"), b"one\n").unwrap();
+        }
+        assert!(long.to_str().unwrap().encode_utf16().count() >= 260 + 4);
+        let refused = |e: anyhow::Error, what: &str| {
+            let msg = format!("{e:#}");
+            assert!(msg.contains(r"only in its \\?\ form"), "{what}: {msg}");
+        };
+        for dir in &bad {
+            let e = configure_provider(a.home.path(), a.home.path(), dir).unwrap_err();
+            refused(e, &format!("provider {}", dir.display()));
+            let e = a.engine.add_root(dir, Some("proj-bad")).unwrap_err();
+            refused(e, &format!("add {}", dir.display()));
+        }
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let e = a
+            .engine
+            .link_root("proj-claude", &base.join("new."))
+            .unwrap_err();
+        refused(e, "link to a missing target");
+        let cfg = Config::load(a.home.path()).unwrap();
+        assert_eq!(cfg.roots.len(), 1, "{:?}", cfg.roots);
+        assert_eq!(cfg.provider_dir.as_deref(), Some(provider.path()));
+    }
+
     #[test]
     fn an_unreadable_manifest_is_never_evidence_that_a_slug_is_free() {
         let provider = TempDir::new().unwrap();
@@ -8129,6 +8451,39 @@ mod tests {
         assert_eq!(
             head_entry(&a, ".claude/hooks/new.sh"),
             ("100644".to_string(), b"new\n".to_vec())
+        );
+    }
+
+    /// Bug regression (Windows exec bit, guard (d) through the engine): a
+    /// peer edits an executable file; this device's `sync_root` writes the
+    /// new bytes (the `100755` it expects is not drift against a live file
+    /// with no exec bit) and keeps the mode.
+    #[cfg(windows)]
+    #[test]
+    fn exec_bit_a_peer_edit_of_an_executable_file_lands_through_sync_root() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, RUN, b"one\n");
+        add(&mut a);
+        chmod_x_in_staging(&a, RUN);
+        a.engine.sync_root("proj-claude").unwrap();
+        let mut b = device(provider.path(), 'b');
+        let b_root = b.root.path().to_path_buf();
+        b.engine.link_root("proj-claude", &b_root).unwrap();
+        assert_eq!(fs::read(b_root.join(RUN)).unwrap(), b"one\n");
+        assert_eq!(head_entry(&b, RUN).0, "100755");
+
+        write(&a, RUN, b"peer edit\n");
+        a.engine.sync_root("proj-claude").unwrap();
+        assert_eq!(head_entry(&a, RUN).0, "100755");
+        assert_eq!(
+            b.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+        assert_eq!(fs::read(b_root.join(RUN)).unwrap(), b"peer edit\n");
+        assert_eq!(
+            head_entry(&b, RUN),
+            ("100755".to_string(), b"peer edit\n".to_vec())
         );
     }
 
@@ -8809,7 +9164,7 @@ mod tests {
     /// `home_dir` is canonical so `default_slug` sees a parent equal to it
     /// (`~/.claude` → `home-claude`). A TempDir path on macOS is not.
     fn agent_engine(provider: &Path, user_home: &Path) -> (TempDir, Engine) {
-        let home_dir = user_home.canonicalize().unwrap();
+        let home_dir = crate::portable::canonicalize(&user_home).unwrap();
         let home = TempDir::new().unwrap();
         let cfg = Config {
             device_id: "a".repeat(32),
@@ -9979,7 +10334,7 @@ mod tests {
                     stack.push(p);
                 } else {
                     let rel = p.strip_prefix(dir).unwrap();
-                    out.push(rel.to_string_lossy().into_owned());
+                    out.push(crate::portable::git_rel(rel));
                 }
             }
         }

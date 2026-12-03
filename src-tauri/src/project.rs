@@ -718,7 +718,7 @@ pub struct EntryList {
 pub fn parse(bytes: &[u8]) -> Result<ProjectFile> {
     let file: ProjectFile = serde_json::from_slice(bytes)?;
     for key in file.entries.keys() {
-        if !plain_rel(Path::new(key)) {
+        if !plain_key(key) {
             bail!("project entry is not a plain relative path: {key:?}");
         }
     }
@@ -765,18 +765,21 @@ impl ProjectFile {
     }
 
     /// Explicit `Tracked` keys, plus `Removed` keys that punch a hole in a parent.
+    /// Only keys this computer can hold ([`usable_key`]).
     pub fn tracked(&self) -> EntryList {
         let keys: BTreeSet<String> = self
             .entries
             .iter()
-            .filter(|(_, rec)| rec.state == State::Tracked)
+            .filter(|(k, rec)| rec.state == State::Tracked && usable_key(k))
             .map(|(k, _)| k.clone())
             .collect();
         let excluded = self
             .entries
             .iter()
             .filter(|(k, rec)| {
-                rec.state == State::Removed && covering_key(&keys, Path::new(k)).is_some()
+                rec.state == State::Removed
+                    && usable_key(k)
+                    && covering_key(&keys, Path::new(k)).is_some()
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -928,6 +931,42 @@ fn plain_rel(rel: &Path) -> bool {
     !rel.as_os_str().is_empty() && rel.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// A key [`parse`] accepts: [`plain_rel`] as unix reads its `/` form, on
+/// every OS. A Mac name Windows cannot hold (`a:b.md`, `docs\x.md`) still
+/// parses there, so the list never freezes on it and round-trips unchanged;
+/// [`usable_key`] keeps it out of that computer's [`EntryList`].
+fn plain_key(key: &str) -> bool {
+    #[cfg(unix)]
+    {
+        plain_rel(Path::new(key))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut parts = key.split('/');
+        !key.starts_with('/')
+            && parts.next().is_some_and(|first| first != ".")
+            && !key.split('/').any(|c| c == "..")
+            && key.split('/').any(|c| !c.is_empty() && c != ".")
+    }
+}
+
+/// Whether this computer can hold `key`'s path. Always on unix. On Windows
+/// a key [`crate::portable::rel_path`] refuses or with a
+/// [`crate::portable::name_issue`] stays in the file but never becomes a
+/// `Path` here, so `docs\x.md` can never stand for the live `docs/x.md`.
+pub(crate) fn usable_key(key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let rel = key.trim_end_matches('/');
+        crate::portable::rel_path(rel).is_ok() && crate::portable::name_issue(rel).is_none()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        true
+    }
+}
+
 fn path_key(rel: &Path) -> String {
     rel.components()
         .filter_map(|c| match c {
@@ -999,6 +1038,58 @@ mod tests {
                 "accepted non-plain key {key:?}"
             );
         }
+    }
+
+    /// Contract: `.dotloreproject` and `.dotloreignore` saved with CRLF line
+    /// endings (a Windows editor) mean exactly what the LF files mean.
+    #[test]
+    fn crlf_list_files_parse_like_lf() {
+        let crlf = |s: &str| s.replace('\n', "\r\n");
+        let project = "{\n  \"entries\": {\n    \"CLAUDE.md\": {\"gen\": 1, \"state\": \"tracked\"},\n    \"docs/\": {\"gen\": 2, \"state\": \"removed\"}\n  }\n}\n";
+        let lf = parse(project.as_bytes()).unwrap();
+        assert_eq!(lf.entries.len(), 2);
+        assert_eq!(parse(crlf(project).as_bytes()).unwrap(), lf);
+
+        let ignore = "# never\n/projects/*\n!/projects/-*/\ndocs/\n*.log\n!keep.log\nsecret.md\n";
+        let root = Path::new("/r");
+        let lf = build_ignore(root, ignore).unwrap();
+        let cr = build_ignore(root, &crlf(ignore)).unwrap();
+        let answer = |gi: &Gitignore, rel: &str, dir: bool| {
+            let m = gi.matched(rel, dir);
+            (m.is_ignore(), m.is_whitelist())
+        };
+        for (rel, dir, want) in [
+            ("projects/x", true, (true, false)),
+            ("projects/-a", true, (false, true)),
+            ("docs", true, (true, false)),
+            ("a.log", false, (true, false)),
+            ("keep.log", false, (false, true)),
+            ("secret.md", false, (true, false)),
+            ("ok.md", false, (false, false)),
+        ] {
+            assert_eq!(answer(&lf, rel, dir), want, "lf {rel}");
+            assert_eq!(answer(&cr, rel, dir), want, "crlf {rel}");
+        }
+    }
+
+    /// Windows: a Mac key that computer cannot hold parses (no frozen root),
+    /// round-trips unchanged, and never covers a live path there.
+    #[cfg(windows)]
+    #[test]
+    fn a_key_windows_cannot_hold_parses_but_never_covers_a_path() {
+        let rec = r#"{"gen":1,"state":"tracked"}"#;
+        let json = format!(
+            r#"{{"entries":{{"a:b.md":{rec},"docs\\x.md":{rec},"CON.md":{rec},"ok.md":{rec}}}}}"#
+        );
+        let file = parse(json.as_bytes()).unwrap();
+        assert_eq!(file.entries.len(), 4);
+        assert_eq!(parse(&file.to_bytes().unwrap()).unwrap(), file);
+        let list = file.tracked();
+        assert!(list.contains_rel(Path::new("ok.md")));
+        assert!(!list.contains_rel(Path::new("docs/x.md")));
+        assert!(!list.contains_rel(Path::new("CON.md")));
+        assert_eq!(list.keys.len(), 1, "{:?}", list.keys);
+        assert!(parse(format!(r#"{{"entries":{{"../x":{rec}}}}}"#).as_bytes()).is_err());
     }
 
     #[test]
@@ -1222,7 +1313,7 @@ mod tests {
                 if fs::symlink_metadata(&p).unwrap().is_dir() {
                     go(base, &p, out);
                 } else {
-                    out.push(p.strip_prefix(base).unwrap().to_string_lossy().into_owned());
+                    out.push(crate::portable::git_rel(p.strip_prefix(base).unwrap()));
                 }
             }
         }

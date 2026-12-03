@@ -659,7 +659,7 @@ mod tests {
         ] {
             put(&trash.join(pass).join("x.md"), b"x");
         }
-        let pass = trash.join("a/2026-10-13/142501");
+        let pass = trash.join("a").join("2026-10-13").join("142501");
         put(&pass.join("z.md"), b"zz");
         put(&pass.join("docs/b.md"), b"bbb");
         put(&pass.join("docs/a.md"), b"aaaa");

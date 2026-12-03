@@ -30,6 +30,7 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::crypt;
 use crate::git::Git;
+use crate::portable::{self, Excluded};
 use crate::project::{self, EntryList};
 use crate::repo::{self, Transaction, Winner};
 
@@ -103,11 +104,16 @@ pub fn resolve_index(
         Winner::Theirs => false,
     };
     let loser_id8 = short8(if ours_win { their_id } else { my_id })?;
+    let unheld = Unheld::read(git)?;
     let mut out = Vec::new();
-    for (code, path) in unmerged(git)? {
-        if let Some(live) = resolve_one(git, &code, &path, ours_win, loser_id8)? {
-            out.push(live);
-        }
+    for (code, name) in unmerged(git)? {
+        // Only Windows lists a name that is not UTF-8 (see `parse_status`),
+        // and it can hold none: settled in the index only.
+        let live = match std::str::from_utf8(&name) {
+            Ok(name) => resolve_one(git, &code, name, ours_win, loser_id8, &unheld)?,
+            Err(_) => resolve_unheld(git, &code, &name, ours_win, loser_id8, &unheld)?,
+        };
+        out.extend(live);
     }
     Ok(out)
 }
@@ -116,18 +122,43 @@ pub fn resolve_index(
 ///
 /// A tracked file whose name merely contains `.conflict-` but does not carry a
 /// well-formed suffix is a user's own file, not a conflict.
+///
+/// Windows: a conflict whose live path or sibling this computer cannot hold
+/// is not listed here, so it is never offered for resolution: resolving it
+/// would write that name. The device that can hold it resolves it.
 pub fn list(git: &Git) -> Result<Vec<Conflict>> {
+    let names = raw(git, &["ls-files", "-z"])?;
+    let fields = split_nul(&names);
+    #[cfg(windows)]
+    let unheld = Excluded::of(fields.iter().copied());
     let mut out = Vec::new();
-    for field in split_nul(&raw(git, &["ls-files", "-z"])?) {
+    for field in fields {
         let Ok(s) = std::str::from_utf8(field) else {
             continue;
         };
-        let p = Path::new(s);
-        if let Some(c) = parse_sibling(p) {
+        // Exact on unix; on Windows a name it cannot hold is no conflict here.
+        let Ok(p) = portable::rel_path(s) else {
+            continue;
+        };
+        if let Some(c) = parse_sibling(&p) {
+            #[cfg(windows)]
+            if cannot_hold(&unheld, &c.live)
+                .or_else(|| unheld.issue(field))
+                .is_some()
+            {
+                continue;
+            }
             out.push(c);
         }
     }
     Ok(out)
+}
+
+/// Windows: why `rel` cannot be held here, by its own name or by `unheld`.
+#[cfg(windows)]
+fn cannot_hold(unheld: &Excluded, rel: &Path) -> Option<portable::NameIssue> {
+    let name = portable::git_rel(rel);
+    portable::name_issue(&name).or_else(|| unheld.issue(name.as_bytes()))
 }
 
 /// Record a user's resolution of `live` in the transaction worktree.
@@ -140,8 +171,20 @@ pub fn list(git: &Git) -> Result<Vec<Conflict>> {
 /// With the transaction's codec sealing (a recipient is set), `content` is
 /// committed sealed when `live` is Secret or its staged blob already is an
 /// envelope (sticky), unless `content` is an envelope itself.
+///
+/// Windows: refused for a live path or sibling this computer cannot hold
+/// (see [`list`]); nothing is written.
 pub fn resolve(tx: &Transaction, live: &Path, siblings: &[PathBuf], content: &[u8]) -> Result<()> {
     let live_spec = pathspec(live)?;
+    #[cfg(windows)]
+    {
+        let unheld = repo::excluded(&tx.git, &[])?;
+        for rel in std::iter::once(live).chain(siblings.iter().map(PathBuf::as_path)) {
+            if let Some(issue) = cannot_hold(&unheld, rel) {
+                bail!("{}", portable::cannot_exist(&portable::git_rel(rel), issue));
+            }
+        }
+    }
     let path = tx.worktree.join(live);
     let sealed = match tx.codec() {
         Some(codec) => match codec.recipient.as_ref() {
@@ -247,6 +290,8 @@ pub fn settle_presence(
         last_events(g, &tips[0], &nots)?,
         last_events(g, &tips[1], &nots)?,
     ];
+    // Windows: a name this computer cannot hold is settled in the index only.
+    let unheld = repo::excluded_here(g, &[&tips[0], &tips[1]])?;
     let mut changed = Vec::new();
     for (rel, holder) in candidates {
         let (Some(h), Some(d)) = (last[holder].get(&rel), last[1 - holder].get(&rel)) else {
@@ -255,12 +300,15 @@ pub fn settle_presence(
         if !h.present || d.present {
             continue;
         }
+        let index_only =
+            !unheld.is_empty() && unheld.issue(portable::git_rel(&rel).as_bytes()).is_some();
         if settle_path(
             g,
             &rel,
             &tips[holder],
             h.time >= d.time - PRESENCE_TIE_SECS,
             &d.commit,
+            index_only,
         )? {
             changed.push(rel);
         }
@@ -307,13 +355,16 @@ fn last_events(g: &Git, tip: &str, nots: &[String]) -> Result<HashMap<PathBuf, L
 
 /// Make the index agree with the decision for one candidate. `holder` is
 /// the tip that still has `rel`; `deleter` is the commit of the deleting
-/// side's last event on it.
+/// side's last event on it. With `index_only` (Windows, a name this
+/// computer cannot hold) the worktree is never written: the holder's entry
+/// is added skip-worktree, or the entry is removed from the index.
 fn settle_path(
     g: &Git,
     rel: &Path,
     holder: &str,
     want_present: bool,
     deleter: &str,
+    index_only: bool,
 ) -> Result<bool> {
     let spec = pathspec(rel)?;
     let staged = entry_at(g, &["ls-files", "-s", "-z", "--", &spec], rel)?;
@@ -321,7 +372,22 @@ fn settle_path(
         if staged.is_some() {
             return Ok(false);
         }
-        g.ok(&["checkout", "--end-of-options", holder, "--", &spec])?;
+        if index_only {
+            let listing = [
+                "ls-tree",
+                "-r",
+                "-z",
+                "--end-of-options",
+                holder,
+                "--",
+                &spec,
+            ];
+            let (mode, object) = entry_at(g, &listing, rel)?
+                .ok_or_else(|| anyhow!("{} is not in {holder}", rel.display()))?;
+            add_index_only(g, &mode, &object, portable::git_rel(rel).as_bytes())?;
+        } else {
+            g.ok(&["checkout", "--end-of-options", holder, "--", &spec])?;
+        }
         return Ok(true);
     }
     // Only an informed delete removes: the deleter saw these exact bytes
@@ -346,7 +412,11 @@ fn settle_path(
     if seen != Some(staged) {
         return Ok(false);
     }
-    g.ok(&["rm", "-q", "-f", "--", &spec])?;
+    if index_only {
+        remove_index_only(g, portable::git_rel(rel).as_bytes())?;
+    } else {
+        g.ok(&["rm", "-q", "-f", "--", &spec])?;
+    }
     Ok(true)
 }
 
@@ -362,7 +432,7 @@ fn entry_at(g: &Git, args: &[&str], rel: &Path) -> Result<Option<(String, String
             continue;
         };
         // A name with no path form here cannot be `rel`.
-        match crate::nofollow::path_from_bytes(&record[tab + 1..]) {
+        match crate::portable::rel_path_bytes(&record[tab + 1..]) {
             Ok(p) if p == rel => {}
             _ => continue,
         }
@@ -411,7 +481,11 @@ fn one_sided(g: &Git, tips: &[String; 2]) -> Result<HashMap<PathBuf, usize>> {
             [_, new, _, _, "A"] if new.starts_with("100") => 1,
             _ => continue,
         };
-        map.insert(crate::nofollow::path_from_bytes(path)?, holder);
+        // Exact on unix; on Windows a name it cannot hold is left alone.
+        let Ok(rel) = crate::portable::rel_path_bytes(path) else {
+            continue;
+        };
+        map.insert(rel, holder);
     }
     Ok(map)
 }
@@ -439,10 +513,16 @@ pub(crate) fn merge_bases(g: &Git, a: &str, b: &str) -> Result<Vec<String>> {
 fn resolve_one(
     git: &Git,
     code: &str,
-    path: &Path,
+    name: &str,
     ours_win: bool,
     loser_id8: &str,
+    unheld: &Unheld,
 ) -> Result<Option<PathBuf>> {
+    if unheld.keeps_out(name) {
+        return resolve_unheld(git, code, name.as_bytes(), ours_win, loser_id8, unheld);
+    }
+    let path = portable::rel_path(name)?;
+    let path = path.as_path();
     let spec = pathspec(path)?;
     match code {
         // Include-list: union the two blobs. Never consults ours_win, never
@@ -467,15 +547,27 @@ fn resolve_one(
             let mode = mode_to_keep(git, path, win_stage)?;
             git.ok(&["checkout", win, "--", &spec])?;
             let blob = stage_blob(git, path, lose)?;
-            let bytes = raw(git, &["cat-file", "blob", &blob])?;
             let sibling = sibling_name(path, loser_id8, &blob[..BLOB7]);
-            write_regular(&git.repo.join(&sibling), &bytes)?;
-            git.ok(&["add", "--", &spec, &pathspec(&sibling)?])?;
+            let sibling_git = portable::git_rel(&sibling);
+            if unheld.keeps_out_sibling(sibling_git.as_bytes()) {
+                // The mode a fresh sibling file gets everywhere else.
+                add_index_only(git, "100644", &blob, sibling_git.as_bytes())?;
+                git.ok(&["add", "--", &spec])?;
+            } else {
+                let bytes = raw(git, &["cat-file", "blob", &blob])?;
+                write_regular(&git.repo.join(&sibling), &bytes)?;
+                git.ok(&["add", "--", &spec, &pathspec(&sibling)?])?;
+            }
             keep_mode(git, path, mode)?;
             Ok(Some(path.to_path_buf()))
         }
-        // Only our side has a blob; the worktree already holds it.
+        // Only our side has a blob; the worktree already holds it. Windows:
+        // not after a merge into a scratch work tree (`repo::merge_into`),
+        // so it is written from stage 2 first.
         "AU" | "UD" => {
+            if cfg!(windows) {
+                git.ok(&["checkout", "--ours", "--", &spec])?;
+            }
             git.ok(&["add", "--", &spec])?;
             Ok(None)
         }
@@ -496,6 +588,213 @@ fn resolve_one(
     }
 }
 
+/// [`resolve_one`] for a conflicted name this computer cannot hold
+/// (Windows): the same table, settled in the index only. The winner's
+/// entry (with its stage's mode) and the loser's sibling (`100644`, the
+/// mode a fresh file gets on a Mac) are added skip-worktree and never
+/// written; a sibling this computer can hold is written like any other.
+/// `name` is git's raw name, which need not be UTF-8. Stages are read from
+/// the exact names of `ls-files -s -z`, never through a pathspec, which
+/// turns a `\` into `/` on Windows.
+fn resolve_unheld(
+    git: &Git,
+    code: &str,
+    name: &[u8],
+    ours_win: bool,
+    loser_id8: &str,
+    unheld: &Unheld,
+) -> Result<Option<PathBuf>> {
+    let shown = String::from_utf8_lossy(name);
+    let stage = |n: usize| {
+        unheld
+            .stage(name, n)
+            .ok_or_else(|| anyhow!("no stage {n} for {shown} in the merged index"))
+    };
+    match code {
+        // Unreachable through the engine, which holds a peer's bundle that
+        // would keep the include-list out (`Repo::held_bundle`): its union
+        // needs the file.
+        "UU" | "AA" if name == project::PROJECT_FILE.as_bytes() => {
+            bail!("{shown} cannot be merged here")
+        }
+        "UU" | "AA" => {
+            let (win, lose) = if ours_win { (2, 3) } else { (3, 2) };
+            let (mode, blob) = stage(win)?;
+            let (_, lost) = stage(lose)?;
+            let sibling = sibling_git_name(name, loser_id8, &lost[..BLOB7]);
+            add_index_only(git, &mode, &blob, name)?;
+            match utf8_rel(&sibling).filter(|_| !unheld.keeps_out_sibling(&sibling)) {
+                Some(rel) => {
+                    let bytes = raw(git, &["cat-file", "blob", &lost])?;
+                    write_regular(&git.repo.join(&rel), &bytes)?;
+                    git.ok(&["add", "--", &pathspec(&rel)?])?;
+                }
+                None => add_index_only(git, "100644", &lost, &sibling)?,
+            }
+            Ok(utf8_rel(name))
+        }
+        "AU" | "UD" => {
+            let (mode, blob) = stage(2)?;
+            add_index_only(git, &mode, &blob, name)?;
+            Ok(None)
+        }
+        "UA" | "DU" => {
+            let (mode, blob) = stage(3)?;
+            add_index_only(git, &mode, &blob, name)?;
+            Ok(None)
+        }
+        "DD" => {
+            remove_index_only(git, name)?;
+            Ok(None)
+        }
+        _ => bail!("unhandled merge state {code} for {shown}"),
+    }
+}
+
+/// The path form of git name `name`, when it is UTF-8 and this computer
+/// has one ([`portable::rel_path`]).
+fn utf8_rel(name: &[u8]) -> Option<PathBuf> {
+    portable::rel_path(std::str::from_utf8(name).ok()?).ok()
+}
+
+/// [`sibling_name`] on git's raw `/`-joined form of a name, which need not
+/// be a path here (`docs\x.md` is one file name) nor UTF-8.
+fn sibling_git_name(name: &[u8], loser_id8: &str, blob7: &str) -> Vec<u8> {
+    let (dir, file) = match name.iter().rposition(|b| *b == b'/') {
+        Some(i) => (Some(&name[..i]), &name[i + 1..]),
+        None => (None, name),
+    };
+    // `split_name`'s rule: the last `.`, neither first nor last.
+    let (stem, ext) = match file.iter().rposition(|b| *b == b'.') {
+        Some(i) if i > 0 && i + 1 < file.len() => (&file[..i], Some(&file[i + 1..])),
+        _ => (file, None),
+    };
+    let mut out = Vec::new();
+    if let Some(dir) = dir {
+        out.extend_from_slice(dir);
+        out.push(b'/');
+    }
+    out.extend_from_slice(stem);
+    out.extend_from_slice(format!("{DELIM}{loser_id8}-{blob7}").as_bytes());
+    if let Some(ext) = ext {
+        out.push(b'.');
+        out.extend_from_slice(ext);
+    }
+    out
+}
+
+/// Put `<mode> <object>` at git name `name` as a resolved (stage 0) entry,
+/// replacing its unmerged stages, without writing the worktree. The name
+/// goes through `update-index -z --index-info` on stdin, which takes it
+/// exactly (verified against git 2.56.1, also for `docs\x.md` beside
+/// `docs/x.md` and for a name that is not UTF-8). The skip-worktree bit is
+/// set by path, which Git for Windows would turn from `docs\x.md` into
+/// `docs/x.md` (also through `--stdin`): such a name, or one that is not
+/// UTF-8 and so has no argument form, gets its bit from the sparse
+/// patterns at the transaction's next checkout (`sparse-checkout
+/// reapply`), which matches it exactly.
+fn add_index_only(git: &Git, mode: &str, object: &str, name: &[u8]) -> Result<()> {
+    index_info(git, format!("{mode} {object}"), name)?;
+    if let Ok(text) = std::str::from_utf8(name) {
+        if !text.contains('\\') {
+            git.ok(&["update-index", "--skip-worktree", "--", text])?;
+        }
+    }
+    Ok(())
+}
+
+/// Drop git name `name` (every stage of it) from the index without
+/// touching the worktree: a mode-0 `--index-info` record (see
+/// [`add_index_only`]), so `docs\x.md` never drops `docs/x.md`.
+fn remove_index_only(git: &Git, name: &[u8]) -> Result<()> {
+    index_info(git, format!("0 {}", "0".repeat(40)), name)
+}
+
+/// One `update-index -z --index-info` record, `<meta>\t<name>`. git skips
+/// a path it refuses with a warning and exit 0, so that is an error here.
+fn index_info(git: &Git, meta: String, name: &[u8]) -> Result<()> {
+    let mut record = meta.into_bytes();
+    record.push(b'\t');
+    record.extend_from_slice(name);
+    record.push(0);
+    let args = ["update-index", "-z", "--index-info"];
+    let out = git.run_input(&args, &record)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() || stderr.contains("Ignoring path") {
+        bail!(
+            "git {args:?} for {} failed ({}): {}",
+            String::from_utf8_lossy(name),
+            out.status,
+            stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Windows: the conflicted index's raw names and stages, and the names in
+/// it this computer cannot hold. Empty elsewhere, where nothing is read and
+/// nothing is kept out.
+#[derive(Default)]
+struct Unheld {
+    names: Vec<Vec<u8>>,
+    excluded: Excluded,
+    /// `(mode, object)` of stages 1–3 of each unmerged name.
+    stages: HashMap<Vec<u8>, [Option<(String, String)>; 3]>,
+}
+
+impl Unheld {
+    #[cfg(not(windows))]
+    fn read(_git: &Git) -> Result<Unheld> {
+        Ok(Unheld::default())
+    }
+
+    #[cfg(windows)]
+    fn read(git: &Git) -> Result<Unheld> {
+        let listing = raw(git, &["ls-files", "-s", "-z"])?;
+        let mut out = Unheld::default();
+        for record in split_nul(&listing) {
+            // "<mode> <object> <stage>\t<name>"
+            let Some(tab) = record.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            let name = record[tab + 1..].to_vec();
+            let meta = String::from_utf8_lossy(&record[..tab]);
+            if let [mode, object, stage] = meta.split(' ').collect::<Vec<_>>().as_slice() {
+                if let Ok(n @ 1..=3) = stage.parse::<usize>() {
+                    let slot = out.stages.entry(name.clone()).or_default();
+                    slot[n - 1] = Some((mode.to_string(), object.to_string()));
+                }
+            }
+            out.names.push(name);
+        }
+        out.excluded = Excluded::of(out.names.iter().map(Vec::as_slice));
+        Ok(out)
+    }
+
+    /// Whether the conflicted `name` is one this computer cannot hold: no
+    /// path form here, or excluded. Never elsewhere.
+    fn keeps_out(&self, name: &str) -> bool {
+        cfg!(windows)
+            && (portable::rel_path(name).is_err() || self.excluded.issue(name.as_bytes()).is_some())
+    }
+
+    /// Whether a new sibling `name` (git's raw name) cannot be held here:
+    /// its own name, or a collision with a name already in the index.
+    /// Never elsewhere.
+    fn keeps_out_sibling(&self, name: &[u8]) -> bool {
+        cfg!(windows)
+            && (utf8_rel(name).is_none()
+                || Excluded::of(self.names.iter().map(Vec::as_slice).chain([name]))
+                    .issue(name)
+                    .is_some())
+    }
+
+    /// `(mode, object)` of stage `n` (1–3) of the unmerged raw `name`.
+    fn stage(&self, name: &[u8], n: usize) -> Option<(String, String)> {
+        self.stages.get(name)?.get(n.checked_sub(1)?)?.clone()
+    }
+}
+
 // --- git plumbing ----------------------------------------------------------
 
 fn commit_time(git: &Git, r: &str) -> Result<i64> {
@@ -508,8 +807,8 @@ fn head_id(git: &Git, r: &str) -> Result<String> {
     git.rev(r).ok_or_else(|| anyhow!("cannot resolve {r}"))
 }
 
-/// The unmerged entries, in `git status` order.
-fn unmerged(git: &Git) -> Result<Vec<(String, PathBuf)>> {
+/// The unmerged entries, in `git status` order, each with git's raw name.
+fn unmerged(git: &Git) -> Result<Vec<(String, Vec<u8>)>> {
     parse_status(&raw(
         git,
         &["status", "--porcelain=v1", "-z", "--untracked-files=no"],
@@ -518,7 +817,11 @@ fn unmerged(git: &Git) -> Result<Vec<(String, PathBuf)>> {
 
 /// `-z` records are `XY <path>` with no quoting; a rename or copy appends the
 /// original path as a bare extra record, which must not be read as a status.
-fn parse_status(stdout: &[u8]) -> Result<Vec<(String, PathBuf)>> {
+///
+/// The name is kept as git wrote it: on Windows one this computer cannot
+/// hold (`docs/a:b.md`, `docs\x.md`, a name that is not UTF-8) has no path
+/// form, and [`resolve_one`] settles it in the index only.
+fn parse_status(stdout: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     let mut fields = split_nul(stdout).into_iter();
     while let Some(f) = fields.next() {
@@ -538,10 +841,12 @@ fn parse_status(stdout: &[u8]) -> Result<Vec<(String, PathBuf)>> {
             continue;
         }
         // `Git` takes `&str` argv, so a path we cannot decode could never be
-        // handed back to git to resolve it.
-        let path = std::str::from_utf8(&f[3..])
-            .map_err(|_| anyhow!("non-utf8 unmerged path in git status"))?;
-        out.push((code, PathBuf::from(path)));
+        // handed back to git to resolve it. Windows settles such a name in
+        // the index only, through stdin.
+        if !cfg!(windows) && std::str::from_utf8(&f[3..]).is_err() {
+            bail!("non-utf8 unmerged path in git status");
+        }
+        out.push((code, f[3..].to_vec()));
     }
     Ok(out)
 }
@@ -604,10 +909,7 @@ fn keep_mode(git: &Git, path: &Path, mode: Option<String>) -> Result<()> {
         _ => return Ok(()),
     };
     pathspec(path)?;
-    let rel = path
-        .to_str()
-        .ok_or_else(|| anyhow!("non-utf8 path {}", path.display()))?;
-    git.ok(&["update-index", flag, "--", rel])?;
+    git.ok(&["update-index", flag, "--", &portable::git_rel(path)])?;
     Ok(())
 }
 
@@ -1032,6 +1334,105 @@ mod tests {
             .to_string()
     }
 
+    /// Windows: put `body` at raw git name `name` in `git`'s index only
+    /// (`--index-info`, which takes the name exactly).
+    #[cfg(windows)]
+    fn index_raw(git: &Git, name: &[u8], body: &[u8], scratch: &Path) {
+        let src = scratch.join("raw-src");
+        fs::write(&src, body).unwrap();
+        let oid = git
+            .ok(&["hash-object", "-w", "--", src.to_str().unwrap()])
+            .unwrap();
+        let mut record = format!("100644 {oid}\t").into_bytes();
+        record.extend_from_slice(name);
+        record.push(0);
+        let out = git
+            .run_input(&["update-index", "-z", "--index-info"], &record)
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    }
+
+    /// Bug regression (Windows, every cycle failed): both sides edit a name
+    /// that is not UTF-8, which has no path form here. The conflict is
+    /// settled in the index only: the newer side's blob at the exact name,
+    /// the loser's as its sibling, both read back as raw bytes.
+    #[cfg(windows)]
+    #[test]
+    fn a_conflict_on_a_name_that_is_not_utf8_is_settled_in_the_index() {
+        const NAME: &[u8] = b"caf\xe9.md";
+        let p = windows_pair(&[("ok.md", BASE)]);
+        let (ga, gb) = (p.ga(), p.gb());
+        let scratch = p._dir.path();
+        index_raw(&ga, NAME, BASE, scratch);
+        fixture_git(&p.a, 1_100_000, &["commit", "-q", "-m", "base name"]);
+        let base = p.fetch(&gb, &p.a, ID_A);
+        gb.ok(&["reset", "-q", "--hard", &base]).unwrap();
+        index_raw(&ga, NAME, A_TEXT, scratch);
+        fixture_git(&p.a, 2_000_000, &["commit", "-q", "-m", "a1"]);
+        index_raw(&gb, NAME, B_TEXT, scratch);
+        fixture_git(&p.b, 1_500_000, &["commit", "-q", "-m", "b1"]);
+        let r = p.fetch(&ga, &p.b, ID_B);
+        let _ = ga.run(&["merge", "--no-edit", &r]).unwrap();
+        let unmerged = unmerged(&ga).unwrap();
+        assert_eq!(unmerged, vec![("UU".to_string(), NAME.to_vec())]);
+
+        let got = resolve_index(&ga, &r, ID_A, ID_B, Winner::Newer).unwrap();
+        assert!(got.is_empty(), "{got:?}");
+        ga.ok(&["commit", "--no-edit", "-m", "merge bbbbbbbb"])
+            .unwrap();
+        let tree = ga.run(&["ls-tree", "-r", "-z", "HEAD"]).unwrap().stdout;
+        let entries: Vec<(&[u8], String)> = tree
+            .split(|b| *b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                let tab = r.iter().position(|b| *b == b'\t').unwrap();
+                let meta = String::from_utf8_lossy(&r[..tab]).into_owned();
+                (&r[tab + 1..], meta.split(' ').nth(2).unwrap().to_string())
+            })
+            .collect();
+        let blob = |bytes: &[u8]| {
+            let f = scratch.join("hash-src");
+            fs::write(&f, bytes).unwrap();
+            ga.ok(&["hash-object", "--", f.to_str().unwrap()]).unwrap()
+        };
+        let mut sibling = b"caf\xe9.conflict-bbbbbbbb-".to_vec();
+        sibling.extend_from_slice(p.blob7(B_TEXT).as_bytes());
+        sibling.extend_from_slice(b".md");
+        let want: Vec<(&[u8], String)> = vec![
+            (NAME, blob(A_TEXT)),
+            (sibling.as_slice(), blob(B_TEXT)),
+            (&b"ok.md"[..], blob(BASE)),
+        ];
+        let mut got_sorted = entries.clone();
+        got_sorted.sort();
+        let mut want_sorted = want;
+        want_sorted.sort();
+        assert_eq!(got_sorted, want_sorted);
+    }
+
+    /// Contract (Windows): a nested conflict's sibling reaches git as
+    /// `docs/CLAUDE.conflict-….md`, read back as text, never with a `\`.
+    #[cfg(windows)]
+    #[test]
+    fn git_rel_uses_forward_slashes() {
+        let p = windows_pair(&[("docs/CLAUDE.md", BASE)]);
+        write(&p.a, "docs/CLAUDE.md", A_TEXT);
+        commit_at(&p.a, "a1", 2_000_000);
+        write(&p.b, "docs/CLAUDE.md", B_TEXT);
+        commit_at(&p.b, "b1", 1_000_000);
+        let ga = p.ga();
+        let r = p.fetch(&ga, &p.b, ID_B);
+        merge_conflicted(&ga, &r);
+
+        let got = resolve_index(&ga, &r, ID_A, ID_B, Winner::Newer).unwrap();
+        assert_eq!(got, vec![PathBuf::from("docs/CLAUDE.md")]);
+        ga.ok(&["commit", "--no-edit", "-m", "merge bbbbbbbb"])
+            .unwrap();
+
+        let sibling = format!("docs/CLAUDE.conflict-bbbbbbbb-{}.md", p.blob7(B_TEXT));
+        assert_eq!(committed(&ga), vec![sibling, "docs/CLAUDE.md".to_string()]);
+    }
+
     /// Bug regression (Windows exec bit): the newer peer edited `run.sh` and
     /// made it executable; this device's older edit loses. The merge keeps
     /// the winner's `100755`, as a Mac records it, not the losing stage's.
@@ -1450,11 +1851,11 @@ mod tests {
         let ga = p.ga();
         let r = p.fetch(&ga, &p.b, ID_B);
         merge_conflicted(&ga, &r);
-        let codes: Vec<(String, PathBuf)> = unmerged(&ga).unwrap();
+        let codes: Vec<(String, Vec<u8>)> = unmerged(&ga).unwrap();
         assert!(
             codes
                 .iter()
-                .any(|(c, path)| c == "AU" && path == Path::new(project::PROJECT_FILE)),
+                .any(|(c, path)| c == "AU" && path == project::PROJECT_FILE.as_bytes()),
             "expected AU on {}: {codes:?}",
             project::PROJECT_FILE
         );
@@ -1462,9 +1863,10 @@ mod tests {
         assert!(resolve_one(
             &ga,
             "AU",
-            Path::new(project::PROJECT_FILE),
+            project::PROJECT_FILE,
             true,
             "bbbbbbbb",
+            &Unheld::default(),
         )
         .unwrap()
         .is_none());
@@ -1483,9 +1885,16 @@ mod tests {
     #[test]
     fn an_unhandled_merge_state_is_reported_not_swallowed() {
         let p = pair(&[("CLAUDE.md", BASE)]);
-        let err = resolve_one(&p.ga(), "XU", Path::new("CLAUDE.md"), true, "bbbbbbbb")
-            .unwrap_err()
-            .to_string();
+        let err = resolve_one(
+            &p.ga(),
+            "XU",
+            "CLAUDE.md",
+            true,
+            "bbbbbbbb",
+            &Unheld::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("unhandled merge state XU for CLAUDE.md"),
             "{err}"
@@ -1498,8 +1907,8 @@ mod tests {
         assert_eq!(
             parse_status(buf).unwrap(),
             vec![
-                ("XU".to_string(), PathBuf::from("weird.md")),
-                ("UU".to_string(), PathBuf::from("CLAUDE.md")),
+                ("XU".to_string(), b"weird.md".to_vec()),
+                ("UU".to_string(), b"CLAUDE.md".to_vec()),
             ]
         );
     }

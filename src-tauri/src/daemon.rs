@@ -530,7 +530,7 @@ fn watch_pair(
 fn watch_filters(e: &Engine) -> Filters {
     let mut out = Filters::new();
     for r in &e.cfg.roots {
-        let Ok(canon) = r.path.canonicalize() else {
+        let Ok(canon) = crate::portable::canonicalize(&r.path) else {
             continue;
         };
         let opened = Repo::open(
@@ -604,7 +604,11 @@ fn rebuild(
     let slugs: HashSet<String> = matchers.iter().map(|m| m.1.clone()).collect();
     // FSEvents reports `/private/var/...` where the config may hold `/var/...`.
     let mut bases = vec![base.to_path_buf()];
-    bases.extend(base.canonicalize().ok().filter(|c| c != base));
+    bases.extend(
+        crate::portable::canonicalize(base)
+            .ok()
+            .filter(|c| c != base),
+    );
     let sender = tx.clone();
     let dirty = Arc::clone(gens);
     let made = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -709,11 +713,11 @@ fn dirty_for(
 fn owners(matchers: &[Matcher], bases: &[PathBuf], p: &Path) -> Option<Vec<String>> {
     let mut out: Vec<String> = matchers
         .iter()
-        .filter(|(root, ..)| p.starts_with(root))
+        .filter(|(root, ..)| rel_under(p, root).is_some())
         .map(|(_, slug, ..)| slug.clone())
         .collect();
     for base in bases {
-        let Ok(rel) = p.strip_prefix(base) else {
+        let Some(rel) = rel_under(p, base) else {
             continue;
         };
         // The dir itself, `_settings`, and any name no slug can have (a
@@ -745,9 +749,10 @@ fn ignored(matchers: &[Matcher], p: &Path) -> bool {
     let dir = fs::symlink_metadata(p).map(|md| md.is_dir());
     let mut contained = false;
     for (root, _, gi, include) in matchers {
-        let Ok(rel) = p.strip_prefix(root) else {
+        let Some(rel) = rel_under(p, root) else {
             continue;
         };
+        let rel = rel.as_path();
         contained = true;
         // The root itself.
         if rel.as_os_str().is_empty() {
@@ -776,6 +781,15 @@ fn ignored(matchers: &[Matcher], p: &Path) -> bool {
         }
     }
     contained
+}
+
+/// `path` relative to `root`, comparing without a `\\?\` prefix on either:
+/// a watcher reports paths in the form it was given, which need not be the
+/// form a root or the provider was stored in.
+fn rel_under(path: &Path, root: &Path) -> Option<PathBuf> {
+    let path = crate::portable::without_verbatim(path);
+    let root = crate::portable::without_verbatim(root);
+    path.strip_prefix(root.as_ref()).ok().map(Path::to_path_buf)
 }
 
 /// A name the mirror never carries either way, for any root.
@@ -1173,7 +1187,9 @@ mod tests {
         assert_eq!(e.cfg.roots[0].slug, "live");
         assert_eq!(
             e.cloud.base,
-            moved.path().canonicalize().unwrap().join("dotlore"),
+            crate::portable::canonicalize(moved.path())
+                .unwrap()
+                .join("dotlore"),
             "the daemon kept the old provider runtime"
         );
     }
@@ -1235,7 +1251,7 @@ mod tests {
         let filters = watch_filters(&e);
         assert_eq!(
             filters
-                .get(&root.path().canonicalize().unwrap())
+                .get(&crate::portable::canonicalize(root.path()).unwrap())
                 .map(|f| f.ignore.as_str()),
             Some(crate::project::DEFAULT_NEVER_IGNORE),
             "a project root is missing from the filter map: {filters:?}"
@@ -1758,7 +1774,7 @@ mod tests {
         e.sync_all().unwrap();
         let filters = watch_filters(&e);
         let m = build_matchers(&filters);
-        let canon = root.path().canonicalize().unwrap();
+        let canon = crate::portable::canonicalize(root.path()).unwrap();
         assert!(
             ignored(&m, &canon.join("other/notes.md")),
             "an untracked sibling woke the daemon"
