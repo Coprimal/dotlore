@@ -59,6 +59,7 @@ import {
   setEncryptionChoice,
   setLockPolicy,
 } from "@/lib/ipc";
+import { computer, computers, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import { relativeTime } from "@/lib/time";
 import {
@@ -176,13 +177,13 @@ const DEFAULT_IDLE_MINUTES = 15;
 /** What another Mac changed, waiting for this Mac (R1); same meaning as `PendingChange::message`. */
 const PENDING_NOTICES: Record<"rekey" | "downgrade", string> = {
   rekey:
-    "Another Mac changed the encryption password. Sync is paused on this Mac until you enter the new password.",
+    `Another ${computer()} changed the encryption password. Sync is paused on ${thisComputer()} until you enter the new password.`,
   downgrade:
-    "Another Mac turned encryption off. Sync is paused on this Mac until you confirm. Sensitive files are then stored readable in the cloud folder.",
+    `Another ${computer()} turned encryption off. Sync is paused on ${thisComputer()} until you confirm. Sensitive files are then stored readable in the cloud folder.`,
 };
 
 const APPROVE_LABEL = "Unlock with the new password…";
-const DOWNGRADE_LABEL = "Turn encryption off on this Mac";
+const DOWNGRADE_LABEL = `Turn encryption off on ${thisComputer()}`;
 const ESCAPE_WIPE_LABEL = "Wipe cloud data…";
 
 /** What the user types to confirm a downgrade. */
@@ -200,7 +201,7 @@ export function downgradeConfirmed(typed: string): boolean {
  */
 function pendingClaim(from: PendingFrom | null | undefined): string {
   const thisMac = from?.claimsThisMac === true;
-  const name = thisMac ? "this Mac" : (from?.name ?? "an unknown Mac");
+  const name = thisMac ? thisComputer() : (from?.name ?? `an unknown ${computer()}`);
   const at = from?.created_at ?? null;
   const when = at === null ? null : relativeTime(at, new Date());
   const lower = when === "Just now" ? "just now" : when;
@@ -356,7 +357,7 @@ export function EncryptionSettings() {
         <p className="text-xs text-muted-foreground">
           {status.enabled
             ? `Sensitive files are encrypted in the cloud folder. ${
-                status.unlocked ? "Unlocked on this Mac." : "Locked on this Mac."
+                status.unlocked ? `Unlocked on ${thisComputer()}.` : `Locked on ${thisComputer()}.`
               }`
             : "Sensitive files are stored readable in the cloud folder."}
         </p>
@@ -377,7 +378,7 @@ export function EncryptionSettings() {
             <span className="flex flex-col">
               Encrypt sensitive files (recommended)
               <span className="text-xs text-muted-foreground">
-                Only your Macs, with the password, can read them.
+                {`Only your ${computers()}, with the password, can read them.`}
               </span>
             </span>
           </label>
@@ -533,10 +534,9 @@ function ConfirmDowngradeAlert({
     >
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Turn encryption off on this Mac?</AlertDialogTitle>
+          <AlertDialogTitle>{`Turn encryption off on ${thisComputer()}?`}</AlertDialogTitle>
           <AlertDialogDescription>
-            Another Mac turned encryption off. Dotlore then syncs sensitive
-            files readable through the cloud folder, from this Mac too.
+            {`Another ${computer()} turned encryption off. Dotlore then syncs sensitive files readable through the cloud folder, from ${thisComputer()} too.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div className="flex flex-col gap-2">
@@ -735,8 +735,7 @@ function ChangePasswordDialog({
         <DialogHeader>
           <DialogTitle>Change password</DialogTitle>
           <DialogDescription>
-            Your other Macs use the new password once they sync. The old
-            password keeps working on the cloud copy until the next wipe.
+            {`Your other ${computers()} use the new password once they sync. The old password keeps working on the cloud copy until the next wipe.`}
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-2">

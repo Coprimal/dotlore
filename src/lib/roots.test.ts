@@ -7,6 +7,7 @@ import {
   applyShowHistory,
   emptyRootsState,
   errorTotal,
+  folderName,
   hasError,
   looksLikeAgent,
   mergeRootsBySlug,
@@ -64,6 +65,13 @@ describe("rootsWithSeeding", () => {
     expect(looksLikeAgent("/Users/thi/.claude")).toBe(true);
     expect(looksLikeAgent("/home/thi/.config/opencode")).toBe(true);
     expect(looksLikeAgent("/Users/thi/src/site")).toBe(false);
+  });
+
+  it("reads a Windows path the way it reads the same Mac path", () => {
+    expect(folderName("C:\\Users\\x\\git\\proj", "s")).toBe("proj");
+    expect(folderName("/Users/x/git/proj", "s")).toBe("proj");
+    expect(looksLikeAgent("C:\\Users\\x\\.claude")).toBe(true);
+    expect(looksLikeAgent("C:\\Users\\x\\git\\proj")).toBe(false);
   });
 });
 
@@ -184,6 +192,16 @@ describe("overlayStatuses", () => {
     const previous = linkedRow({ rev: "r1" });
     expect(overlayStatuses([previous], [linkedRow({ rev: "r2" })])[0]?.rev).toBe("r2");
     expect(overlayStatuses([previous], [linkedRow({ rev: null })])[0]?.rev).toBe("r1");
+  });
+
+  it("carries a cycle's notices, keeps them on a rev-less payload, drops them when absent", () => {
+    const notices = ["a:b.md: cannot exist on this computer (has a colon)"];
+    const noticed = overlayStatuses([linkedRow()], [linkedRow({ rev: "r1", notices })])[0];
+    expect(noticed?.notices).toEqual(notices);
+    expect(overlayStatuses([noticed!], [linkedRow({ rev: null })])[0]?.notices).toEqual(notices);
+    expect(overlayStatuses([noticed!], [linkedRow({ rev: "r2" })])[0]).not.toHaveProperty(
+      "notices",
+    );
   });
 
   it("keeps a row's identity when the payload changes nothing in it", () => {

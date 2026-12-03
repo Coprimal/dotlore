@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -337,7 +338,7 @@ fn pass_key<'a>(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Stamp {
     dev: u64,
-    ino: u64,
+    ino: u128,
     len: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
@@ -349,14 +350,37 @@ struct Stamp {
 const RACY_SECS: i64 = 2;
 
 impl Stamp {
-    fn of(md: &fs::Metadata) -> Self {
-        Stamp {
+    /// The stamp of the file at `path`, whose `lstat` is `md`.
+    #[cfg(unix)]
+    fn of(_path: &Path, md: &fs::Metadata) -> Option<Self> {
+        Some(Stamp {
             dev: md.dev(),
-            ino: md.ino(),
+            ino: u128::from(md.ino()),
             len: md.len(),
             mtime: (md.mtime(), md.mtime_nsec()),
             ctime: (md.ctime(), md.ctime_nsec()),
-        }
+        })
+    }
+
+    /// Windows: read from the file's own handle (the `ChangeTime` stands in
+    /// for `ctime`). `None` where it gives no key (a reparse point, FAT):
+    /// the bytes are then compared every time and no verdict is kept.
+    #[cfg(windows)]
+    fn of(path: &Path, _md: &fs::Metadata) -> Option<Self> {
+        let s = crate::nofollow::path_stat(path).ok()?;
+        let split = |ns: i128| {
+            (
+                ns.div_euclid(1_000_000_000) as i64,
+                ns.rem_euclid(1_000_000_000) as i64,
+            )
+        };
+        Some(Stamp {
+            dev: s.volume,
+            ino: s.id,
+            len: s.size,
+            mtime: split(s.mtime_ns),
+            ctime: split(s.ctime_ns),
+        })
     }
 
     fn settled(&self, now: i64) -> bool {
@@ -415,8 +439,8 @@ fn status(
     let (Some(live_md), Ok(trash_md)) = (live_md, fs::symlink_metadata(trash)) else {
         return TrashStatus::Unknown;
     };
-    let (a, b) = (Stamp::of(&live_md), Stamp::of(&trash_md));
-    if let Some(&(old_a, old_b, verdict)) = memo.old.get(trash) {
+    let stamps = Stamp::of(&live, &live_md).zip(Stamp::of(trash, &trash_md));
+    if let (Some((a, b)), Some(&(old_a, old_b, verdict))) = (stamps, memo.old.get(trash)) {
         if (old_a, old_b) == (a, b) {
             memo.kept.insert(trash.to_path_buf(), (a, b, verdict));
             return verdict;
@@ -427,7 +451,7 @@ fn status(
         (Ok(_), Ok(_)) => TrashStatus::Differs,
         _ => return TrashStatus::Unknown,
     };
-    if a.settled(memo.now) && b.settled(memo.now) {
+    if let Some((a, b)) = stamps.filter(|(a, b)| a.settled(memo.now) && b.settled(memo.now)) {
         memo.kept.insert(trash.to_path_buf(), (a, b, verdict));
     }
     verdict
@@ -604,6 +628,7 @@ fn remove(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
@@ -638,6 +663,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn item_paths_reject_escapes_and_symlinks() {
         let td = TempDir::new().unwrap();
@@ -748,7 +774,7 @@ mod tests {
         ] {
             put(&trash.join(pass).join("x.md"), b"x");
         }
-        let pass = trash.join("a/2026-10-13/142501");
+        let pass = trash.join("a").join("2026-10-13").join("142501");
         put(&pass.join("z.md"), b"zz");
         put(&pass.join("docs/b.md"), b"bbb");
         put(&pass.join("docs/a.md"), b"aaaa");
@@ -785,6 +811,7 @@ mod tests {
         assert_eq!(bytes, [4, 3, 1, 2]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn listing_ignores_unknown_folders_and_never_follows_symlinks() {
         let td = TempDir::new().unwrap();
@@ -823,6 +850,7 @@ mod tests {
         assert!(list(&home2, &[], 100).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn status_compares_against_the_live_file() {
         let td = TempDir::new().unwrap();
@@ -916,7 +944,11 @@ mod tests {
         assert_eq!(got, Same);
         assert!(kept.contains_key(&pass.join("same.md")));
 
-        // Rewritten in place, same size and inode, mtime put back.
+        // Rewritten in place, same size and inode, mtime put back. Windows:
+        // a clock tick later (~16 ms), as every real rewrite past the racy
+        // window is; within one tick the change time cannot move.
+        #[cfg(windows)]
+        std::thread::sleep(Duration::from_millis(50));
         fs::write(live.join("same.md"), b"diff").unwrap();
         set_mtime(&live.join("same.md"), mtime);
         assert_eq!(check(&kept, "same.md").0, Differs);
@@ -967,6 +999,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn files_under_lists_plain_files_of_a_pass_folder_or_file() {
         let td = TempDir::new().unwrap();
@@ -1028,6 +1061,7 @@ mod tests {
         assert!(trash.is_dir());
     }
 
+    #[cfg(unix)]
     #[test]
     fn delete_refuses_paths_outside_the_trash() {
         let td = TempDir::new().unwrap();
@@ -1049,6 +1083,7 @@ mod tests {
         assert!(pass.join("a.md").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn empty_removes_everything_under_trash_and_nothing_else() {
         let td = TempDir::new().unwrap();
@@ -1074,6 +1109,7 @@ mod tests {
         assert!(outside.join("secret.md").is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn empty_refuses_a_symlinked_trash() {
         let td = TempDir::new().unwrap();
@@ -1216,6 +1252,7 @@ mod tests {
         assert!(trash.is_dir());
     }
 
+    #[cfg(unix)]
     #[test]
     fn prune_to_cap_ignores_foreign_names_and_symlinks() {
         let td = TempDir::new().unwrap();
@@ -1252,6 +1289,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn prune_to_cap_refuses_a_symlinked_trash() {
         let td = TempDir::new().unwrap();

@@ -1,7 +1,7 @@
 //! Running the system `git` binary with a hermetic environment.
 
 use anyhow::{bail, Context, Result};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -40,6 +40,44 @@ impl Git {
         out.with_context(|| format!("failed to spawn git {args:?}"))
     }
 
+    /// [`Git::run`] with `input` on git's stdin, for plumbing that reads
+    /// names there exactly (`update-index -z --index-info`, `mktree -z`):
+    /// Git for Windows turns a `\` into `/` in a path argument and in a
+    /// `--stdin` path list (verified against git 2.56.1), never in those
+    /// records. The same environment and binary fallback as `run`.
+    pub fn run_input(&self, args: &[&str], input: &[u8]) -> Result<Output> {
+        let program = binary();
+        let out = match self.spawn_input(program, args, input) {
+            Err(e) if e.kind() == ErrorKind::NotFound && program != Path::new("git") => {
+                self.spawn_input(Path::new("git"), args, input)
+            }
+            r => r,
+        };
+        out.with_context(|| format!("failed to spawn git {args:?}"))
+    }
+
+    fn spawn_input(&self, program: &Path, args: &[&str], input: &[u8]) -> std::io::Result<Output> {
+        let mut child = self
+            .command(program, args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let input = input.to_vec();
+        // A writer thread: git may fill its stdout pipe before it has read
+        // all of stdin.
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let out = child.wait_with_output()?;
+        match writer.join() {
+            Ok(Ok(())) => Ok(out),
+            // git stopped reading early; its exit status says why.
+            Ok(Err(e)) if e.kind() == ErrorKind::BrokenPipe => Ok(out),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::other("stdin writer panicked")),
+        }
+    }
+
     /// The child git process, with an allowlisted environment.
     ///
     /// `env_clear` rather than a list of `env_remove`s: git has dozens of
@@ -73,6 +111,8 @@ impl Git {
         if let Some(p) = std::env::var_os("PATH") {
             c.env("PATH", p);
         }
+        #[cfg(windows)]
+        no_window(&mut c);
         c
     }
 
@@ -179,17 +219,20 @@ fn resolved() -> Option<&'static Path> {
 }
 
 /// `<git --exec-path>/git`, the real binary for Xcode, the Command Line Tools
-/// and Homebrew alike. Asked under the same cleared environment as every other
-/// call, so a `GIT_EXEC_PATH` in ours cannot redirect it.
+/// and Homebrew alike (`git.exe` there for Git for Windows, behind its `cmd`
+/// wrapper). Asked under the same cleared environment as every other call, so
+/// a `GIT_EXEC_PATH` in ours cannot redirect it.
 fn resolve_binary() -> Option<PathBuf> {
     let mut c = Command::new("git");
     c.arg("--exec-path").env_clear();
     if let Some(p) = std::env::var_os("PATH") {
         c.env("PATH", p);
     }
+    #[cfg(windows)]
+    no_window(&mut c);
     let out = c.output().ok().filter(|o| o.status.success())?;
     let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let bin = dir.join("git");
+    let bin = dir.join(format!("git{}", std::env::consts::EXE_SUFFIX));
     (dir.is_absolute() && bin.is_file()).then_some(bin)
 }
 
@@ -203,17 +246,29 @@ pub fn which_git() -> Option<PathBuf> {
     if resolved().is_some_and(Path::is_file) {
         return Some(PathBuf::from("git"));
     }
-    Command::new("git")
-        .arg("--version")
-        .output()
+    let mut c = Command::new("git");
+    c.arg("--version");
+    #[cfg(windows)]
+    no_window(&mut c);
+    c.output()
         .ok()
         .filter(|o| o.status.success())
         .map(|_| PathBuf::from("git"))
 }
 
+/// A GUI app has no console: without `CREATE_NO_WINDOW` every git child
+/// would flash a console window of its own.
+#[cfg(windows)]
+pub(crate) fn no_window(c: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    c.creation_flags(CREATE_NO_WINDOW);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
@@ -298,7 +353,13 @@ mod tests {
         std::fs::create_dir_all(&hooks)?;
         let marker = dir.path().join("ran");
         let hook = hooks.join("pre-commit");
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display()))?;
+        #[cfg(unix)]
+        let target = marker.display().to_string();
+        // Git for Windows' sh reads `\` as an escape: forward slashes, quoted.
+        #[cfg(windows)]
+        let target = format!("'{}'", marker.display().to_string().replace('\\', "/"));
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {target}\n"))?;
+        #[cfg(unix)]
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
 
         std::env::set_var("GIT_TEMPLATE_DIR", dir.path().join("template"));

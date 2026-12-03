@@ -60,7 +60,7 @@ SHA256="${DIGEST#sha256:}"
 [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] \
   || { echo "error: release v$VERSION has no $ASSET_NAME asset with a sha256 digest (got '${DIGEST:-}')" >&2; exit 1; }
 
-# Tauri app, universal DMG, macOS 13+ (tauri.conf.json); it updates itself with the Tauri
+# Tauri app, universal DMG, macOS 13+ (tauri.macos.conf.json); it updates itself with the Tauri
 # updater. Its login item is a LaunchAgent (label dev.dinhanhthi.dotlore), hence uninstall
 # launchctl + quit.
 # auto_updates: the app updates itself. zap lists only what the release app writes.

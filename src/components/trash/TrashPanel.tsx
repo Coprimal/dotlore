@@ -41,6 +41,7 @@ import {
   restoreTrash,
   trashMaxMb,
 } from "@/lib/ipc";
+import { fileManagerName, thisComputer } from "@/lib/os";
 import { composeLivePath } from "@/lib/path";
 import { useRoots } from "@/lib/roots";
 import {
@@ -67,9 +68,9 @@ import { TrashConfirmAlert } from "./TrashConfirmAlert";
 import { TrashRestoreDialog } from "./TrashRestoreDialog";
 import { TrashTree, type TrashSelection } from "./TrashTree";
 
-const NOTICE = "Everything here is on this Mac only and never synced.";
+const NOTICE = `Everything here is on ${thisComputer()} only and never synced.`;
 const REMOVED_NOTE =
-  "This project was removed from Dotlore, so its files cannot be restored here. Reveal them in Finder to copy them by hand.";
+  `This project was removed from Dotlore, so its files cannot be restored here. Reveal them in ${fileManagerName()} to copy them by hand.`;
 
 type Located = { project: TrashProject; pass: TrashPass };
 
@@ -130,20 +131,20 @@ export function confirmCopy(confirm: Confirm | null, projects: TrashProject[] | 
     const all = totals.passes === 1 ? "" : "all ";
     return {
       title: "Empty the trash?",
-      description: `Deletes ${all}${countsText(totals)} from the trash on this Mac. This cannot be undone.`,
+      description: `Deletes ${all}${countsText(totals)} from the trash on ${thisComputer()}. This cannot be undone.`,
       actionLabel: "Empty trash",
     };
   }
   if (confirm?.kind === "older") {
     return {
       title: "Delete older copies?",
-      description: `Deletes ${countsText(confirm.counts)} ${confirm.label.toLowerCase()} from the trash on this Mac. This cannot be undone.`,
+      description: `Deletes ${countsText(confirm.counts)} ${confirm.label.toLowerCase()} from the trash on ${thisComputer()}. This cannot be undone.`,
       actionLabel: "Delete",
     };
   }
   return {
     title: "Delete from trash?",
-    description: "The selected files are deleted from the trash on this Mac. This cannot be undone.",
+    description: `The selected files are deleted from the trash on ${thisComputer()}. This cannot be undone.`,
     actionLabel: "Delete",
   };
 }
@@ -184,7 +185,7 @@ export function restoreNotice(result: Extract<RestoreResult, { kind: "done" }>):
   if (result.kept_local.length > 0) {
     const them = result.kept_local.length === 1 ? "it" : "them";
     parts.push(
-      `Kept ${firstThree(result.kept_local)} on this Mac only; track ${them} in the project to sync ${them}.`,
+      `Kept ${firstThree(result.kept_local)} on ${thisComputer()} only; track ${them} in the project to sync ${them}.`,
     );
   }
   if (result.track_error !== null) {

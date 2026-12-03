@@ -1,3 +1,5 @@
+import { isWindows } from "@/lib/os";
+
 export function errorMessage(error: unknown, fallback: string): string {
   if (typeof error === "string" && error.length > 0) return error;
   if (error instanceof Error && error.message.length > 0) return error.message;
@@ -29,7 +31,9 @@ export type FriendlyError = { title: string; detail: string };
 const KNOWN: Array<[RegExp, string]> = [
   [
     /failed to spawn git.*no such file or directory|git not found/i,
-    "git not found. Install the Xcode Command Line Tools (xcode-select --install).",
+    isWindows
+      ? "git not found. Install Git for Windows from git-scm.com."
+      : "git not found. Install the Xcode Command Line Tools (xcode-select --install).",
   ],
   [
     /provider folder .* is missing|no provider folder is configured|no cloud folder set|pick a provider folder first/i,

@@ -80,6 +80,7 @@ import {
 } from "@/lib/tree";
 import type { ConflictView, EntryView, RootRow, Sensitivity, TrackedFile } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { thisComputer } from "@/lib/os";
 
 const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const EMPTY_CONFLICTS = new Set<string>();
@@ -871,8 +872,7 @@ export function FileTree() {
         ) : null}
         {!root.linked ? (
           <p className="px-2 py-1.5 text-sm text-muted-foreground">
-            This folder is in your cloud but not linked on this Mac. Use the
-            link button on its sidebar row to pick a local folder.
+            {`This folder is in your cloud but not linked on ${thisComputer()}. Use the link button on its sidebar row to pick a local folder.`}
           </p>
         ) : null}
         {loadError !== null ? (

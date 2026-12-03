@@ -11,6 +11,7 @@ import {
   CircleAlert,
   Eye,
   EyeOff,
+  Info,
   KeyRound,
   LayoutGrid,
   Plus,
@@ -49,7 +50,7 @@ import {
 import { pickLocalPath } from "@/lib/pick";
 import { compareRoots } from "@/lib/order";
 import { visibleSyncError } from "@/lib/errors";
-import { conflictCount, conflictTotal, errorTotal, useRoots } from "@/lib/roots";
+import { conflictCount, conflictTotal, errorTotal, noticeTotal, useRoots } from "@/lib/roots";
 import { matchesRootQuery, useSidebarQuery } from "@/lib/sidebar-query";
 import { defaultSlug } from "@/lib/slug";
 import type { ConflictView, RootRow } from "@/lib/types";
@@ -297,12 +298,15 @@ export function Sidebar() {
     trackedBySlug,
     providerDir,
     error,
+    appNotices,
   } = useRoots();
   const { query, setQuery } = useSidebarQuery();
   const conflicts = conflictTotal(roots);
   // The global sync error is one more item in the Errors view.
   const errors =
     errorTotal(roots, commandErrors) + (visibleSyncError(providerDir, error) === null ? 0 : 1);
+  // Non-blocking: they only open the Errors view, never add to its count.
+  const notices = noticeTotal(roots, appNotices);
   const held = roots.reduce((n, row) => n + (row.linked ? (row.held ?? 0) : 0), 0);
   const [refreshingAgents, setRefreshingAgents] = useState(false);
   const refreshing = refreshingAgents || loadingRoots;
@@ -609,16 +613,21 @@ export function Sidebar() {
           }
           onClick={showStarred}
         />
-        {(errors > 0 || conflicts > 0) && (
+        {(errors > 0 || notices > 0 || conflicts > 0) && (
         <div data-tour="attention" className="flex flex-col gap-0.5">
-        {errors > 0 && (
+        {(errors > 0 || notices > 0) && (
           <SidebarItem
-            label="Errors"
+            label={errors > 0 ? "Errors" : "Notices"}
             {...rowProps("view:errors")}
             selected={view === "errors"}
             count={errors}
             leading={
-              <CircleAlert aria-hidden className="size-4 shrink-0 text-status-error" />
+              errors > 0 ? (
+                <CircleAlert aria-hidden className="size-4 shrink-0 text-status-error" />
+              ) : (
+                // Notices only: nothing stopped, so no error look.
+                <Info aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+              )
             }
             onClick={showErrors}
           />

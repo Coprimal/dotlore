@@ -11,6 +11,83 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
+# --- Windows route ----------------------------------------------------------
+# DOTLORE_TARGET=<x86_64|aarch64>-pc-windows-msvc cross-builds the NSIS
+# setup.exe on this Mac with cargo-xwin instead of the macOS bundle below.
+# Unset or empty keeps the macOS route. Checked before anything runs, so a
+# typo builds nothing rather than silently falling back to a macOS bundle.
+#
+# The updater key (TAURI_SIGNING_PRIVATE_KEY / _PASSWORD) comes from the
+# caller's environment, as on macOS: this script never reads or prints it.
+if [ -n "${DOTLORE_TARGET:-}" ]; then
+	case "$DOTLORE_TARGET" in
+	x86_64-pc-windows-msvc | aarch64-pc-windows-msvc) ;;
+	*)
+		echo "error: DOTLORE_TARGET must be x86_64-pc-windows-msvc or aarch64-pc-windows-msvc, not '$DOTLORE_TARGET'" >&2
+		exit 1
+		;;
+	esac
+
+	# cargo-xwin environment, the same as scripts/windows-tests.sh. ring builds
+	# with plain clang on aarch64-pc-windows-msvc and chokes on cargo-xwin's
+	# clang-cl "/imsvc" flags, which scripts/xwin-shims/clang rewrites; the shim
+	# runs the real clang from DOTLORE_LLVM_BIN. LNK4099 (no PDBs for the CRT) is
+	# the only linker warning suppressed.
+	DOTLORE_LLVM_BIN="$(brew --prefix llvm)/bin"
+	export DOTLORE_LLVM_BIN
+	export PATH="$root/scripts/xwin-shims:$DOTLORE_LLVM_BIN:$PATH"
+	export XWIN_CACHE_DIR=/Volumes/Thi2TB/cargo-target/xwin-cache
+	export XWIN_ACCEPT_LICENSE=1
+	export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS="-C link-arg=/IGNORE:4099"
+	export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C link-arg=/IGNORE:4099"
+
+	# Called directly, not through scripts/tauri.sh: that forwards `build` back
+	# here. beforeBuildCommand still builds the UI.
+	tauri="$root/node_modules/.bin/tauri"
+	if [ ! -x "$tauri" ]; then
+		echo "error: no Tauri CLI at $tauri — run pnpm install at the repo root" >&2
+		exit 1
+	fi
+
+	# Same target-dir lookup as the macOS route below.
+	unset CARGO_TARGET_DIR
+	target_dir="$(cargo metadata --no-deps --format-version 1 --manifest-path "$root/src-tauri/Cargo.toml" |
+		python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+	# Not `-d`: a never-built checkout has no target directory yet.
+	case "$target_dir" in /?*) ;; *)
+		echo "error: cargo metadata gave no usable target directory: '${target_dir}'" >&2
+		exit 1
+		;;
+	esac
+
+	# The bundler never clears this folder. A setup.exe and .sig left by an
+	# earlier run would pass the checks below even if this build signed nothing,
+	# and after a version bump the old setup.exe would sit next to the new one.
+	nsis_dir="$target_dir/$DOTLORE_TARGET/release/bundle/nsis"
+	rm -rf "$nsis_dir"
+
+	(
+		cd "$root/src-tauri"
+		"$tauri" build --runner cargo-xwin --target "$DOTLORE_TARGET" --bundles nsis
+	)
+
+	# Without nullglob an unmatched pattern stays literal, so "one entry that is
+	# a file" is the exactly-one check.
+	setups=("$nsis_dir"/*-setup.exe)
+	if [ "${#setups[@]}" -ne 1 ] || [ ! -f "${setups[0]}" ]; then
+		echo "error: expected exactly one *-setup.exe in $nsis_dir, found: ${setups[*]}" >&2
+		exit 1
+	fi
+	setup="${setups[0]}"
+	if [ ! -s "$setup.sig" ]; then
+		echo "error: no updater signature $setup.sig — is TAURI_SIGNING_PRIVATE_KEY exported?" >&2
+		exit 1
+	fi
+	echo "built $setup"
+	echo "built $setup.sig"
+	exit 0
+fi
+
 want=(aarch64-apple-darwin x86_64-apple-darwin)
 
 # --- targets ----------------------------------------------------------------
@@ -68,7 +145,7 @@ if [ "$n" -eq "${#want[@]}" ]; then
 	tauri_args+=(--target universal-apple-darwin)
 fi
 
-# tauri.conf.json pins bundle.macOS.signingIdentity to "-" so a local build
+# tauri.macos.conf.json pins bundle.macOS.signingIdentity to "-" so a local build
 # produces an ad-hoc-signed, runnable bundle without a Developer ID. A real
 # release overrides it here rather than relying on whether the
 # APPLE_SIGNING_IDENTITY environment variable outranks the config value: that
@@ -130,11 +207,11 @@ fi
 # Info.plist names CFBundleIconName, so on macOS 26 the Dock draws the icon out
 # of Contents/Resources/Assets.car and falls back to icon.icns — inside the
 # system's grey backdrop — when it is missing. The file gets there through
-# bundle.resources in tauri.conf.json, a copy that fails silently if the key is
+# bundle.resources in tauri.macos.conf.json, a copy that fails silently if the key is
 # ever renamed or the source deleted. Asserted here because the result is a
 # green release whose icon only looks wrong once it is on a user's Dock.
 if [ ! -s "$app_release/Contents/Resources/Assets.car" ]; then
-	echo "error: no Contents/Resources/Assets.car in the bundle — check bundle.resources in src-tauri/tauri.conf.json and that src-tauri/icons/Assets.car exists (scripts/icon.sh rebuilds it)" >&2
+	echo "error: no Contents/Resources/Assets.car in the bundle — check bundle.resources in src-tauri/tauri.macos.conf.json and that src-tauri/icons/Assets.car exists (scripts/icon.sh rebuilds it)" >&2
 	exit 1
 fi
 

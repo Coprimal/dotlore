@@ -1,3 +1,4 @@
+import { computer } from "./os";
 import type {
   ConflictView,
   EncryptionStatus,
@@ -74,7 +75,7 @@ const DEMO_TEXTS: Record<string, string> = {
   ".env.local": "API_KEY=demo-only-not-a-real-key\n",
   "docs/notes.md": "# Notes\n\nA change waiting for the next sync.\n",
   "CLAUDE.conflict-1a2b3c4d-9f8e7d6.md":
-    "# demo-app\n\nNotes for the coding agent, as the other Mac wrote them.\n",
+    `# demo-app\n\nNotes for the coding agent, as the other ${computer()} wrote them.\n`,
 };
 
 const TOO_LARGE_BYTES = 80 * 1024 * 1024;

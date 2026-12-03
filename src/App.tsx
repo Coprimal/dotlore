@@ -417,9 +417,15 @@ export function App() {
       if (inTour() || seq !== tourSeqRef.current) return current;
       // `listRoots` rows carry no rev: keep the last one seen per slug.
       const revs = new Map(current.roots.map((row) => [row.slug, row.rev]));
-      const withRevs = discovered.map((row) =>
-        row.linked ? { ...row, rev: row.rev ?? revs.get(row.slug) } : row,
+      // Nor notices: keep the last ones too, until a cycle reports again.
+      const notices = new Map(
+        current.roots.flatMap((row) => (row.notices ? [[row.slug, row.notices] as const] : [])),
       );
+      const withRevs = discovered.map((row) => {
+        if (!row.linked) return row;
+        const kept = notices.get(row.slug);
+        return { ...row, rev: row.rev ?? revs.get(row.slug), ...(kept ? { notices: kept } : {}) };
+      });
       const selected = discovered.find(
         (row) => row.slug === current.selectedSlug,
       );
@@ -497,6 +503,7 @@ export function App() {
         ...current,
         error: payload.error ?? discoveryErrorRef.current,
         roots: overlayStatuses(current.roots, payload.roots),
+        appNotices: payload.notices ?? [],
       }));
     });
 

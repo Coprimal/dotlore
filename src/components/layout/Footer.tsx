@@ -12,6 +12,7 @@ import {
 import { uniqueConflictRels } from "@/lib/conflicts";
 import { visibleSyncError } from "@/lib/errors";
 import { cloudUpload, conflicts as fetchConflicts, syncNow } from "@/lib/ipc";
+import { thisComputer } from "@/lib/os";
 import { useRoots, useSyncing, useTaskLabel, type SeedingRoot } from "@/lib/roots";
 import {
   requestUnlockDialog,
@@ -470,7 +471,7 @@ export function Footer() {
               <span
                 role="img"
                 className="inline-flex shrink-0"
-                aria-label="Encryption is on — unlocked on this Mac"
+                aria-label={`Encryption is on — unlocked on ${thisComputer()}`}
               />
             }
           >
@@ -478,7 +479,7 @@ export function Footer() {
           </TooltipTrigger>
           <TooltipContent>
             Encryption is on: sensitive files are encrypted before they go into
-            the cloud folder. Unlocked on this Mac.
+            the cloud folder. Unlocked on {thisComputer()}.
           </TooltipContent>
         </Tooltip>
       ) : null}

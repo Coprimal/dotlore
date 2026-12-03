@@ -12,8 +12,9 @@ use tauri::menu::{Menu, MenuBuilder, MenuEvent, MenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{App, AppHandle, Emitter, Listener, Manager};
 
+#[cfg(target_os = "macos")]
 use crate::about;
-use crate::cloud::is_bidi_control;
+use crate::cloud::bounded_line;
 use crate::daemon::Cmd;
 use crate::git;
 
@@ -433,7 +434,10 @@ fn on_menu(app: &AppHandle, event: MenuEvent, slug: &ConflictSlug) {
         }
         ID_UPDATE => updater::prompt_available(app),
         ID_CHECK_UPDATES => updater::check_now(app),
+        #[cfg(target_os = "macos")]
         ID_ABOUT => about::show(app),
+        #[cfg(windows)]
+        ID_ABOUT => show_about(app),
         ID_SETTINGS => {
             if app.get_webview_window(WINDOW).is_none() {
                 app.state::<AppState>()
@@ -467,6 +471,19 @@ fn on_menu(app: &AppHandle, event: MenuEvent, slug: &ConflictSlug) {
         }
         _ => {}
     }
+}
+
+/// `about.rs` is AppKit's About panel. Elsewhere: a plain message with the
+/// name and version, through the dialog plugin's non-blocking form.
+#[cfg(windows)]
+fn show_about(app: &AppHandle) {
+    use tauri_plugin_dialog::DialogExt;
+
+    let info = app.package_info();
+    app.dialog()
+        .message(format!("{} {}", info.name, info.version))
+        .title(format!("About {}", info.name))
+        .show(|_| {});
 }
 
 /// Show the window on `view`. A window built here has no listener yet, so its
@@ -525,6 +542,11 @@ fn disabled(
     MenuItem::with_id(app, id, text, false, None::<&str>)
 }
 
+#[cfg(target_os = "macos")]
+const GIT_MISSING: &str = "git not found — run: xcode-select --install";
+#[cfg(not(target_os = "macos"))]
+const GIT_MISSING: &str = "git not found — install Git for Windows from git-scm.com, then retry";
+
 /// Menu rows: `Some(label)` or `None` for a separator. Warnings first, then
 /// the enabled rows that explain the dot ("Sync stopped in N projects…", "N
 /// conflicts…", "N changes waiting for unlock…"), then the actions
@@ -535,9 +557,7 @@ fn disabled(
 pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
     let mut items = Vec::new();
     if view.git_missing {
-        items.push(Some(
-            "git not found — run: xcode-select --install".to_string(),
-        ));
+        items.push(Some(GIT_MISSING.to_string()));
     }
     if view.no_provider {
         items.push(Some("No cloud folder set".to_string()));
@@ -587,16 +607,7 @@ pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
 /// format characters, homoglyphs and right-to-left script all survive, and a
 /// bounded one-line label is the point rather than a canonical one.
 pub fn one_line(s: &str) -> String {
-    let printable: String = s
-        .chars()
-        .filter(|c| (!c.is_control() || c.is_whitespace()) && !is_bidi_control(*c))
-        .collect();
-    let flat = printable.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= LABEL_MAX {
-        return flat;
-    }
-    let head: String = flat.chars().take(LABEL_MAX).collect();
-    format!("{head}…")
+    bounded_line(s, LABEL_MAX)
 }
 
 #[cfg(test)]
@@ -642,7 +653,7 @@ mod tests {
         assert_eq!(
             menu_labels(&s),
             vec![
-                Some("git not found — run: xcode-select --install".into()),
+                Some(GIT_MISSING.into()),
                 Some("No cloud folder set".into()),
                 Some("Error: cycle failed".into()),
                 None,
@@ -656,6 +667,13 @@ mod tests {
                 None,
                 Some("Quit Dotlore".into()),
             ]
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(GIT_MISSING, "git not found — run: xcode-select --install");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            GIT_MISSING,
+            "git not found — install Git for Windows from git-scm.com, then retry"
         );
     }
 

@@ -8,19 +8,30 @@ pub mod daemon;
 pub mod engine;
 pub mod git;
 pub mod mirror;
+pub mod portable;
 pub mod project;
 pub mod repo;
 pub mod settings;
 pub mod trash;
 
+#[cfg(target_os = "macos")]
 mod about;
+#[cfg(target_os = "macos")]
 mod alert;
 mod commands;
+#[cfg(target_os = "macos")]
 mod login_item;
+#[cfg(windows)]
+mod login_win;
+mod nofollow;
+#[cfg(target_os = "macos")]
 mod session_mac;
+#[cfg(windows)]
+mod session_win;
 mod state;
 mod tray;
 mod updater;
+#[cfg(target_os = "macos")]
 mod upload_mac;
 
 use std::fs::{File, TryLockError};
@@ -42,28 +53,59 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
     }
     // Held, not dropped: the binding keeps the file — and the lock — alive for
     // as long as the process, and `App::run` never returns.
+    #[cfg(not(windows))]
     let _instance = single_instance(&home);
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // First, so a second copy hands over to this one's window and exits
+    // before anything else starts; the `app.lock` check follows in `setup`.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        // Posted, not run here: the callback runs inside the other copy's
+        // `SendMessageW`, and `show_window` may build a whole webview. From
+        // another thread, since `run_on_main_thread` runs a task inline
+        // when it is already on the main thread.
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            let task = handle.clone();
+            let _ = handle.run_on_main_thread(move || second_launch(&task));
+        });
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            #[cfg(windows)]
+            if let Some(file) = single_instance(&home) {
+                let _ = INSTANCE_LOCK.set(file);
+            }
+
             // Regular (the Tauri default) shows the Dock icon while the window
             // is open; closing it drops to Accessory, leaving only the
             // menu-bar item, and `show_window` brings the icon back.
+            #[cfg(target_os = "macos")]
             let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
 
             if let Some(window) = app.get_webview_window(WINDOW) {
                 watch_window(app.handle(), &window);
             }
 
+            #[cfg(target_os = "macos")]
             if let Err(e) = login_item::upgrade(&home_dir) {
+                eprintln!("dotlore: {e:#}");
+            }
+            #[cfg(windows)]
+            if let Err(e) = login_win::upgrade(&home_dir) {
                 eprintln!("dotlore: {e:#}");
             }
             app.manage(AppState::new(home, home_dir));
             app.state::<AppState>().start_runtime(app.handle());
+            #[cfg(target_os = "macos")]
             session_mac::install(app);
+            #[cfg(windows)]
+            session_win::install(app);
+            #[cfg(target_os = "macos")]
             about::install(app)?;
             // The tray listens for `dotlore://update` before the first check runs.
             tray::build(app)?;
@@ -160,20 +202,27 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
         ])
         .build(tauri::generate_context!())
         .expect("error while running Dotlore")
-        .run(|app, event| match event {
-            RunEvent::Reopen { .. } => show_window(app),
-            // Closing the window destroys it, webview and all, so a hidden
-            // window does not keep WebKit's content process alive. The app
-            // itself lives on in the menu bar; only Quit (`exit(0)`) ends it.
-            RunEvent::ExitRequested {
-                code: None, api, ..
-            } => api.prevent_exit(),
-            _ => {}
+        .run(|app, event| {
+            // Only the macOS arm below needs the handle.
+            #[cfg(not(target_os = "macos"))]
+            let _ = app;
+            match event {
+                #[cfg(target_os = "macos")]
+                RunEvent::Reopen { .. } => show_window(app),
+                // Closing the window destroys it, webview and all, so a hidden
+                // window does not keep WebKit's content process alive. The app
+                // itself lives on in the menu bar; only Quit (`exit(0)`) ends it.
+                RunEvent::ExitRequested {
+                    code: None, api, ..
+                } => api.prevent_exit(),
+                _ => {}
+            }
         });
 }
 
 /// Show the window, building it again from the config if it was closed.
 pub(crate) fn show_window(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
     let window = match app.get_webview_window(WINDOW) {
         Some(window) => window,
@@ -187,6 +236,16 @@ pub(crate) fn show_window(app: &AppHandle) {
     };
     let _ = window.show();
     let _ = window.set_focus();
+}
+
+/// Another launch of the app: bring the running copy's window back, out of
+/// the taskbar if it was minimized.
+#[cfg(windows)]
+fn second_launch(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.unminimize();
+    }
+    show_window(app);
 }
 
 fn build_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
@@ -211,6 +270,7 @@ fn watch_window(app: &AppHandle, window: &WebviewWindow) {
         if let WindowEvent::Destroyed = event {
             // A resolver open in the old page never got to close its snapshot.
             handle.state::<AppState>().close_all_snapshots();
+            #[cfg(target_os = "macos")]
             let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
         }
     });
@@ -224,6 +284,11 @@ fn load(home: &Path) -> Result<Config> {
     let _guard = config::lock(home)?;
     Config::load(home)
 }
+
+/// The `app.lock` file [`single_instance`] holds on Windows, kept — and the
+/// lock with it — for the life of the process.
+#[cfg(windows)]
+static INSTANCE_LOCK: std::sync::OnceLock<File> = std::sync::OnceLock::new();
 
 /// One menu-bar app per home — or this copy leaves quietly.
 ///
@@ -258,7 +323,11 @@ fn single_instance(home: &Path) -> Option<File> {
     match file.try_lock() {
         Ok(()) => Some(file),
         Err(TryLockError::WouldBlock) => {
-            eprintln!("dotlore: already running — use the menu bar item");
+            #[cfg(target_os = "macos")]
+            const ALREADY_RUNNING: &str = "dotlore: already running — use the menu bar item";
+            #[cfg(not(target_os = "macos"))]
+            const ALREADY_RUNNING: &str = "dotlore: already running — use the system tray item";
+            eprintln!("{ALREADY_RUNNING}");
             std::process::exit(0);
         }
         Err(TryLockError::Error(e)) => {

@@ -63,7 +63,20 @@ function render(
   error: string | null = null,
 ): string {
   clicks.clear();
-  const value: RootsContextValue = {
+  return renderToStaticMarkup(
+    <RootsContext.Provider value={renderValue(roots, commandErrors, error)}>
+      <ErrorsPanel />
+    </RootsContext.Provider>,
+  );
+}
+
+/** The fixture `render` passes. */
+function renderValue(
+  roots: RootRow[] = [],
+  commandErrors: ErrorLogEntry[] = [],
+  error: string | null = null,
+): RootsContextValue {
+  return {
     ...emptyRootsState,
     providerDir: "/cloud",
     roots,
@@ -91,11 +104,6 @@ function render(
     setBanner: () => {},
     addProject: async () => {},
   };
-  return renderToStaticMarkup(
-    <RootsContext.Provider value={value}>
-      <ErrorsPanel />
-    </RootsContext.Provider>,
-  );
 }
 
 const failures: ErrorLogEntry[] = [
@@ -209,5 +217,34 @@ describe("errors panel", () => {
     expect(clear).toHaveLength(1);
     clear?.[0]?.();
     expect(clearErrors).toHaveBeenCalledOnce();
+  });
+
+  it("lists a root's notices as they are, without marking the root as an error", () => {
+    const lines = [
+      "docs/a?.md: cannot exist on this computer (has a character Windows does not allow), changes from Mac B wait until it is renamed",
+      "changes from Mac C wait: git cannot merge them on this computer (boom)",
+    ];
+    const html = render([{ ...row("a", { kind: "Synced" }), notices: lines }]);
+    for (const line of lines) expect(html).toContain(line);
+    expect(html).toContain(">Notices<");
+    expect(html).not.toContain("Sync stopped");
+    expect(html).not.toContain("bg-status-error");
+    expect(html).not.toContain(">Projects<");
+    expect(html).not.toContain(">Retry sync<");
+    expect(html).not.toContain("No errors.");
+  });
+
+  it("lists an app-wide notice", () => {
+    const notice = "Dotlore may not be able to detect screen lock or sleep on this computer";
+    const html = renderToStaticMarkup(
+      <RootsContext.Provider
+        value={{ ...renderValue(), appNotices: [`${notice}, so it may not lock.`] }}
+      >
+        <ErrorsPanel />
+      </RootsContext.Provider>,
+    );
+    expect(html).toContain(notice);
+    expect(html).toContain(">Notices<");
+    expect(html).not.toContain("No errors.");
   });
 });

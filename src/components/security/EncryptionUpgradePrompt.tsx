@@ -22,6 +22,7 @@ import {
   listenSession,
   onboardingState,
 } from "@/lib/ipc";
+import { anotherComputer, computers, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel, useTrackConfirm } from "@/lib/roots";
 import { undecided, type EncryptionStatus } from "@/lib/types";
 
@@ -380,7 +381,7 @@ export function EncryptionUpgradePrompt({
 
   const choiceStatus = lastChoice.current;
   const infoStatus = lastInfo.current;
-  const device = infoStatus?.enabled_by ?? "another Mac";
+  const device = infoStatus?.enabled_by ?? anotherComputer();
 
   return (
     <>
@@ -390,8 +391,7 @@ export function EncryptionUpgradePrompt({
           <DialogHeader>
             <DialogTitle>Encrypt sensitive files?</DialogTitle>
             <DialogDescription>
-              Choose once for this cloud folder; your other Macs follow this
-              choice. You can change it later in Settings.
+              {`Choose once for this cloud folder; your other ${computers()} follow this choice. You can change it later in Settings.`}
             </DialogDescription>
           </DialogHeader>
           {choiceStatus !== null && (
@@ -414,8 +414,7 @@ export function EncryptionUpgradePrompt({
           <DialogHeader>
             <DialogTitle>Sensitive files are encrypted</DialogTitle>
             <DialogDescription>
-              Sensitive files in this cloud folder are now encrypted (turned on
-              by {device}). Enter the password to receive them on this Mac.
+              {`Sensitive files in this cloud folder are now encrypted (turned on by ${device}). Enter the password to receive them on ${thisComputer()}.`}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

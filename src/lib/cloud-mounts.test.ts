@@ -13,6 +13,8 @@ describe("mountLabel", () => {
     ["Box-Box", "Box"],
     ["ProtonDrive-x", "Proton Drive — x"],
     ["Nextcloud-x", "Nextcloud-x"],
+    // Google Drive for desktop on Windows mounts `G:\My Drive`.
+    ["My Drive", "Google Drive"],
   ])("labels %s as %s", (name, label) => {
     expect(mountLabel(name)).toBe(label);
   });
@@ -39,6 +41,13 @@ describe("serviceLabel", () => {
     [`${CS}/Nextcloud-x`, "Nextcloud-x"],
     ["/Users/me/MEGA", "MEGA"],
     ["/", "Other"],
+    ["C:\\Users\\me\\iCloudDrive\\sync", "iCloud"],
+    ["C:\\Users\\me\\OneDrive\\sync", "OneDrive"],
+    ["C:\\Users\\me\\OneDrive - Contoso\\sync", "OneDrive"],
+    ["C:\\Users\\me\\Dropbox", "Dropbox"],
+    ["G:\\My Drive\\sync", "Google Drive"],
+    ["D:\\MEGA", "MEGA"],
+    ["/Users/me/iCloudDrive", "iCloudDrive"],
   ])("labels %s as %s", (path, label) => {
     expect(serviceLabel(path)).toBe(label);
   });

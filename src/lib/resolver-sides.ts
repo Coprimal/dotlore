@@ -1,4 +1,5 @@
 import type { ResolutionDto } from "./types";
+import { thisComputer } from "@/lib/os";
 
 /** Label of the live file when it is not this machine's version: what every device now has. */
 export const SYNCED_LABEL = "synced version";
@@ -39,12 +40,12 @@ export function resolverSides(dto: ResolutionDto): ResolverSides {
   }));
   const index = dto.siblings.findIndex((s) => s.is_me);
   if (index < 0) {
-    return { mine: { ...live, label: "this Mac" }, cloud: siblings };
+    return { mine: { ...live, label: thisComputer() }, cloud: siblings };
   }
-  const mine = { ...siblings[index], label: "this Mac" };
+  const mine = { ...siblings[index], label: thisComputer() };
   // A second loss on the same path leaves another `is_me` sibling.
   const rest = siblings
-    .map((side, i) => (dto.siblings[i].is_me ? { ...side, label: "this Mac (other copy)" } : side))
+    .map((side, i) => (dto.siblings[i].is_me ? { ...side, label: `${thisComputer()} (other copy)` } : side))
     .filter((_, i) => i !== index);
   return { mine, cloud: [live, ...rest] };
 }

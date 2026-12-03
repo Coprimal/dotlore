@@ -23,6 +23,7 @@ import {
   type ErrorLogEntry,
 } from "@/lib/ipc";
 import { compareRoots } from "@/lib/order";
+import { anotherComputer, gitMissingRemedy, thisComputer } from "@/lib/os";
 import { hasError, useRoots, useSyncing } from "@/lib/roots";
 import type { RootRow } from "@/lib/types";
 
@@ -43,9 +44,9 @@ function errorRemedy(row: RootRow): string {
     case "RootMissing":
       return "The project folder was moved or deleted. Put it back at this path and retry. If it moved, unlink it, then link it again from its new location in the sidebar. Its synced files stay in the cloud either way.";
     case "GitMissing":
-      return "Dotlore needs the system git. Install the Xcode Command Line Tools (xcode-select --install), then retry.";
+      return gitMissingRemedy();
     default:
-      return "Do what the message asks, then retry. If this Mac's copy is out of date or damaged, for example after another Mac wiped the cloud data, Recover rebuilds it from the cloud.";
+      return `Do what the message asks, then retry. If ${thisComputer()}'s copy is out of date or damaged, for example after ${anotherComputer()} wiped the cloud data, Recover rebuilds it from the cloud.`;
   }
 }
 
@@ -162,7 +163,7 @@ function ErrorItem({ row }: { row: RootRow }) {
                 Unlink
               </TooltipTrigger>
               <TooltipContent>
-                Stop syncing on this Mac. The project stays on Dotlore, ready to link to a folder.
+                {`Stop syncing on ${thisComputer()}. The project stays on Dotlore, ready to link to a folder.`}
               </TooltipContent>
             </Tooltip>
             <Tooltip>
@@ -180,7 +181,7 @@ function ErrorItem({ row }: { row: RootRow }) {
                 Remove from Dotlore
               </TooltipTrigger>
               <TooltipContent>
-                Stop syncing and hide the project on this Mac. The cloud copy stays.
+                {`Stop syncing and hide the project on ${thisComputer()}. The cloud copy stays.`}
               </TooltipContent>
             </Tooltip>
           </>
@@ -260,12 +261,56 @@ function CommandErrorItem({ entry }: { entry: ErrorLogEntry }) {
   );
 }
 
+/** A root's report lines, as the engine wrote them. Never an error: no status, no actions. */
+function NoticeItem({ row }: { row: RootRow }) {
+  return (
+    <li className="flex flex-col gap-3 rounded-2xl bg-card px-4 py-3.5 ring-1 ring-foreground/20 dark:ring-foreground/10">
+      <div className="flex min-w-0 flex-col gap-1">
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate font-medium text-foreground">{row.name}</span>
+          {row.is_agent ? (
+            <Badge variant="secondary" className="shrink-0 font-normal">
+              Agent
+            </Badge>
+          ) : null}
+        </span>
+        <span className="truncate font-path text-muted-foreground" title={row.path}>
+          {shortenPath(row.path)}
+        </span>
+      </div>
+      <ul className="flex flex-col gap-1.5">
+        {row.notices?.map((line, i) => (
+          <li
+            // The engine does not promise distinct lines: key by position.
+            key={i}
+            className="rounded-lg bg-muted px-3 py-2 font-path text-xs break-words text-foreground select-text"
+          >
+            {line}
+          </li>
+        ))}
+      </ul>
+    </li>
+  );
+}
+
+function AppNoticeItem({ message }: { message: string }) {
+  return (
+    <li className="rounded-2xl bg-card px-4 py-3.5 ring-1 ring-foreground/20 dark:ring-foreground/10">
+      <p className="text-sm break-words text-foreground select-text">{message}</p>
+    </li>
+  );
+}
+
 export function ErrorsPanel() {
-  const { roots, commandErrors, providerDir, error } = useRoots();
+  const { roots, commandErrors, providerDir, error, appNotices = [] } = useRoots();
   const rows = roots.filter(hasError).sort(compareRoots);
   const syncError = visibleSyncError(providerDir, error);
+  const noticed = roots
+    .filter((row) => row.linked && (row.notices?.length ?? 0) > 0)
+    .sort(compareRoots);
+  const notices = noticed.length > 0 || appNotices.length > 0;
 
-  if (syncError === null && rows.length === 0 && commandErrors.length === 0) {
+  if (syncError === null && rows.length === 0 && commandErrors.length === 0 && !notices) {
     return (
       <div className="flex h-full items-center justify-center px-6">
         <p className="text-center text-muted-foreground">No errors.</p>
@@ -290,6 +335,20 @@ export function ErrorsPanel() {
             <ul className="flex flex-col gap-3">
               {rows.map((row) => (
                 <ErrorItem key={row.slug} row={row} />
+              ))}
+            </ul>
+          </section>
+        )}
+        {notices && (
+          <section className="flex flex-col gap-3">
+            <h2 className="text-label text-muted-foreground">Notices</h2>
+            <ul className="flex flex-col gap-3">
+              {appNotices.map((message, i) => (
+                // Distinct lines are not promised: key by position.
+                <AppNoticeItem key={i} message={message} />
+              ))}
+              {noticed.map((row) => (
+                <NoticeItem key={row.slug} row={row} />
               ))}
             </ul>
           </section>

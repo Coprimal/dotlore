@@ -10,13 +10,11 @@
 //! state alongside the result.
 
 use std::collections::HashSet;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
-use std::os::raw::c_char as libc_c_char;
-use std::os::unix::ffi::OsStrExt;
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
@@ -37,20 +35,34 @@ use crate::engine::{
 };
 use crate::git;
 use crate::mirror;
+use crate::nofollow::{is_unsafe_open, open_child, open_dir_nofollow, read_dir_fd};
+#[cfg(unix)]
+use crate::nofollow::{O_NOFOLLOW, O_NONBLOCK};
 use crate::project;
 use crate::repo;
 use crate::trash::{self, TrashProject};
 
+#[cfg(target_os = "macos")]
 use crate::login_item;
-use crate::state::{load_cfg, AppState, OpenView, RootRow, Session, StatusPayload};
+#[cfg(windows)]
+use crate::login_win as login_item;
+use crate::state::{app_notices, load_cfg, AppState, OpenView, RootRow, Session, StatusPayload};
 use crate::tray::one_line;
 use crate::updater;
 
 /// Inside `~`, where iCloud Drive's Documents folder lives.
+#[cfg(not(windows))]
 const ICLOUD: &str = "Library/Mobile Documents/com~apple~CloudDocs";
+/// Inside `~`, where iCloud for Windows keeps iCloud Drive.
+#[cfg(windows)]
+const ICLOUD: &str = "iCloudDrive";
 /// Inside `~`, where File Provider clients such as Google Drive, Dropbox and
 /// OneDrive mount each account.
+#[cfg(not(windows))]
 const CLOUD_STORAGE: &str = "Library/CloudStorage";
+/// Where Google Drive for desktop mounts its drive by default on Windows.
+#[cfg(windows)]
+const GOOGLE_DRIVE: &str = r"G:\My Drive";
 
 /// What a content command returns while encryption is on, Dotlore is
 /// locked and the content is Secret, sticky or sealed (README design rule
@@ -461,8 +473,14 @@ pub async fn cloud_upload(state: State<'_, AppState>) -> Result<UploadState, Str
         // Read-only: the joined epoch directory, or the legacy top.
         let cloud = Cloud::new_open(engine::cloud_root(&cfg, &provider));
         let slugs: Vec<String> = cfg.roots.into_iter().map(|r| r.slug).collect();
+        #[cfg(target_os = "macos")]
+        let probe = crate::upload_mac::is_uploaded;
+        // No upload state outside macOS: every file answers "not a synced
+        // item", as a non-iCloud provider does, so the status stays Unknown.
+        #[cfg(not(target_os = "macos"))]
+        let probe = |_: &Path| -> Option<bool> { None };
         Ok(cloud.upload_state(&slugs, &cfg.device_id, |p| {
-            cached_upload_probe(&cache, p, crate::upload_mac::is_uploaded)
+            cached_upload_probe(&cache, p, probe)
         }))
     })
     .await
@@ -474,6 +492,7 @@ pub async fn cloud_upload(state: State<'_, AppState>) -> Result<UploadState, Str
 /// stat'ed before the probe, so a swap in between cannot cache the new inode
 /// on the old file's answer. Without metadata there is no key: probe, keep
 /// nothing.
+#[cfg(unix)]
 fn cached_upload_probe(
     cache: &Mutex<HashSet<(PathBuf, u64, u64)>>,
     path: &Path,
@@ -498,6 +517,16 @@ fn cached_upload_probe(
             .insert(key);
     }
     answer
+}
+
+/// Off unix there is no inode to key on: always probe, keep nothing.
+#[cfg(not(unix))]
+fn cached_upload_probe(
+    _cache: &Mutex<HashSet<(PathBuf, u64, u64)>>,
+    path: &Path,
+    probe: impl Fn(&Path) -> Option<bool>,
+) -> Option<bool> {
+    probe(path)
 }
 
 /// Forget every confirmed upload: the cloud folder they lived in moved or
@@ -752,6 +781,7 @@ fn cloud_folder_target(provider: &Path) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn open_folder(dir: &Path) -> Result<(), String> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSString, NSURL};
@@ -762,6 +792,18 @@ fn open_folder(dir: &Path) -> Result<(), String> {
     } else {
         Err(format!("Could not open {}", dir.display()))
     }
+}
+
+/// The opener plugin, with no child process: on Windows a folder goes to
+/// `SHOpenFolderAndSelectItems`, with `ShellExecuteExW` as the fallback.
+/// Only a directory: the shell would open (or run) a file.
+#[cfg(windows)]
+fn open_folder(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    tauri_plugin_opener::open_path(dir, None::<&str>)
+        .map_err(|e| format!("Could not open {}: {e}", dir.display()))
 }
 
 /// `async` so the main thread never waits on it: [`git::which_git`] spawns
@@ -1140,6 +1182,10 @@ pub async fn set_lock_policy(state: State<'_, AppState>, policy: LockPolicy) -> 
     if state.session.policy() != policy {
         state.session.touch();
         state.session.set_policy(policy);
+        // A dead screen-lock observer would leave `on_screen_lock` doing
+        // nothing for the rest of the run: lock now and say so.
+        #[cfg(windows)]
+        crate::session_win::policy_changed();
     }
     Ok(())
 }
@@ -1782,23 +1828,56 @@ pub fn list_cloud_mounts(state: State<'_, AppState>) -> Vec<String> {
         .collect()
 }
 
+#[cfg(not(windows))]
 #[tauri::command]
 pub fn icloud_dir(state: State<'_, AppState>) -> String {
     state.home_dir.join(ICLOUD).to_string_lossy().into_owned()
 }
 
+/// `~\iCloudDrive` when iCloud for Windows made it, else `""`: there is no
+/// iCloud Drive to suggest.
+#[cfg(windows)]
+#[tauri::command]
+pub fn icloud_dir(state: State<'_, AppState>) -> String {
+    let dir = state.home_dir.join(ICLOUD);
+    if dir.is_dir() {
+        dir.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// `login_item` is the LaunchAgent on macOS and the `Run` registry value on
+/// Windows (`login_win`).
+#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
 pub fn login_item_enabled(state: State<'_, AppState>) -> bool {
     login_item::is_enabled(&state.home_dir)
 }
 
 /// Off the main thread: `launchctl` can take a while.
+#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
 pub async fn set_login_item(state: State<'_, AppState>, on: bool) -> Result<(), String> {
     let home_dir = state.home_dir.clone();
     tauri::async_runtime::spawn_blocking(move || login_item::set(&home_dir, on).map_err(front_err))
         .await
         .map_err(front_msg)?
+}
+
+/// No login item outside macOS and Windows: always off, and turning it on
+/// fails.
+#[cfg(not(any(target_os = "macos", windows)))]
+#[tauri::command]
+pub fn login_item_enabled() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[tauri::command]
+pub fn set_login_item(on: bool) -> Result<(), String> {
+    let _ = on;
+    Err("Start at login is not supported on this system yet.".to_string())
 }
 
 /// True once after the tray's Settings row built the window.
@@ -1961,15 +2040,18 @@ fn status_payload(state: &AppState) -> StatusPayload {
                 .map(|root| RootRow::from_root(root, &state.home_dir, RootStatus::Checking))
                 .collect(),
             error: None,
+            notices: app_notices(),
         },
         Err(e) => StatusPayload {
             roots: Vec::new(),
             error: Some(one_line(&e)),
+            notices: app_notices(),
         },
     }
 }
 
 /// Every cloud account mount under `~/Library/CloudStorage`, hidden entries skipped.
+#[cfg(not(windows))]
 fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(home_dir.join(CLOUD_STORAGE))
         .into_iter()
@@ -1979,6 +2061,33 @@ fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
         .filter(|p| p.is_dir() && !name_of(p).starts_with('.'))
         .collect();
     out.sort();
+    out
+}
+
+/// The cloud folders a Windows PC has: see [`windows_cloud_folders`].
+#[cfg(windows)]
+fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
+    windows_cloud_folders(home_dir, Path::new(GOOGLE_DRIVE))
+}
+
+/// The existing folders among `~\OneDrive*` (`OneDrive`, `OneDrive - Contoso`,
+/// sorted), `~\Dropbox` and `google_drive`. iCloud Drive is not here: it has
+/// its own option ([`icloud_dir`]).
+#[cfg(any(windows, test))]
+fn windows_cloud_folders(home_dir: &Path, google_drive: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(home_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| name_of(p).starts_with("OneDrive") && p.is_dir())
+        .collect();
+    out.sort();
+    out.extend(
+        [home_dir.join("Dropbox"), google_drive.to_path_buf()]
+            .into_iter()
+            .filter(|p| p.is_dir()),
+    );
     out
 }
 
@@ -2073,7 +2182,7 @@ fn utf8_text(bytes: &[u8], binary: bool) -> Option<String> {
 
 fn sibling_dto(view: &SiblingView, me: &str, binary: bool) -> SiblingDto {
     SiblingDto {
-        path: view.path.to_string_lossy().into_owned(),
+        path: crate::portable::git_rel(&view.path),
         device_name: view.loser_name.clone(),
         is_me: view.loser_id8 == me,
         text: utf8_text(&view.bytes, binary),
@@ -2097,7 +2206,7 @@ pub(crate) fn resolution_dto(
     let binary = binary_mode(snap);
     Ok(ResolutionDto {
         slug: snap.slug.clone(),
-        live: snap.live.to_string_lossy().into_owned(),
+        live: crate::portable::git_rel(&snap.live),
         live_text: utf8_text(&snap.live_bytes, binary),
         binary,
         live_bytes_len: side_len(&snap.live_bytes, snap.live_too_large),
@@ -2132,6 +2241,7 @@ fn require_plain_rel(rel: &str) -> Result<(), String> {
     let p = Path::new(rel);
     if rel.is_empty()
         || p.is_absolute()
+        || windows_path_form(rel)
         || !p.components().all(|c| matches!(c, Component::Normal(_)))
     {
         return Err(front_msg(format!("unsafe path {rel}")));
@@ -2144,13 +2254,36 @@ fn picker_rel_ok(rel: &str) -> bool {
         return true;
     }
     let p = Path::new(rel);
-    !p.is_absolute() && p.components().all(|c| matches!(c, Component::Normal(_)))
+    !p.is_absolute()
+        && !windows_path_form(rel)
+        && p.components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Rels are `/`-joined by contract. On Windows `\` is a separator and `:`
+/// names a drive or an NTFS alternate data stream, so a rel holding either is
+/// refused, as is any part Windows reads as another name or a device: one
+/// ending in a dot or a space (`notes.md.` opens `notes.md`), a reserved
+/// device name (`CON`, `docs/aux.md`), every other
+/// [`crate::portable::name_issue`]. All are legal in Mac names.
+fn windows_path_form(rel: &str) -> bool {
+    cfg!(windows)
+        && (rel.contains('\\') || rel.contains(':') || crate::portable::name_issue(rel).is_some())
+}
+
+/// [`windows_path_form`] for the commands whose rel is checked further down
+/// (`resolve_in_root`, the engine, `trash::item_path`), which on Windows take
+/// `\` as a separator and `:` inside a name.
+fn refuse_windows_path_form(rel: &str) -> Result<(), String> {
+    if windows_path_form(rel) {
+        return Err(front_msg(format!("unsafe path {rel}")));
+    }
+    Ok(())
 }
 
 fn skipped_dto(rows: &[(PathBuf, u64)]) -> Vec<SkippedFileDto> {
     rows.iter()
         .map(|(p, n)| SkippedFileDto {
-            rel: p.to_string_lossy().into_owned(),
+            rel: crate::portable::git_rel(p),
             bytes: *n,
         })
         .collect()
@@ -2235,6 +2368,7 @@ fn read_trash_file_sync(
     pass: &str,
     rel: &str,
 ) -> Result<FileContent, String> {
+    refuse_windows_path_form(rel)?;
     let path = trash::item_path(home, slug, day, pass, rel).map_err(front_err)?;
     let meta = std::fs::symlink_metadata(&path).map_err(front_msg)?;
     if !meta.is_file() {
@@ -2268,6 +2402,7 @@ fn restore_trash_sync(
     rel: Option<&str>,
     choice: RestoreChoice,
 ) -> Result<RestoreResult, String> {
+    rel.map_or(Ok(()), refuse_windows_path_form)?;
     let gate = Gate::load(&engine.home, identity, slug)?;
     if gate.locked() {
         let pass_dir = trash::pass_dir(&engine.home, slug, day, pass).map_err(front_err)?;
@@ -2353,6 +2488,7 @@ fn open_resolution_sync(
     slug: &str,
     rel: &str,
 ) -> Result<(ResolutionSnapshot, ResolutionDto), String> {
+    refuse_windows_path_form(rel)?;
     let gate = Gate::load(&engine.home, identity, slug)?;
     gate.check(Path::new(rel), false)?;
     let snap = engine
@@ -2495,6 +2631,7 @@ fn delete_trash_sync(
     pass: &str,
     rel: Option<&str>,
 ) -> Result<(), String> {
+    rel.map_or(Ok(()), refuse_windows_path_form)?;
     trash::delete(home, slug, day, pass, rel).map_err(front_err)
 }
 
@@ -2638,7 +2775,7 @@ fn list_children_in(
 }
 
 fn child_kind(dir: &File, name: &OsStr) -> Option<String> {
-    let file = openat_child(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK).ok()?;
+    let file = open_child(dir, name, false).ok()?;
     let md = file.metadata().ok()?;
     if md.is_dir() {
         Some("directory".into())
@@ -2647,156 +2784,6 @@ fn child_kind(dir: &File, name: &OsStr) -> Option<String> {
     } else {
         None
     }
-}
-
-// Darwin / Linux open(2) flags. Same values as mirror.rs — Mac-only product.
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "macos")]
-const O_DIRECTORY: i32 = 0x0010_0000;
-#[cfg(target_os = "macos")]
-const O_CLOEXEC: i32 = 0x0100_0000;
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(target_os = "linux")]
-const O_DIRECTORY: i32 = 0x10000;
-#[cfg(target_os = "linux")]
-const O_CLOEXEC: i32 = 0o2000000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
-const O_RDONLY: i32 = 0;
-
-#[cfg(target_os = "macos")]
-const ELOOP: i32 = 62;
-#[cfg(target_os = "linux")]
-const ELOOP: i32 = 40;
-const ENOTDIR: i32 = 20;
-// A unix socket's open fails with these (macOS `EOPNOTSUPP`, Linux `ENXIO`).
-const ENXIO: i32 = 6;
-#[cfg(target_os = "macos")]
-const EOPNOTSUPP: i32 = 102;
-#[cfg(target_os = "linux")]
-const EOPNOTSUPP: i32 = 95;
-
-extern "C" {
-    fn openat(dirfd: i32, pathname: *const libc_c_char, flags: i32) -> i32;
-}
-
-#[cfg(target_os = "macos")]
-enum DIR {}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct Dirent {
-    d_ino: u64,
-    d_seekoff: u64,
-    d_reclen: u16,
-    d_namlen: u16,
-    d_type: u8,
-    d_name: [i8; 1024],
-}
-
-// `mirror` declares the same libc functions with its own opaque `DIR`.
-// The two wrappers never exchange pointers; the layouts match.
-#[cfg(target_os = "macos")]
-#[allow(clashing_extern_declarations)]
-extern "C" {
-    fn close(fd: i32) -> i32;
-    fn fdopendir(fd: i32) -> *mut DIR;
-    fn readdir(dirp: *mut DIR) -> *mut Dirent;
-    fn closedir(dirp: *mut DIR) -> i32;
-}
-
-fn is_unsafe_open(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(ELOOP) | Some(ENOTDIR) | Some(ENXIO) | Some(EOPNOTSUPP)
-    ) || e.kind() == ErrorKind::InvalidInput
-}
-
-fn open_root_dir(root: &Path) -> io::Result<File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    opts.open(root)
-}
-
-fn openat_child(parent: &File, name: &OsStr, flags: i32) -> io::Result<File> {
-    let c_name = CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path component contains NUL"))?;
-    let fd = unsafe { openat(parent.as_raw_fd(), c_name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-fn open_chain(root: &Path, rel: &Path) -> io::Result<File> {
-    let mut fd = open_root_dir(root)?;
-    for component in rel.components() {
-        let name = match component {
-            Component::Normal(n) => n,
-            _ => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "path is not a plain relative path",
-                ))
-            }
-        };
-        fd = openat_child(
-            &fd,
-            name,
-            O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK,
-        )?;
-    }
-    Ok(fd)
-}
-
-fn open_dir_nofollow(root: &Path, rel: &Path) -> io::Result<File> {
-    if rel.as_os_str().is_empty() {
-        open_root_dir(root)
-    } else {
-        open_chain(root, rel)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn read_dir_fd(dir: File) -> io::Result<Vec<OsString>> {
-    let raw = dir.into_raw_fd();
-    let dirp = unsafe { fdopendir(raw) };
-    if dirp.is_null() {
-        let err = io::Error::last_os_error();
-        unsafe { close(raw) };
-        return Err(err);
-    }
-    let mut names = Vec::new();
-    loop {
-        let ent = unsafe { readdir(dirp) };
-        if ent.is_null() {
-            break;
-        }
-        let namlen = unsafe { (*ent).d_namlen as usize };
-        let bytes =
-            unsafe { std::slice::from_raw_parts((*ent).d_name.as_ptr().cast::<u8>(), namlen) };
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        names.push(OsStr::from_bytes(bytes).to_os_string());
-    }
-    unsafe { closedir(dirp) };
-    Ok(names)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn read_dir_fd(dir: File) -> io::Result<Vec<OsString>> {
-    let listing = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
-    let mut names = Vec::new();
-    for entry in listing {
-        names.push(entry?.file_name());
-    }
-    Ok(names)
 }
 
 #[cfg(test)]
@@ -2815,7 +2802,7 @@ fn listing_replace_hook(path: &Path) {
     let _ = path;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn with_listing_replace<T>(hook: impl Fn(&Path) + 'static, f: impl FnOnce() -> T) -> T {
     LISTING_REPLACE_AT.with(|c| *c.borrow_mut() = Some(Box::new(hook)));
     let out = f();
@@ -2836,6 +2823,7 @@ fn read_tracked_file(
         .iter()
         .find(|r| r.slug == slug)
         .ok_or_else(|| format!("unknown root {slug}"))?;
+    refuse_windows_path_form(rel)?;
     let path = resolve_in_root(root, rel).map_err(|e| format!("{e:#}"))?;
     let base = std::fs::canonicalize(&root.path).map_err(front_msg)?;
     let inner = path.strip_prefix(&base).map_err(front_msg)?;
@@ -2851,6 +2839,7 @@ const ENVELOPE_OVERHEAD: u64 = (crypt::HEADER_LEN + engine::POLY1305_TAG_LEN) as
 
 /// Whether the regular file at `path` starts with the envelope magic.
 /// Reads only the magic's length; never follows a symlink.
+#[cfg(unix)]
 fn starts_sealed(path: &Path) -> bool {
     let mut head = [0u8; crypt::MAGIC.len()];
     std::fs::OpenOptions::new()
@@ -2859,6 +2848,35 @@ fn starts_sealed(path: &Path) -> bool {
         .open(path)
         .and_then(|mut f| f.read_exact(&mut head))
         .is_ok_and(|()| crypt::is_envelope(&head))
+}
+
+/// Windows: the reparse point itself is opened, never its target. Fails
+/// closed: any reparse point (a link, a junction, a cloud placeholder) and
+/// any open or read error other than a missing path or a file too short for
+/// the magic count as sealed, so the caller treats the path as locked.
+#[cfg(windows)]
+fn starts_sealed(path: &Path) -> bool {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let mut head = [0u8; crypt::MAGIC.len()];
+    let sealed = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .and_then(|mut f| {
+            if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Ok(true);
+            }
+            f.read_exact(&mut head)?;
+            Ok(crypt::is_envelope(&head))
+        });
+    match sealed {
+        Ok(sealed) => sealed,
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof),
+    }
 }
 
 /// The unlock gate of one project (README design rule 6): only while
@@ -2931,8 +2949,12 @@ impl Gate {
         if self.locked() {
             return LOCKED_ERROR.to_string();
         }
+        #[cfg(target_os = "macos")]
+        const THIS_DEVICE: &str = "this Mac";
+        #[cfg(not(target_os = "macos"))]
+        const THIS_DEVICE: &str = "this PC";
         front_msg(format!(
-            "{} is encrypted with a key this Mac does not hold",
+            "{} is encrypted with a key {THIS_DEVICE} does not hold",
             rel.display()
         ))
     }
@@ -2967,11 +2989,11 @@ fn note_use(session: &Session, home: &Path, slug: &str, rel: &str) {
 /// when it is valid UTF-8. Only a regular file is read: the open cannot
 /// block on a FIFO, and its handle is checked before any read.
 fn preview(path: &Path) -> Result<FileContent, String> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(path)
-        .map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(O_NONBLOCK);
+    let mut file = opts.open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err(front_msg("not a regular file"));
@@ -2979,7 +3001,8 @@ fn preview(path: &Path) -> Result<FileContent, String> {
     if meta.len() > MAX_PREVIEW_BYTES {
         return Ok(preview_bytes(meta.len(), None));
     }
-    mirror::set_blocking(&file).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    crate::nofollow::set_blocking(&file).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     Ok(preview_bytes(bytes.len() as u64, Some(bytes)))
@@ -3017,6 +3040,7 @@ fn preview_bytes(len: u64, bytes: Option<Vec<u8>>) -> FileContent {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     use std::sync::Arc;
@@ -3029,6 +3053,7 @@ mod tests {
     use crate::trash::TrashStatus;
     use tempfile::TempDir;
 
+    #[cfg(not(windows))]
     #[test]
     fn cloud_storage_mounts_lists_every_visible_dir_sorted() {
         let home = TempDir::new().unwrap();
@@ -3052,10 +3077,32 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn cloud_storage_mounts_is_empty_without_cloud_storage() {
         let home = TempDir::new().unwrap();
         assert!(cloud_storage_mounts(home.path()).is_empty());
+    }
+
+    #[test]
+    fn windows_cloud_folders_lists_existing_onedrive_dropbox_and_google_drive() {
+        let home = TempDir::new().unwrap();
+        let h = home.path();
+        for name in ["OneDrive - Contoso", "OneDrive", "Dropbox", "Documents"] {
+            fs::create_dir_all(h.join(name)).unwrap();
+        }
+        fs::write(h.join("OneDrive.txt"), b"x").unwrap();
+        let google = TempDir::new().unwrap();
+        assert_eq!(
+            windows_cloud_folders(h, google.path()),
+            vec![
+                h.join("OneDrive"),
+                h.join("OneDrive - Contoso"),
+                h.join("Dropbox"),
+                google.path().to_path_buf(),
+            ]
+        );
+        assert!(windows_cloud_folders(google.path(), &h.join("missing")).is_empty());
     }
 
     #[test]
@@ -3065,7 +3112,7 @@ mod tests {
         fs::create_dir(&dotlore).unwrap();
         assert_eq!(
             cloud_folder_target(provider.path()),
-            dotlore.canonicalize().unwrap()
+            crate::portable::canonicalize(&dotlore).unwrap()
         );
     }
 
@@ -3075,6 +3122,7 @@ mod tests {
         assert_eq!(cloud_folder_target(provider.path()), provider.path());
     }
 
+    #[cfg(unix)]
     fn dir_root(path: PathBuf) -> config::Root {
         config::Root {
             slug: "test".into(),
@@ -3129,6 +3177,7 @@ mod tests {
         write(fx, rel, &vec![b'x'; n]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_in_root_rejects_paths_escaping_the_root() {
         let tmp = TempDir::new().unwrap();
@@ -3462,6 +3511,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn entry_picker_cannot_list_above_root_or_follow_symlinks() {
         let fx = fixture();
@@ -3527,6 +3577,191 @@ mod tests {
                 "must not leak the planted symlink target: {rows:?}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn entry_picker_rejects_windows_path_forms() {
+        let mut fx = fixture();
+        write(&fx, "docs/a.md", b"ok\n");
+        write(&fx, "notes.md", b"ok\n");
+        let keys = |engine: &mut Engine, slug: &str| -> Vec<String> {
+            let rows = engine.list_entries(slug).unwrap();
+            rows.into_iter().map(|e| e.key).collect()
+        };
+        let before = keys(&mut fx.engine, &fx.slug);
+
+        let forms = [
+            "..\\x",
+            "C:x",
+            "C:\\x",
+            "\\\\srv\\x",
+            "\\\\?\\x",
+            "a\\b.md",
+            "docs\\a.md",
+            "notes.md:x",
+            "docs/a:b.md",
+            "notes.md.",
+            "notes.md ",
+            "docs /a.md",
+            "CON",
+            "docs/aux.md",
+        ];
+        let mut accepted = Vec::new();
+        for rel in forms {
+            if require_plain_rel(rel).is_ok() {
+                accepted.push(format!("require_plain_rel {rel}"));
+            }
+            if picker_rel_ok(rel) {
+                accepted.push(format!("picker_rel_ok {rel}"));
+            }
+            if list_entry_children_sync(&fx.engine, &fx.slug, rel).is_ok() {
+                accepted.push(format!("list {rel}"));
+            }
+            if inspect_entry_sync(&mut fx.engine, &fx.slug, rel).is_ok() {
+                accepted.push(format!("inspect {rel}"));
+            }
+            if track_entry_sync(&mut fx.engine, &fx.slug, rel, None, true).is_ok() {
+                accepted.push(format!("track {rel}"));
+            }
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+        assert_eq!(
+            keys(&mut fx.engine, &fx.slug),
+            before,
+            "the include-list must not change"
+        );
+
+        assert!(require_plain_rel("docs/a.md").is_ok());
+        assert!(picker_rel_ok("docs/a.md"));
+        assert!(list_entry_children_sync(&fx.engine, &fx.slug, "docs").is_ok());
+        assert!(inspect_entry_sync(&mut fx.engine, &fx.slug, "docs/a.md").is_ok());
+        assert_eq!(
+            track_entry_sync(&mut fx.engine, &fx.slug, "docs/a.md", None, true).unwrap(),
+            TrackResultDto::Done
+        );
+    }
+
+    /// The other IPC commands that take a root- or pass-relative rel from the
+    /// webview refuse the same Windows path forms before anything is read,
+    /// opened, restored or deleted.
+    #[cfg(windows)]
+    #[test]
+    fn rel_commands_reject_windows_path_forms() {
+        let mut fx = fixture();
+        let off = IdentityHandle::default();
+        let home = fx.engine.home.clone();
+        let slug = fx.slug.clone();
+        write(&fx, "docs/a.md", b"live\n");
+        write(&fx, "notes.md", b"live\n");
+        let item = trash_item(&fx, "120000", "docs/a.md", b"trashed\n");
+        let ask = RestoreChoice::Ask;
+        let (day, pass) = ("2026-10-13", "120000");
+
+        let forms = [
+            "..\\x",
+            "C:x",
+            "C:\\x",
+            "\\\\srv\\x",
+            "\\\\?\\x",
+            "docs\\a.md",
+            "notes.md:x",
+            "docs/a.md:x",
+            "notes.md.",
+            "docs/a.md ",
+            "docs./a.md",
+            "NUL",
+            "docs/com1.md",
+        ];
+        let mut accepted = Vec::new();
+        for rel in forms {
+            // Delete last: a delete that got through would remove the item
+            // the other rows read.
+            let rows: [(&str, Result<(), String>); 5] = [
+                (
+                    "read_file",
+                    read_tracked_file(&home, &off, &slug, rel).map(drop),
+                ),
+                (
+                    "open_resolution",
+                    open_resolution_sync(&mut fx.engine, &off, &slug, rel).map(drop),
+                ),
+                (
+                    "read_trash_file",
+                    read_trash_file_sync(&home, &off, &slug, day, pass, rel).map(drop),
+                ),
+                (
+                    "restore_trash",
+                    restore_trash_sync(&mut fx.engine, &off, &slug, day, pass, Some(rel), ask)
+                        .map(drop),
+                ),
+                (
+                    "delete_trash",
+                    delete_trash_sync(&home, &slug, day, pass, Some(rel)),
+                ),
+            ];
+            for (command, result) in rows {
+                match result {
+                    Err(e) if e.contains("unsafe path") => {}
+                    other => accepted.push(format!("{command} {rel}: {other:?}")),
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "not refused as unsafe: {accepted:?}");
+        assert_eq!(fs::read(&item).unwrap(), b"trashed\n");
+        assert_eq!(
+            fs::read(fx.root.path().join("docs/a.md")).unwrap(),
+            b"live\n"
+        );
+        assert_eq!(
+            fs::read(fx.root.path().join("notes.md")).unwrap(),
+            b"live\n"
+        );
+
+        assert!(read_tracked_file(&home, &off, &slug, "docs/a.md").is_ok());
+        assert!(read_trash_file_sync(&home, &off, &slug, day, pass, "docs/a.md").is_ok());
+    }
+
+    /// Windows: a reparse point at the staged path, or a file that cannot be
+    /// opened or read, counts as sealed (locked), never as plaintext. A
+    /// missing path and a file too short for the magic stay "not sealed".
+    #[cfg(windows)]
+    #[test]
+    fn starts_sealed_fails_closed_on_reparse_points_windows() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let td = TempDir::new().unwrap();
+        let dir = td.path();
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("plain.md"), b"live plaintext, long enough").unwrap();
+        let mut envelope = crypt::MAGIC.to_vec();
+        envelope.extend_from_slice(b"sealed body");
+        fs::write(outside.join("sealed.md"), &envelope).unwrap();
+        crate::nofollow::test_links::junction(&dir.join("junction"), &outside);
+        symlink_dir(&outside, dir.join("dir-link")).unwrap();
+        symlink_file(outside.join("plain.md"), dir.join("file-link")).unwrap();
+        symlink_file(outside.join("sealed.md"), dir.join("sealed-link")).unwrap();
+        fs::write(dir.join("short"), b"ab").unwrap();
+        fs::write(dir.join("plain"), b"plain text, long enough").unwrap();
+        fs::write(dir.join("sealed"), &envelope).unwrap();
+
+        let mut wrong = Vec::new();
+        for (name, want) in [
+            ("junction", true),
+            ("dir-link", true),
+            ("file-link", true),
+            ("sealed-link", true),
+            ("sealed", true),
+            ("plain", false),
+            ("short", false),
+            ("missing", false),
+            ("short/below", false),
+        ] {
+            if starts_sealed(&dir.join(name)) != want {
+                wrong.push(name);
+            }
+        }
+        assert!(wrong.is_empty(), "wrong starts_sealed for {wrong:?}");
     }
 
     #[test]
@@ -3880,6 +4115,8 @@ mod tests {
         assert_eq!(pass.files[0].status, Some(TrashStatus::NotInProject));
     }
 
+    /// Unix only: off unix `cached_upload_probe` keeps no cache.
+    #[cfg(unix)]
     #[test]
     fn upload_cache_reprobes_a_recreated_file() {
         let td = TempDir::new().unwrap();
@@ -4143,6 +4380,31 @@ mod tests {
         );
         let (_, dto) = open_resolution_sync(&mut fx.engine, &key, &slug, SECRET).unwrap();
         assert!(dto.secret, "a sticky resolution is not marked Secret");
+    }
+
+    /// Windows: the live file's rel reaches the Secret patterns through a
+    /// `\`-joined path. A pattern with a `/` still matches it while locked
+    /// (a live-only file has no sealed staged copy, so only the pattern
+    /// can gate it); a file beside it that no pattern names still reads.
+    #[cfg(windows)]
+    #[test]
+    fn a_secret_pattern_with_a_slash_gates_a_subfolder_file_while_locked() {
+        let (mut fx, key) = encrypted_fixture();
+        let (home, slug) = (fx.engine.home.clone(), fx.slug.clone());
+        fx.engine
+            .set_sensitive_patterns(vec!["sub/deep/*.txt".into()])
+            .unwrap();
+        write(&fx, "sub/deep/token.txt", b"fresh\n");
+        write(&fx, "sub/deep/plain.md", b"plain\n");
+        fx.engine.lock();
+        assert!(key.read().unwrap().is_none());
+
+        assert_eq!(
+            read_tracked_file(&home, &key, &slug, "sub/deep/token.txt").map(drop),
+            Err(LOCKED.to_string())
+        );
+        let plain = read_tracked_file(&home, &key, &slug, "sub/deep/plain.md").unwrap();
+        assert_eq!(plain.text.as_deref(), Some("plain\n"));
     }
 
     /// `sensitive_match` names each list that matches, from the engine's
@@ -4481,7 +4743,7 @@ mod tests {
             ..Default::default()
         };
         cfg.save(home.path()).unwrap();
-        let user_home = user.path().canonicalize().unwrap();
+        let user_home = crate::portable::canonicalize(user.path()).unwrap();
         let shared: SharedEngine = Arc::new(Mutex::new(
             Engine::new(home.path(), &user_home, cfg).unwrap(),
         ));

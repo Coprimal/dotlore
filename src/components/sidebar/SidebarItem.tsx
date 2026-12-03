@@ -19,6 +19,7 @@ import {
 import type { KeepAllChoice } from "@/lib/conflicts";
 import type { ConflictView, RootStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { thisComputer } from "@/lib/os";
 
 function statusDotClass(kind: RootStatus["kind"]): string {
   switch (kind) {
@@ -251,7 +252,7 @@ export function SidebarItem({
       <ContextMenuTrigger render={<div className="w-full" />}>{row}</ContextMenuTrigger>
       <ContextMenuContent className="min-w-40">
         {keepAll === "loading" ? (
-          <ContextMenuItem disabled>Keep all from this Mac</ContextMenuItem>
+          <ContextMenuItem disabled>{`Keep all from ${thisComputer()}`}</ContextMenuItem>
         ) : keepMenu ? (
           <KeepAllMenuItems
             menu={keepMenu}

@@ -13,6 +13,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { computers } from "@/lib/os";
 
 const MAX_LISTED = 10;
 
@@ -49,9 +50,7 @@ export function TrashRestoreDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>
-            Replace moves the current file to the trash first. Keep both writes
-            a copy named {"<name>.restored.<ext>"} and leaves the current file
-            alone. Restored files sync to your other Macs.
+            {`Replace moves the current file to the trash first. Keep both writes a copy named <name>.restored.<ext> and leaves the current file alone. Restored files sync to your other ${computers()}.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div className="flex flex-col gap-1">

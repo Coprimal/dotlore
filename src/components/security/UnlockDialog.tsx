@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/tooltip";
 import { errorMessage } from "@/lib/errors";
 import { approveRekey, encryptionStatus, unlock } from "@/lib/ipc";
+import { computer, computers, thisComputer } from "@/lib/os";
 import { useRoots } from "@/lib/roots";
 import {
   listenOpenUnlock,
@@ -224,9 +225,9 @@ export function UnlockDialog({
               </DialogTitle>
               <DialogDescription>
                 {approve
-                  ? "Another Mac changed the encryption password. Enter the new password to keep syncing on this Mac."
+                  ? `Another ${computer()} changed the encryption password. Enter the new password to keep syncing on ${thisComputer()}.`
                   : pendingChange === "rekey"
-                    ? "Another Mac changed the encryption password. Enter the new password set there to keep syncing; the old password still unlocks this Mac."
+                    ? `Another ${computer()} changed the encryption password. Enter the new password set there to keep syncing; the old password still unlocks ${thisComputer()}.`
                     : "Enter the encryption password to read and sync sensitive files."}
               </DialogDescription>
             </DialogHeader>
@@ -264,12 +265,7 @@ export function UnlockDialog({
               {!approve && forgotOpen && (
                 <div className="flex flex-col items-start gap-2 rounded-2xl bg-muted/40 p-3 text-xs ring-1 ring-foreground/5">
                   <p>
-                    The password cannot be recovered, and Dotlore cannot
-                    decrypt the cloud copy without it. The only fix is to wipe
-                    the cloud copy and sync again with a new password. Files on
-                    your Macs are not touched by a wipe: your other Macs sync
-                    again, and any copy that differs shows up as a conflict
-                    file.
+                    {`The password cannot be recovered, and Dotlore cannot decrypt the cloud copy without it. The only fix is to wipe the cloud copy and sync again with a new password. Files on your ${computers()} are not touched by a wipe: your other ${computers()} sync again, and any copy that differs shows up as a conflict file.`}
                   </p>
                   <TipButton
                     label="Wipe and set a new password…"

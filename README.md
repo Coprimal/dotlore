@@ -3,7 +3,9 @@
   <h1>Dotlore</h1>
   <p>Sync your AI stuff and keep it away from your main codebase.</p>
   <p>
-    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg">Download</a> ·
+    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg">Download for macOS</a> ·
+    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-x64-setup.exe">Windows x64</a> ·
+    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-arm64-setup.exe">Windows ARM64</a> ·
     <a href="https://dotlore.coprimal.dev">Website</a> ·
     <a href="https://www.youtube.com/watch?v=WACPvu10plc">Intro video</a> ·
     <a href="https://github.com/Coprimal/dotlore">GitHub</a> ·
@@ -13,19 +15,40 @@
 </div>
 
 > [!NOTE]
-> **macOS** is the current priority. Windows and Linux are coming soon.
+> Runs on **macOS** (universal: Apple silicon and Intel) and **Windows 11** (x64 and ARM64). See [macOS and Windows](#-macos-and-windows) for what differs.
 
 <img src="assets/screenshot.png" width="100%" alt="Screenshot" />
 
-Dotlore syncs the AI-agent config your projects git-ignore (`.claude/`, `CLAUDE.md`, `.agents/`, `docs/`, `~/.claude`) between your own Macs. Files stay where they are: nothing is moved, symlinked, or added to your project's git history.
+Dotlore syncs the AI-agent config your projects git-ignore (`.claude/`, `CLAUDE.md`, `.agents/`, `docs/`, `~/.claude`) between your own computers. Files stay where they are: nothing is moved, symlinked, or added to your project's git history.
 
 ## 📦 Install
 
-Download the [universal DMG](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg) and drag Dotlore to `/Applications`, or install it with [Homebrew](https://brew.sh):
+**macOS:** download the [universal DMG](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg) and drag Dotlore to `/Applications`, or install it with [Homebrew](https://brew.sh):
 
 ```sh
 brew install --cask coprimal/tap/dotlore
 ```
+
+**Windows 11:** install [Git for Windows](https://git-scm.com/download/win) first (Dotlore needs `git`), then run the installer for your PC: [x64](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-x64-setup.exe) or [ARM64](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-arm64-setup.exe).
+
+- The installer is not code-signed, so SmartScreen warns on first run: choose "More info" → "Run anyway".
+- It installs for your user only, in `%LOCALAPPDATA%\Dotlore`, with no admin rights. A silent install (`/S`) also creates a desktop shortcut, which the uninstaller removes.
+- The uninstaller's "Delete the application data" option also removes Dotlore's state in `%LOCALAPPDATA%\dev.dinhanhthi.dotlore`.
+
+### 💻 macOS and Windows
+
+Syncing works the same on both, and a Mac and a Windows PC can share one cloud folder. What differs:
+
+| | macOS | Windows |
+| --- | --- | --- |
+| Builds | Universal (Apple silicon + Intel), signed and notarized | Windows 11 x64 and ARM64, not code-signed (SmartScreen: "More info" → "Run anyway") |
+| `git` | The system `git` (Xcode Command Line Tools or Homebrew) | [Git for Windows](https://git-scm.com/download/win), required |
+| State folder | `~/Library/Application Support/dotlore/` | `%LOCALAPPDATA%\dev.dinhanhthi.dotlore` |
+| Start at login | Per-user LaunchAgent | Per-user `Run` registry key |
+| iCloud upload status ("Synced to cloud") and iCloud placeholder download | Yes | No (macOS only) |
+| About panel | Native macOS panel | A plain message box (the native panel is macOS only) |
+| Executable bit | Kept and synced | Cannot be set on Windows; kept unchanged for your Macs |
+| Names Windows cannot hold (`CON.md`, a `:` in a name, a trailing dot or space, names that differ only in case) | Synced as usual | Reported in the Notices panel and never written; never deleted from your other computers |
 
 ## ✨ Features
 
@@ -40,7 +63,7 @@ brew install --cask coprimal/tap/dotlore
 
 ## 🔄 How it works
 
-Each project gets a private staging git repo under `~/Library/Application Support/dotlore/`. Dotlore copies the include-list into it, commits, and publishes an immutable git bundle to its own device folder in the cloud:
+Each project gets a private staging git repo under `~/Library/Application Support/dotlore/` (`%LOCALAPPDATA%\dev.dinhanhthi.dotlore` on Windows). Dotlore copies the include-list into it, commits, and publishes an immutable git bundle to its own device folder in the cloud:
 
 ```
 <cloud>/dotlore/<slug>/devices/<device-id>/000001.bundle
@@ -108,12 +131,15 @@ pnpm format:check
 
 Rust builds go to an external SSD: on a new Mac, follow [Cargo build cache](CONTRIBUTING.md#cargo-build-cache) before the first build.
 
+The Windows installers are cross-built on a Mac: see [Windows builds](CONTRIBUTING.md#windows-builds) and [Windows tests](CONTRIBUTING.md#windows-tests).
+
 ### 📦 Build
 
 ```bash
 export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/dotlore.key)"
 export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="…"
 pnpm build              # → <target>/release/bundle/{macos/Dotlore.app, dmg/*.dmg}
+DOTLORE_TARGET=x86_64-pc-windows-msvc pnpm build   # → <target>/x86_64-pc-windows-msvc/release/bundle/nsis/Dotlore_<version>_x64-setup.exe
 ```
 
 `<target>` is `/Volumes/Thi2TB/cargo-target/dotlore` with the SSD config, or `src-tauri/target` without it.

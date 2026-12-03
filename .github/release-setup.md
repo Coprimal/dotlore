@@ -24,12 +24,15 @@ How to publish a signed, notarized macOS build of Dotlore from your Mac with
    - checks every artifact (see [Verifying a release](#verifying-a-release))
      and generates `latest.json`;
    - pushes the lightweight tag `vX.Y.Z`, creates a **draft** release with the
-     changelog section as notes, uploads five assets, then publishes it;
+     changelog section as notes, uploads eleven assets, then publishes it;
    - dispatches `pages.yml` so the website shows the new version.
 3. Installed apps read `latest.json` and offer the update.
 
-The five assets: the versioned `.dmg`, a version-less `Dotlore-universal.dmg`
-alias (the website's Download button), `Dotlore.app.tar.gz`, its `.sig`, and
+The eleven assets: the versioned `.dmg`, a version-less `Dotlore-universal.dmg`
+alias (the website's Download button), `Dotlore.app.tar.gz`, its `.sig`, the
+versioned `Dotlore_<v>_x64-setup.exe` and `Dotlore_<v>_arm64-setup.exe` with
+their `.sig`, the version-less `Dotlore-windows-x64-setup.exe` and
+`Dotlore-windows-arm64-setup.exe` aliases (the website's Windows buttons), and
 `latest.json`. Nothing is tagged or published unless the build and every check
 pass.
 
@@ -81,7 +84,7 @@ security find-identity -v -p codesigning
 
 `scripts/build.sh` passes the identity to the bundler as an explicit `--config`
 override rather than relying on whether the environment variable outranks
-`bundle.macOS.signingIdentity` in `tauri.conf.json` — that precedence is
+`bundle.macOS.signingIdentity` in `tauri.macos.conf.json` — that precedence is
 undocumented, and getting it wrong ships an ad-hoc-signed bundle that Gatekeeper
 blocks on every user's Mac.
 
@@ -156,11 +159,16 @@ things follow, both already in place:
 
 ```bash
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
+rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+brew install llvm nsis
 gh auth login
 ```
 
-Both Rust targets are required: without one, `scripts/build.sh` would quietly
-build a single-arch bundle, so the script fails instead.
+Both macOS Rust targets are required: without one, `scripts/build.sh` would
+quietly build a single-arch bundle, so the script fails instead. The two Windows
+targets, `cargo xwin`, `makensis` and llvm build the Windows installers on this Mac
+(CONTRIBUTING "Windows builds"); the preflight checks them too.
 
 ### First run
 
@@ -196,7 +204,7 @@ publishing:
 - `Dotlore.app.tar.gz` and its `.sig` exist and are non-empty.
 - Exactly one `.dmg`, and its name carries the version.
 - `latest.json` has the version, both `darwin-aarch64` and `darwin-x86_64`
-  (plus `darwin-universal`), signatures that base64-decode to a minisign
+  (plus `darwin-universal`), `windows-x86_64` and `windows-aarch64`, signatures that base64-decode to a minisign
   signature file, and `https` URLs.
 - After publishing: `isDraft` and `isPrerelease` are both false, and GitHub's
   latest release is the new tag.
@@ -205,9 +213,9 @@ A second look, not the gate:
 
 ```bash
 gh release view <tag> --json isDraft,isPrerelease,assets
-# expect: isDraft false, isPrerelease false, and FIVE assets.
+# expect: isDraft false, isPrerelease false, and ELEVEN assets.
 
-# latest.json must carry a non-empty signature under BOTH darwin keys. An empty
+# latest.json must carry a non-empty signature under every darwin and windows key. An empty
 # one is the silent failure mode of updater signing: the release looks complete
 # and every client refuses the update, possibly for months.
 gh release download <tag> -p latest.json -O - | python3 -m json.tool

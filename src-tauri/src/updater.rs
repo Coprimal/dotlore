@@ -29,9 +29,12 @@ use tauri::menu::{MenuItem, MenuItemKind};
 use tauri::{App, AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+#[cfg(target_os = "macos")]
 use crate::alert::{self, Style};
 use crate::show_window;
 use crate::tray;
+#[cfg(windows)]
+use alert::Style;
 
 const CHECK_ID: &str = "check-for-updates";
 const TITLE: &str = "Software Update";
@@ -302,6 +305,58 @@ fn download(app: AppHandle, update: Update) {
             }
         }
     });
+}
+
+/// `alert.rs` is AppKit. Elsewhere the same two calls go through
+/// `tauri-plugin-dialog`'s callback form: it returns at once and reports the
+/// button later, as `alert::confirm` does. Never a `blocking_*` call —
+/// `prompt_update` runs on the main thread, and a blocking dialog there
+/// deadlocks.
+#[cfg(windows)]
+pub(crate) mod alert {
+    use tauri::AppHandle;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    #[derive(Clone, Copy)]
+    pub enum Style {
+        Info,
+        Warning,
+    }
+
+    /// A single "OK" button; nothing to report back.
+    pub fn info(app: &AppHandle, style: Style, title: &str, message: &str) {
+        let kind = match style {
+            Style::Info => MessageDialogKind::Info,
+            Style::Warning => MessageDialogKind::Warning,
+        };
+        app.dialog()
+            .message(message)
+            .title(title)
+            .kind(kind)
+            .buttons(MessageDialogButtons::Ok)
+            .show(|_| {});
+    }
+
+    /// Two buttons. `on_result` gets `true` when the first (`ok_label`) was
+    /// clicked.
+    pub fn confirm(
+        app: &AppHandle,
+        title: &str,
+        message: &str,
+        ok_label: &str,
+        cancel_label: &str,
+        on_result: impl FnOnce(bool) + Send + 'static,
+    ) {
+        app.dialog()
+            .message(message)
+            .title(title)
+            .kind(MessageDialogKind::Info)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                ok_label.to_string(),
+                cancel_label.to_string(),
+            ))
+            .show(on_result);
+    }
 }
 
 #[cfg(test)]

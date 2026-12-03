@@ -12,6 +12,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { useRoots } from "@/lib/roots";
 import { isReservedSlug, isValidSlug } from "@/lib/slug";
+import { computer, computers } from "@/lib/os";
 
 type AddRootDialogProps = {
   path: string;
@@ -63,7 +64,7 @@ export function AddRootDialog({
             <DialogDescription>
               Syncs{" "}
               <span className="font-mono break-all text-foreground">{path}</span>{" "}
-              between your Macs.
+              {`between your ${computers()}.`}
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-2">
@@ -81,7 +82,7 @@ export function AddRootDialog({
               disabled={locked || closing}
             />
             <p id="add-root-slug-hint" className="text-xs text-muted-foreground">
-              The same name on every Mac links the same project.
+              {`The same name on every ${computer()} links the same project.`}
             </p>
             {valid ? null : (
               <p id="add-root-slug-error" className="text-xs text-destructive">

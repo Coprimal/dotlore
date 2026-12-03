@@ -15,8 +15,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -423,11 +425,7 @@ impl Cloud {
         if let Ok(entries) = fs::read_dir(&self.base) {
             for e in entries.flatten() {
                 if e.path().join("manifest.json").is_file() {
-                    if let Some(name) = e
-                        .file_name()
-                        .to_str()
-                        .filter(|n| !n.chars().any(char::is_control))
-                    {
+                    if let Some(name) = listed_name(&e.file_name()) {
                         out.push(self.slug_info(name));
                     }
                 }
@@ -670,17 +668,35 @@ impl Cloud {
             // `create_new` matches `mirror::write_atomic`: O_EXCL refuses to
             // follow a symlink pre-planted at the temp path. `tmp_name` carries
             // pid+nanos, so an AlreadyExists here is never our own leftover and
-            // is left to propagate rather than retried.
-            let mut w = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            // is left to propagate rather than retried. Elsewhere there are
+            // no mode bits: the default per-user ACLs apply.
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut w = opts.open(&tmp)?;
             io::copy(&mut r, &mut w)?;
             w.sync_all()?;
             drop(w);
-            // hard_link never replaces an existing destination.
-            match fs::hard_link(&tmp, &fin) {
+            // hard_link never replaces an existing destination. Where the
+            // file system has no hard links (a Windows VM share), the
+            // no-replace rename installs it instead; it refuses an existing
+            // destination too, and never falls back to an overwriting rename.
+            let installed = match fs::hard_link(&tmp, &fin) {
+                Err(e) if !fin.exists() && link_unsupported(&e) => {
+                    match rename_no_replace(&tmp, &fin) {
+                        Err(r) if r.kind() != io::ErrorKind::AlreadyExists => {
+                            return Err(anyhow::Error::new(e).context(format!(
+                                "installing {}: hard_link unsupported, no-replace rename failed: {r}",
+                                fin.display()
+                            )));
+                        }
+                        r => r,
+                    }
+                }
+                r => r,
+            };
+            match installed {
                 Ok(()) => Ok(()),
                 Err(_) if fin.exists() => {
                     if fs::read(&tmp)? == fs::read(&fin)? {
@@ -1049,6 +1065,13 @@ impl Cloud {
     }
 }
 
+/// A slug directory name [`Cloud::list_slugs`] lists: another device's
+/// bytes, shown as-is, so a name that is not UTF-8 or holds a control
+/// character is never listed.
+fn listed_name(name: &std::ffi::OsStr) -> Option<&str> {
+    name.to_str().filter(|n| !n.chars().any(char::is_control))
+}
+
 /// A device name or a manifest `display_name` comes from another device, so
 /// it is as untrusted as any other cloud byte, and every renderer prints it
 /// as one field of one line. Filtering here rather than in each renderer is
@@ -1058,6 +1081,42 @@ pub fn clean_name(s: &str) -> String {
         .filter(|c| !c.is_control() && !is_bidi_control(*c))
         .take(64)
         .collect()
+}
+
+/// Collapse `s` to one line of at most `max` characters, `…` appended when
+/// cut: C0/C1 controls and the bidi controls are dropped, and every run of
+/// whitespace (a line break, U+2028/U+2029 included) becomes one space. A
+/// legibility guard for text quoted from another device, not a spoofing
+/// filter: other format characters, homoglyphs and right-to-left script
+/// survive.
+pub fn bounded_line(s: &str, max: usize) -> String {
+    let printable: String = s
+        .chars()
+        .filter(|c| (!c.is_control() || c.is_whitespace()) && !is_bidi_control(*c))
+        .collect();
+    let flat = printable.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let head: String = flat.chars().take(max).collect();
+    format!("{head}…")
+}
+
+/// [`bounded_line`] without the collapse: each whitespace character becomes
+/// one space, never trimmed or merged with its neighbours, for text that
+/// quotes a file name whose spaces are part of it (a trailing space can be
+/// the very reason a name cannot exist on Windows).
+pub fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s
+        .chars()
+        .filter(|c| (!c.is_control() || c.is_whitespace()) && !is_bidi_control(*c))
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let head: String = flat.chars().take(max).collect();
+    format!("{head}…")
 }
 
 /// The bidi controls, which `char::is_control` misses: that one is category
@@ -1076,13 +1135,17 @@ pub fn is_bidi_control(c: char) -> bool {
 }
 
 /// Ask iCloud to materialise a dataless file. Best effort, errors ignored.
+/// macOS only (`brctl`); elsewhere a no-op.
 pub fn download_stub(path: &Path) {
+    #[cfg(target_os = "macos")]
     let _ = Command::new("brctl")
         .arg("download")
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
 }
 
 /// The stamp in `name-<digits>.json`, also inside an iCloud stub name.
@@ -1246,6 +1309,58 @@ fn tmp_name(final_name: &str) -> String {
     format!("{final_name}.{}.{}.part", std::process::id(), nanos)
 }
 
+/// `hard_link` failed because the file system has no hard links, not because
+/// of the destination: Windows `ERROR_INVALID_FUNCTION` (1) and
+/// `ERROR_NOT_SUPPORTED` (50, a WinFsp VM share); macOS `EPERM`, `ENOTSUP`
+/// and `EOPNOTSUPP`.
+fn link_unsupported(e: &io::Error) -> bool {
+    #[cfg(windows)]
+    const UNSUPPORTED: [i32; 2] = [1, 50];
+    #[cfg(target_os = "macos")]
+    const UNSUPPORTED: [i32; 3] = [1, 45, 102];
+    e.raw_os_error().is_some_and(|c| UNSUPPORTED.contains(&c))
+}
+
+/// Rename `from` to `to` only if `to` does not exist: an existing `to` is an
+/// `AlreadyExists` error and is left untouched.
+#[cfg(target_os = "macos")]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated C strings that outlive the call.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Rename `from` to `to` only if `to` does not exist: `MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING` fails with `ERROR_ALREADY_EXISTS`, which std
+/// reports as `AlreadyExists`, and leaves `to` untouched.
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 fn write_once(path: &Path, bytes: &[u8]) -> Result<()> {
     if path.exists() {
         return Ok(());
@@ -1273,31 +1388,29 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Cap on a cloud `manifest.json`, `device.json` or `name-*.json`.
 const MAX_JSON_BYTES: u64 = 64 * 1024;
 
-// open(2) `O_NOFOLLOW` and `O_NONBLOCK`, as in `mirror.rs`.
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
+#[cfg(unix)]
+use crate::nofollow::{O_NOFOLLOW, O_NONBLOCK};
 
 /// A cloud file opened for reading: never through a symlink, and never
 /// blocking on a FIFO or device (open with `O_NONBLOCK`, which is cleared
 /// once it is known to be a regular file). Anything else is an error.
+/// Windows has no FIFO in a folder; a link at the name is refused there.
 fn open_cloud_file(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
     let f = fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)?;
+    #[cfg(windows)]
+    let f = crate::nofollow::open_file_nofollow(path)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", path.display()),
         ));
     }
-    crate::mirror::set_blocking(&f)?;
+    #[cfg(unix)]
+    crate::nofollow::set_blocking(&f)?;
     Ok(f)
 }
 
@@ -1413,6 +1526,7 @@ mod tests {
 
     /// The bundle holds every tracked file's bytes and lands in a folder the
     /// provider shares; 0644 there would expose `settings.json` API keys.
+    #[cfg(unix)]
     #[test]
     fn a_published_bundle_is_not_world_readable() {
         use std::os::unix::fs::PermissionsExt;
@@ -1489,6 +1603,7 @@ mod tests {
     /// `git bundle verify` would hang on the one and read whatever local
     /// path the other points at. Only regular files are listed, and the
     /// listing opens nothing.
+    #[cfg(unix)]
     #[test]
     fn only_regular_files_are_listed_as_bundles() {
         use std::ffi::CString;
@@ -1589,6 +1704,7 @@ mod tests {
         assert_eq!(c.read_manifest("s"), Some(first));
     }
 
+    /// Windows: the link is a file symlink (Developer Mode).
     #[test]
     fn an_oversized_or_symlinked_manifest_reads_as_none() {
         let td = TempDir::new().unwrap();
@@ -1618,7 +1734,10 @@ mod tests {
             serde_json::to_vec(&manifest("l", "L".into())).unwrap(),
         )
         .unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, plant("l")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&outside, plant("l")).unwrap();
         assert!(c.read_manifest("l").is_none());
     }
 
@@ -1650,18 +1769,27 @@ mod tests {
     fn a_slug_name_with_control_characters_is_not_listed() {
         let td = TempDir::new().unwrap();
         let c = cloud(&td);
-        for slug in ["good", "\u{1b}]0;evil\u{7}", "two\rlines"] {
-            c.write_manifest_once(&Manifest {
+        let bad = ["\u{1b}]0;evil\u{7}", "two\rlines"];
+        for slug in std::iter::once("good").chain(bad) {
+            let made = c.write_manifest_once(&Manifest {
                 slug: slug.into(),
                 display_name: slug.into(),
                 is_agent: false,
-            })
-            .unwrap();
+            });
+            // NTFS cannot hold a control character in a name (os error
+            // 123): there only the filter itself can be shown.
+            if cfg!(unix) || slug == "good" {
+                made.unwrap();
+            }
         }
 
-        // The directories exist — `plain_name` allows an ESC — so this is the
-        // listing dropping them, not the write failing.
-        assert_eq!(dir_names(&c.base).len(), 3);
+        // On unix the directories exist — `plain_name` allows an ESC — so
+        // this is the listing dropping them, not the write failing.
+        assert_eq!(dir_names(&c.base).len(), if cfg!(unix) { 3 } else { 1 });
+        for slug in bad {
+            assert_eq!(listed_name(std::ffi::OsStr::new(slug)), None, "{slug:?}");
+        }
+        assert_eq!(listed_name(std::ffi::OsStr::new("good")), Some("good"));
         assert_eq!(
             c.list_slugs(),
             vec![SlugInfo {
@@ -2101,6 +2229,7 @@ mod tests {
     }
 
     /// A tempdir is not in iCloud Drive, so the real probe has no answer.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_real_probe_has_no_answer_outside_icloud() {
         let td = TempDir::new().unwrap();
@@ -2286,6 +2415,7 @@ mod tests {
     /// A FIFO planted at a cloud JSON path reads as absent: its open must
     /// not block (under the engine lock). Read on a thread so a blocking
     /// open fails the test instead of hanging it.
+    #[cfg(unix)]
     #[test]
     fn a_fifo_at_a_cloud_json_path_reads_as_absent_without_blocking() {
         use std::ffi::CString;
@@ -2545,5 +2675,24 @@ mod tests {
         gate.set_open(true);
         c.publish_bundle("s", &id, 1, &src).unwrap();
         assert_eq!(c.max_seq("s", &id), 1);
+    }
+
+    /// The fallback `publish_bundle` takes where `hard_link` is unsupported
+    /// (a Windows VM share): it must never replace a published bundle.
+    #[test]
+    fn no_replace_rename_refuses_an_existing_target_and_installs_a_fresh_one() {
+        let td = TempDir::new().unwrap();
+        let src = src_file(&td, "src.part", "new");
+        let taken = src_file(&td, "000001.bundle", "published");
+
+        let err = rename_no_replace(&src, &taken).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(fs::read(&taken).unwrap(), b"published");
+        assert!(src.exists(), "a refused rename consumed the source");
+
+        let fresh = td.path().join("000002.bundle");
+        rename_no_replace(&src, &fresh).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"new");
+        assert!(!src.exists(), "the source survived the rename");
     }
 }

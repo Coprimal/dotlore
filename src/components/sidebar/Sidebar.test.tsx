@@ -149,6 +149,22 @@ describe("Sidebar Errors row", () => {
     expect(html.indexOf(">Starred<")).toBeLessThan(html.indexOf(">Errors<"));
   });
 
+  it("is shown for a root's notices with nothing in error", () => {
+    const row: RootRow = {
+      slug: "a",
+      path: "C:\\p\\a",
+      name: "a",
+      is_agent: false,
+      linked: true,
+      status: { kind: "Synced" },
+      notices: ["a:b.md: cannot exist on this computer (starts with a drive prefix)"],
+    };
+    const { html } = renderSidebar({ roots: [row] });
+    expect(html).toContain(">Notices<");
+    expect(html).not.toContain(">Errors<");
+    expect(html).not.toContain("text-status-error");
+  });
+
   it("shows for a global sync error alone, but not the first-run one", () => {
     const { html } = renderSidebar({
       providerDir: "/cloud",

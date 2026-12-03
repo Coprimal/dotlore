@@ -17,9 +17,6 @@
         "minWidth": 880,
         "minHeight": 520,
         "visible": true,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true,
-        "trafficLightPosition": { "x": 16, "y": 22 },
         "center": true
       }
     ],
@@ -35,7 +32,6 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app", "dmg"],
     "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
@@ -44,14 +40,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": {
-      "icons/Assets.car": "Assets.car"
-    },
-    "category": "Utility",
-    "macOS": {
-      "minimumSystemVersion": "13.0",
-      "signingIdentity": "-"
-    }
+    "category": "Utility"
   },
   "plugins": {
     "updater": {

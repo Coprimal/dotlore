@@ -73,6 +73,7 @@ import {
   WIPE_LABEL,
   type PatternCatalog,
 } from "@/lib/ipc";
+import { computer, gitInstallCopy, gitMissingBanner, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import { useTheme } from "@/lib/theme";
 import type { DeviceRow, EncryptionStatus } from "@/lib/types";
@@ -232,8 +233,7 @@ function SettingsLimits() {
             </div>
           </div>
           <p className="text-xs text-muted-foreground">
-            Oldest syncs are removed from this Mac's trash when it grows past
-            this. At least 100 MB.
+            {`Oldest syncs are removed from ${thisComputer()}'s trash when it grows past this. At least 100 MB.`}
           </p>
         </div>
       </div>
@@ -338,7 +338,7 @@ function SettingsDevices() {
                   <span className="truncate text-sm">{device.name}</span>
                   {device.is_me && (
                     <Badge variant="secondary" className="font-normal">
-                      This Mac
+                      {`This ${computer()}`}
                     </Badge>
                   )}
                 </div>
@@ -853,8 +853,7 @@ export function SettingsGeneral() {
         <div className="flex min-w-0 flex-col">
           <span className="text-sm">Deleted & replaced files</span>
           <span className="text-xs text-muted-foreground">
-            Copies of every file sync removed or overwrote on this Mac, by day.
-            Never synced.
+            {`Copies of every file sync removed or overwrote on ${thisComputer()}, by day. Never synced.`}
           </span>
         </div>
         <Tooltip>
@@ -1058,8 +1057,8 @@ export function SettingsDialog({
   );
 }
 
-export const GIT_INSTALL_CMD = "xcode-select --install";
-export const GIT_MISSING_BANNER = "git not found — run: xcode-select --install";
+export const GIT_INSTALL_CMD = gitInstallCopy();
+export const GIT_MISSING_BANNER = gitMissingBanner();
 
 function tildePath(path: string): string {
   return path.replace(/^\/Users\/[^/]+/, "~");

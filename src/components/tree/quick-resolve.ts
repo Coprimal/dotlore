@@ -6,8 +6,9 @@ import {
 import { errorMessage } from "@/lib/errors";
 import { BLOCKED } from "@/lib/ipc";
 import type { ConflictView, ResolutionDto, ResolveResultDto } from "@/lib/types";
+import { computer, thisComputer } from "@/lib/os";
 
-const LIVE_LABEL = "Keep all from this Mac" as const;
+const LIVE_LABEL = `Keep all from ${thisComputer()}`;
 const OTHER_MENU_LABEL = "Keep all from another device" as const;
 /** `device` of the unnamed bucket: the live file won and its device is unknown. */
 const UNNAMED = "cloud";
@@ -127,7 +128,7 @@ function oneFileCopy(
   if (input.keep === "live") {
     const count = otherVersionCount(views);
     return {
-      title: `Keep all from this Mac for ${name}?`,
+      title: `Keep all from ${thisComputer()} for ${name}?`,
       description:
         count === 1
           ? "Discards the version from the other device."
@@ -140,8 +141,8 @@ function oneFileCopy(
     title: `${keepLabel(device)} for ${name}?`,
     description:
       cloudDevices(views).length > 1
-        ? "This Mac's version and any other device versions of this file are discarded."
-        : "This Mac's version is discarded.",
+        ? `This ${computer()}'s version and any other device versions of this file are discarded.`
+        : `This ${computer()}'s version is discarded.`,
     action: keepLabel(device),
   };
 }
@@ -152,7 +153,7 @@ function manyFilesCopy(
   const { batchSize, scopeCount } = input;
   if (input.keep === "live") {
     return {
-      title: `Keep all from this Mac for ${batchSize} files?`,
+      title: `Keep all from ${thisComputer()} for ${batchSize} files?`,
       description: `Discards every other device's version of these ${batchSize} files.`,
       action: LIVE_LABEL,
     };
@@ -166,13 +167,13 @@ function manyFilesCopy(
       device === UNNAMED ? "a synced version from another device" : `a version from ${device}`;
     return {
       title,
-      description: `Resolves ${batchSize} files that have ${source}. Each of those files is fully resolved, so this Mac's version and every other device's version of that file are discarded. The other ${rest} conflicted files stay unresolved.`,
+      description: `Resolves ${batchSize} files that have ${source}. Each of those files is fully resolved, so ${thisComputer()}'s version and every other device's version of that file are discarded. The other ${rest} conflicted files stay unresolved.`,
       action,
     };
   }
   return {
     title,
-    description: `Resolves all ${batchSize} conflicted files. Each file is fully resolved: this Mac's version and every other device's version of that file are discarded.`,
+    description: `Resolves all ${batchSize} conflicted files. Each file is fully resolved: ${thisComputer()}'s version and every other device's version of that file are discarded.`,
     action,
   };
 }

@@ -26,6 +26,7 @@ import {
   reportError,
   restoreHistory,
 } from "@/lib/ipc";
+import { thisComputer } from "@/lib/os";
 import { useRoots } from "@/lib/roots";
 import { relativeTime } from "@/lib/time";
 import {
@@ -38,7 +39,7 @@ import {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const NOTICE = "History is kept on this Mac only.";
+const NOTICE = `History is kept on ${thisComputer()} only.`;
 
 function absoluteTime(secs: number): string {
   return new Date(secs * 1000).toLocaleString();

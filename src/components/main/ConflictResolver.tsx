@@ -60,6 +60,7 @@ import {
   type SessionPayload,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { thisComputer } from "@/lib/os";
 
 const RESULT_DEFAULT = 180;
 const RESULT_MIN = 80;
@@ -604,7 +605,7 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
           {rel}
         </span>
         <span className="shrink-0 text-xs text-muted-foreground">
-          this Mac vs {device}
+          {`${thisComputer()} vs ${device}`}
         </span>
         <div className="ml-auto flex min-w-0 items-center gap-1">
           {sides && sides.cloud.length > 1
@@ -663,10 +664,10 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
         <div className="flex min-h-0 flex-1 items-center justify-center px-6">
           <div className="flex w-full max-w-lg gap-3">
             <BinaryCard
-              label="THIS MAC"
-              device="this Mac"
+              label={thisComputer().toUpperCase()}
+              device={thisComputer()}
               bytes={sides?.mine.bytesLen ?? 0}
-              actionLabel="Keep this Mac"
+              actionLabel={`Keep ${thisComputer()}`}
               disabled={locked}
               onKeep={() => {
                 void handleBinary("mine");
@@ -688,7 +689,7 @@ export function ConflictResolver({ slug, rel, onClose }: ConflictResolverProps) 
         <>
           <div className="grid shrink-0 grid-cols-2 border-b border-border text-label text-muted-foreground">
             <div className="flex items-center justify-between gap-2 px-pad-x py-1">
-              THIS MAC
+              {thisComputer().toUpperCase()}
               <Button variant="ghost" size="xs" onClick={() => handleKeepAll("a")}>
                 Keep all
               </Button>
