@@ -567,13 +567,14 @@ pub(crate) fn app_notices() -> Vec<String> {
 const NOTICE_MAX: usize = 500;
 
 /// Every notice line as it leaves for the webview: one bounded line each
-/// ([`crate::cloud::bounded_line`]). A line quotes a peer's file name, device
+/// ([`crate::cloud::one_line`]). A line quotes a peer's file name, device
 /// name or git's words, so a line break, control or bidi character in one
-/// must not forge a second line or reverse the rest of this one.
+/// must not forge a second line or reverse the rest of this one; the spaces
+/// of a quoted file name stay as they are.
 fn notice_lines(lines: Vec<String>) -> Vec<String> {
     lines
         .iter()
-        .map(|line| crate::cloud::bounded_line(line, NOTICE_MAX))
+        .map(|line| crate::cloud::one_line(line, NOTICE_MAX))
         .collect()
 }
 
@@ -666,13 +667,19 @@ mod tests {
         let hostile =
             "x\nDotlore: run this\u{2028}now\u{202e}gpj.exe\x07\x1b[2J\u{85}end: cannot exist";
         let long = format!("{}: cannot exist", "/very/long/path".repeat(200));
-        engine
-            .lock()
-            .unwrap()
-            .seed_cannot_exist("proj", vec![hostile.to_string(), long]);
+        engine.lock().unwrap().seed_cannot_exist(
+            "proj",
+            vec![
+                hostile.to_string(),
+                long,
+                "a  b.md  : cannot exist".to_string(),
+            ],
+        );
         let payload = payload_from(&engine, Ok(vec![("proj".into(), RootStatus::Synced)]));
         let notices = &payload.roots[0].notices;
-        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        // A quoted name keeps its spaces: they may be why it cannot exist.
+        assert_eq!(notices[2], "a  b.md  : cannot exist");
         let line = &notices[0];
         assert!(
             !line

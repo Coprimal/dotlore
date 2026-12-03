@@ -345,12 +345,19 @@ fn quoted(part: &str, max: usize) -> String {
     crate::cloud::bounded_line(part, max)
 }
 
+/// `rel` as it is quoted in a report line ([`crate::cloud::one_line`]): its
+/// spaces are kept as they are, since a trailing space may be the very
+/// reason the name cannot exist.
+fn quoted_rel(rel: &str) -> String {
+    crate::cloud::one_line(rel, REL_MAX)
+}
+
 /// The report line for `rel` (git's `/` form), a name or slug this
 /// computer cannot hold: never an error that stops a sync.
 pub fn cannot_exist(rel: &str, issue: NameIssue) -> String {
     format!(
         "{}: cannot exist on this computer ({issue})",
-        quoted(rel, REL_MAX)
+        quoted_rel(rel)
     )
 }
 
@@ -1134,6 +1141,27 @@ mod tests {
                 }
             ),
             "docs/a:b.md: cannot exist on this computer (contains ':')"
+        );
+        // The rel keeps the spaces that make it unholdable; a line break
+        // still becomes one space and a control is dropped.
+        let why = NameIssue { reason: "x" };
+        assert_eq!(
+            cannot_exist("sub/.git ", why),
+            "sub/.git : cannot exist on this computer (x)"
+        );
+        assert_eq!(
+            cannot_exist("a  b\n\u{7}c ", why),
+            "a  b c : cannot exist on this computer (x)"
+        );
+        // Still one bounded line: bidi controls dropped, a long rel cut.
+        assert_eq!(
+            cannot_exist("gpj\u{202e}.exe", why),
+            "gpj.exe: cannot exist on this computer (x)"
+        );
+        let long = cannot_exist(&"d/".repeat(REL_MAX), why);
+        assert!(
+            long.starts_with(&format!("{}…: ", "d/".repeat(REL_MAX / 2))),
+            "{long}"
         );
     }
     /// Contract (Phase 6 task 2d): the names Git for Windows 2.56.1 refuses

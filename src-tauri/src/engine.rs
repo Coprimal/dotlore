@@ -1915,8 +1915,10 @@ impl Engine {
     /// Live files come from the same include-list walk as `mirror::walk`.
     /// Over-limit files never reach staging, so they are listed here as
     /// `TooLarge`. Staged paths with no live file (or a missing root) are
-    /// `Pending`. A path with an incoming change in the held ledger is
-    /// `Held`, whether or not its live file exists. A file a locked mirror
+    /// `Pending`, except, on Windows, a name this computer cannot hold, which
+    /// is left out ([`Engine::cannot_exist`] reports it). A path with an
+    /// incoming change in the held ledger is `Held`, whether or not its live
+    /// file exists. A file a locked mirror
     /// pass could not compare with its staged envelope
     /// (`MirrorReport::locked`) has no incoming change waiting and no
     /// record outside that pass, so it lists as usual.
@@ -1929,18 +1931,47 @@ impl Engine {
         let ignore = repo.ignore_text(&self.home_dir);
         let guard = repo.reinclude_guard()?;
         let limits = Limits::from_config(&self.cfg);
-        let staged = repo.git.ok(&["ls-files", "-z"])?;
+        #[cfg(not(windows))]
+        let staged: Vec<String> = repo
+            .git
+            .ok(&["ls-files", "-z"])?
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        // Windows: a name this computer cannot hold (the set `cannot_exist`
+        // reports: case collisions and non-UTF-8 names included, so judged
+        // on git's raw bytes) is a notice line, never a file left `Pending`.
+        #[cfg(windows)]
+        let staged: Vec<String> = {
+            let out = repo.git.run(&["ls-files", "-z"])?;
+            if !out.status.success() {
+                bail!(
+                    "git ls-files failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            let raw: Vec<&[u8]> = out
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|n| !n.is_empty())
+                .collect();
+            let unheld = crate::portable::Excluded::of(raw.iter().copied());
+            raw.into_iter()
+                .filter(|n| unheld.issue(n).is_none())
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .collect()
+        };
         let held = repo.held()?;
         let live_path = root.path.clone();
         let matcher = self.sensitive_matcher();
         drop(g);
 
         let staged: Vec<String> = staged
-            .split('\0')
-            .filter(|s| !s.is_empty())
+            .into_iter()
             .filter(|s| !is_internal(s))
             .filter(|s| crate::portable::rel_path(s).is_ok_and(|p| entries.contains_rel(&p)))
-            .map(|s| s.to_string())
             .collect();
 
         let mut by_rel = BTreeMap::new();
@@ -7312,6 +7343,87 @@ mod tests {
                 state: FileSync::Pending,
                 sensitivity: None,
             }]
+        );
+    }
+
+    /// Bug regression (Windows): a peer's staged name this computer cannot
+    /// hold (`docs/CON.md`, `docs/trail.`) is reported by `cannot_exist`,
+    /// never listed as a tracked file left `Pending` forever. An ordinary
+    /// staged path with no live file (`docs/ghost.md`) still lists.
+    #[cfg(windows)]
+    #[test]
+    fn tracked_files_leaves_out_a_staged_name_this_computer_cannot_hold() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        write(&a, "docs/a.md", b"a\n");
+        add(&mut a);
+        a.engine.sync_root("proj-claude").unwrap();
+        fs::remove_file(a.root.path().join("CLAUDE.md")).unwrap();
+        let repo = staging_repo(&a);
+        let oid = repo.git.ok(&["rev-parse", "HEAD:CLAUDE.md"]).unwrap();
+        for rel in [
+            "docs/CON.md",
+            "docs/trail.",
+            "docs/Dup.md",
+            "docs/dup.md",
+            "docs/ghost.md",
+        ] {
+            let info = format!("100644,{oid},{rel}");
+            repo.git
+                .ok(&[
+                    "-c",
+                    "core.protectNTFS=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &info,
+                ])
+                .unwrap();
+        }
+        // A name that is not UTF-8 goes in as raw bytes.
+        let mut info = format!("100644 {oid}\t").into_bytes();
+        info.extend_from_slice(b"docs/caf\xe9.md\0");
+        let out = repo
+            .git
+            .run_input(
+                &[
+                    "-c",
+                    "core.protectNTFS=false",
+                    "update-index",
+                    "-z",
+                    "--index-info",
+                ],
+                &info,
+            )
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        repo.git
+            .ok(&["commit", "-q", "-m", &format!("local {}", repo.id8())])
+            .unwrap();
+
+        assert_eq!(
+            a.engine.tracked_files("proj-claude").unwrap(),
+            vec![
+                TrackedFile {
+                    rel: "CLAUDE.md".into(),
+                    bytes: 0,
+                    state: FileSync::Pending,
+                    sensitivity: None,
+                },
+                TrackedFile {
+                    rel: "docs/a.md".into(),
+                    bytes: 2,
+                    state: FileSync::Synced,
+                    sensitivity: None,
+                },
+                TrackedFile {
+                    rel: "docs/ghost.md".into(),
+                    bytes: 0,
+                    state: FileSync::Pending,
+                    sensitivity: None,
+                },
+            ]
         );
     }
 

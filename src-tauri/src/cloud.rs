@@ -1048,6 +1048,23 @@ pub fn bounded_line(s: &str, max: usize) -> String {
     format!("{head}…")
 }
 
+/// [`bounded_line`] without the collapse: each whitespace character becomes
+/// one space, never trimmed or merged with its neighbours, for text that
+/// quotes a file name whose spaces are part of it (a trailing space can be
+/// the very reason a name cannot exist on Windows).
+pub fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s
+        .chars()
+        .filter(|c| (!c.is_control() || c.is_whitespace()) && !is_bidi_control(*c))
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let head: String = flat.chars().take(max).collect();
+    format!("{head}…")
+}
+
 /// The bidi controls, which `char::is_control` misses: that one is category
 /// Cc, and these are Cf. A U+202E anywhere in a name or a path reverses the
 /// rendered remainder of the line it is printed on, which is enough to make
