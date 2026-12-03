@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/tooltip";
 import { uniqueConflictRels } from "@/lib/conflicts";
 import { cloudUpload, conflicts as fetchConflicts, syncNow } from "@/lib/ipc";
+import { thisComputer } from "@/lib/os";
 import { useRoots, useSyncing, useTaskLabel, type SeedingRoot } from "@/lib/roots";
 import type { RootRow, RootStatus, UploadState } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -377,7 +378,7 @@ export function Footer() {
                 className="inline-flex shrink-0"
                 aria-label={
                   encryption.unlocked
-                    ? "Encryption is on — unlocked on this Mac"
+                    ? `Encryption is on — unlocked on ${thisComputer()}`
                     : "Encryption is on — locked"
                 }
               />
@@ -389,7 +390,7 @@ export function Footer() {
             Encryption is on: sensitive files are encrypted before they go into
             the cloud folder.{" "}
             {encryption.unlocked
-              ? "Unlocked on this Mac."
+              ? `Unlocked on ${thisComputer()}.`
               : "Locked: unlock Dotlore to receive or view sensitive changes."}
           </TooltipContent>
         </Tooltip>

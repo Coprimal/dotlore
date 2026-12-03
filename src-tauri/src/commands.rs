@@ -2741,8 +2741,12 @@ impl Gate {
         if self.locked() {
             return LOCKED_ERROR.to_string();
         }
+        #[cfg(target_os = "macos")]
+        const THIS_DEVICE: &str = "this Mac";
+        #[cfg(not(target_os = "macos"))]
+        const THIS_DEVICE: &str = "this PC";
         front_msg(format!(
-            "{} is encrypted with a key this Mac does not hold",
+            "{} is encrypted with a key {THIS_DEVICE} does not hold",
             rel.display()
         ))
     }

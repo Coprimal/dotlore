@@ -1,3 +1,5 @@
+import { computers, menuBarName, menuBarTitle, thisComputer } from "@/lib/os";
+
 /** Where the legend card sits relative to its target; `center` has no target. */
 export type TourPlacement = "right" | "left" | "top" | "bottom" | "center";
 
@@ -28,7 +30,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     id: "add-project",
     title: "Add a project",
-    text: "Pick a project folder on this Mac. Dotlore starts syncing its AI config, such as CLAUDE.md and .claude/, without touching the project's git history.",
+    text: `Pick a project folder on ${thisComputer()}. Dotlore starts syncing its AI config, such as CLAUDE.md and .claude/, without touching the project's git history.`,
     placement: "right",
   },
   {
@@ -52,7 +54,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     id: "file-viewer",
     title: "File viewer",
-    text: "Read the selected file here. When two Macs changed the same file, this is where you choose what to keep.",
+    text: `Read the selected file here. When two ${computers()} changed the same file, this is where you choose what to keep.`,
     placement: "left",
   },
   {
@@ -70,7 +72,7 @@ export const TOUR_STEPS: TourStep[] = [
   {
     id: "attention",
     title: "Errors and conflicts",
-    text: "These items appear only when something needs you: a project that stopped syncing, or a file changed on two Macs at once.",
+    text: `These items appear only when something needs you: a project that stopped syncing, or a file changed on two ${computers()} at once.`,
     placement: "right",
   },
   {
@@ -87,8 +89,8 @@ export const TOUR_STEPS: TourStep[] = [
   },
   {
     id: "menu-bar",
-    title: "Menu bar",
-    text: "Dotlore keeps running in the menu bar when the window is closed. Its menu opens the window, syncs now, locks or unlocks encrypted files, and quits Dotlore.",
+    title: menuBarTitle(),
+    text: `Dotlore keeps running in the ${menuBarName()} when the window is closed. Its menu opens the window, syncs now, locks or unlocks encrypted files, and quits Dotlore.`,
     placement: "center",
     extra: "menu-bar",
   },

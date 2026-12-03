@@ -9,6 +9,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { BLOCKED, forgetRoot } from "@/lib/ipc";
+import { computers, thisComputer } from "@/lib/os";
 import { useRoots } from "@/lib/roots";
 
 type RemoveRootAlertProps = {
@@ -44,9 +45,7 @@ export function RemoveRootAlert({
         <AlertDialogHeader>
           <AlertDialogTitle>Remove from Dotlore?</AlertDialogTitle>
           <AlertDialogDescription>
-            Dotlore will stop syncing {name} and hide it on this Mac. Files stay
-            on disk, and its copy in the cloud stays for your other Macs. To keep
-            it on Dotlore without syncing, unlink it instead.
+            {`Dotlore will stop syncing ${name} and hide it on ${thisComputer()}. Files stay on disk, and its copy in the cloud stays for your other ${computers()}. To keep it on Dotlore without syncing, unlink it instead.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

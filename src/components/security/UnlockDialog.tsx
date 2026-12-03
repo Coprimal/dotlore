@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/tooltip";
 import { errorMessage } from "@/lib/errors";
 import { unlock } from "@/lib/ipc";
+import { computers } from "@/lib/os";
 import { useRoots } from "@/lib/roots";
 import {
   listenOpenUnlock,
@@ -171,12 +172,7 @@ export function UnlockDialog({
               {forgotOpen && (
                 <div className="flex flex-col items-start gap-2 rounded-2xl bg-muted/40 p-3 text-xs ring-1 ring-foreground/5">
                   <p>
-                    The password cannot be recovered, and Dotlore cannot
-                    decrypt the cloud copy without it. The only fix is to wipe
-                    the cloud copy and sync again with a new password. Files on
-                    your Macs are not touched by a wipe: your other Macs sync
-                    again, and any copy that differs shows up as a conflict
-                    file.
+                    {`The password cannot be recovered, and Dotlore cannot decrypt the cloud copy without it. The only fix is to wipe the cloud copy and sync again with a new password. Files on your ${computers()} are not touched by a wipe: your other ${computers()} sync again, and any copy that differs shows up as a conflict file.`}
                   </p>
                   <TipButton
                     label="Wipe and set a new password…"

@@ -17,6 +17,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { isWindows } from "@/lib/os";
 import { cn } from "@/lib/utils";
 
 import { IconLegend } from "./IconLegend";
@@ -420,7 +421,7 @@ export function TourOverlay({ onEnd, steps = TOUR_STEPS }: TourOverlayProps) {
             {step.text}
           </p>
         </div>
-        {step.extra === "menu-bar" ? <MenuBarPicture /> : null}
+        {step.extra === "menu-bar" && !isWindows ? <MenuBarPicture /> : null}
         {legend ? (
           // Focusable so the keyboard can scroll it in a small window.
           <div

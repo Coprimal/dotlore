@@ -26,6 +26,7 @@ import {
   wipeCloudData,
   type WipeOptions,
 } from "@/lib/ipc";
+import { anotherComputer, computer, computers, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import {
   cloudChangedNotice,
@@ -37,7 +38,7 @@ import {
 export const MIN_PASSWORD_CHARS = 10;
 
 export const FORGOT_PASSWORD_COPY =
-  "If you forget this password, the only fix is to wipe the cloud copy and sync again from your Macs. Files on your Macs are not touched by a wipe.";
+  `If you forget this password, the only fix is to wipe the cloud copy and sync again from your ${computers()}. Files on your ${computers()} are not touched by a wipe.`;
 
 export const UNDERSTAND_LABEL =
   "I understand that a forgotten password means wiping and syncing again";
@@ -254,7 +255,7 @@ export function WipeCloudDataAlert({
       }
       if (request.encrypt && report.key_wrap_published === false) {
         reportError(
-          "Encryption is on, but the key is not in the cloud folder yet, so your other Macs cannot unlock. Dotlore will retry.",
+          `Encryption is on, but the key is not in the cloud folder yet, so your other ${computers()} cannot unlock. Dotlore will retry.`,
         );
       }
     } catch (err) {
@@ -270,10 +271,7 @@ export function WipeCloudDataAlert({
         <AlertDialogHeader>
           <AlertDialogTitle>Wipe all synced data?</AlertDialogTitle>
           <AlertDialogDescription>
-            This deletes everything Dotlore has synced to your cloud folder,
-            for every machine, and rebuilds each project from what it tracks
-            now. Files in your projects are not touched. Your other Macs
-            sync again by themselves once they run an up-to-date Dotlore.
+            {`This deletes everything Dotlore has synced to your cloud folder, for every machine, and rebuilds each project from what it tracks now. Files in your projects are not touched. Your other ${computers()} sync again by themselves once they run an up-to-date Dotlore.`}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <div className="flex flex-col gap-3 text-sm">
@@ -300,24 +298,18 @@ export function WipeCloudDataAlert({
             <>
               {!compareAndSet && (
                 <p className="text-xs text-size-warning">
-                  This replaces the encryption key for every Mac, including a
-                  key another Mac set moments ago.
+                  {`This replaces the encryption key for every ${computer()}, including a key ${anotherComputer()} set moments ago.`}
                 </p>
               )}
               <ul className="flex list-disc flex-col gap-1 pl-4 text-xs text-muted-foreground">
                 <li>
-                  Every project's cloud copy and history is deleted and
-                  republished. Files on this Mac are not touched.
+                  {`Every project's cloud copy and history is deleted and republished. Files on ${thisComputer()} are not touched.`}
                 </li>
                 <li>
-                  Other Macs sync again by themselves after they update
-                  Dotlore.
+                  {`Other ${computers()} sync again by themselves after they update Dotlore.`}
                 </li>
                 <li>
-                  Old password keys, and anything an outdated Mac uploads, stay
-                  in the cloud until the next wipe. A Mac that stays offline
-                  through the whole change may upload its old history once;
-                  the next wipe removes that too.
+                  {`Old password keys, and anything an outdated ${computer()} uploads, stay in the cloud until the next wipe. A ${computer()} that stays offline through the whole change may upload its old history once; the next wipe removes that too.`}
                 </li>
                 <li>
                   File names, sizes and change times stay visible to your
@@ -328,18 +320,13 @@ export function WipeCloudDataAlert({
                   encrypted.
                 </li>
                 <li>
-                  Anyone who can write to your cloud folder could turn
-                  encryption off or change the key. Your other Macs then show
-                  a notice naming the Mac the change claims to come from, but
-                  the Mac it names may show none.
+                  {`Anyone who can write to your cloud folder could turn encryption off or change the key. Your other ${computers()} then show a notice naming the ${computer()} the change claims to come from, but the ${computer()} it names may show none.`}
                 </li>
               </ul>
               {outdated.length > 0 && (
                 <div className="rounded-2xl bg-muted/40 p-3 text-xs ring-1 ring-foreground/5">
                   <p className="text-size-warning">
-                    These Macs have not updated Dotlore yet and cannot read
-                    encrypted files. Until they update, they may keep uploading
-                    readable copies:
+                    {`These ${computers()} have not updated Dotlore yet and cannot read encrypted files. Until they update, they may keep uploading readable copies:`}
                   </p>
                   <ul className="mt-1 list-disc pl-4">
                     {outdated.map((name) => (

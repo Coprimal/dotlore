@@ -4,6 +4,7 @@ import {
   CircleAlert,
   Eye,
   EyeOff,
+  Info,
   KeyRound,
   LayoutGrid,
   Plus,
@@ -550,11 +551,16 @@ export function Sidebar() {
         <div data-tour="attention" className="flex flex-col gap-0.5">
         {(errors > 0 || notices > 0) && (
           <SidebarItem
-            label="Errors"
+            label={errors > 0 ? "Errors" : "Notices"}
             selected={view === "errors"}
             count={errors}
             leading={
-              <CircleAlert aria-hidden className="size-4 shrink-0 text-status-error" />
+              errors > 0 ? (
+                <CircleAlert aria-hidden className="size-4 shrink-0 text-status-error" />
+              ) : (
+                // Notices only: nothing stopped, so no error look.
+                <Info aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+              )
             }
             onClick={showErrors}
           />

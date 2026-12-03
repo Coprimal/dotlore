@@ -19,6 +19,7 @@ import {
   setEncryptionChoice,
   wipeCloudData,
 } from "@/lib/ipc";
+import { anotherComputer, computers, thisComputer } from "@/lib/os";
 import { useRoots } from "@/lib/roots";
 import {
   isAlreadyDecided,
@@ -95,7 +96,7 @@ export async function runConfirm(
     }
     if (report.key_wrap_published === false) {
       deps.warn?.(
-        "Encryption is on, but the key is not in the cloud folder yet, so your other Macs cannot unlock. Dotlore will retry.",
+        `Encryption is on, but the key is not in the cloud folder yet, so your other ${computers()} cannot unlock. Dotlore will retry.`,
       );
     }
     return { open: false };
@@ -191,9 +192,9 @@ export function EncryptionChoice({
     <div className="flex flex-col gap-3 text-sm">
       <ul className="flex list-disc flex-col gap-1 pl-4 text-xs text-muted-foreground">
         <li>Encryption is turned on with one password.</li>
-        <li>Sensitive files are encrypted before they leave this Mac.</li>
-        <li>Files on your Macs stay readable for your AI tools.</li>
-        <li>To receive a sensitive change from another Mac, unlock Dotlore.</li>
+        <li>{`Sensitive files are encrypted before they leave ${thisComputer()}.`}</li>
+        <li>{`Files on your ${computers()} stay readable for your AI tools.`}</li>
+        <li>{`To receive a sensitive change from ${anotherComputer()}, unlock Dotlore.`}</li>
         <li>While locked, only those files wait; everything else syncs.</li>
       </ul>
       <div
@@ -213,7 +214,7 @@ export function EncryptionChoice({
           <span className="flex flex-col">
             Encrypt sensitive files (recommended)
             <span className="text-xs text-muted-foreground">
-              Only your Macs, with the password, can read them.
+              {`Only your ${computers()}, with the password, can read them.`}
             </span>
           </span>
         </label>
@@ -237,15 +238,13 @@ export function EncryptionChoice({
             <>
               <ul className="flex list-disc flex-col gap-1 pl-4 text-xs text-muted-foreground">
                 <li>The cloud copy of every project is rebuilt encrypted.</li>
-                <li>Files on this Mac are not touched.</li>
-                <li>Other Macs sync again after they update Dotlore.</li>
+                <li>{`Files on ${thisComputer()} are not touched.`}</li>
+                <li>{`Other ${computers()} sync again after they update Dotlore.`}</li>
               </ul>
               {outdated.length > 0 && (
                 <div className="rounded-2xl bg-muted/40 p-3 text-xs ring-1 ring-foreground/5">
                   <p className="text-size-warning">
-                    These Macs have not updated Dotlore yet and cannot read
-                    encrypted files. Until they update, they may keep uploading
-                    readable copies:
+                    {`These ${computers()} have not updated Dotlore yet and cannot read encrypted files. Until they update, they may keep uploading readable copies:`}
                   </p>
                   <ul className="mt-1 list-disc pl-4">
                     {outdated.map((name) => (

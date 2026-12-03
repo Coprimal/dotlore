@@ -317,7 +317,11 @@ fn single_instance(home: &Path) -> Option<File> {
     match file.try_lock() {
         Ok(()) => Some(file),
         Err(TryLockError::WouldBlock) => {
-            eprintln!("dotlore: already running — use the menu bar item");
+            #[cfg(target_os = "macos")]
+            const ALREADY_RUNNING: &str = "dotlore: already running — use the menu bar item";
+            #[cfg(not(target_os = "macos"))]
+            const ALREADY_RUNNING: &str = "dotlore: already running — use the system tray item";
+            eprintln!("{ALREADY_RUNNING}");
             std::process::exit(0);
         }
         Err(TryLockError::Error(e)) => {

@@ -423,6 +423,11 @@ fn disabled(
     MenuItem::with_id(app, id, text, false, None::<&str>)
 }
 
+#[cfg(target_os = "macos")]
+const GIT_MISSING: &str = "git not found — run: xcode-select --install";
+#[cfg(not(target_os = "macos"))]
+const GIT_MISSING: &str = "git not found — install Git for Windows from git-scm.com, then retry";
+
 /// Menu rows: `Some(label)` or `None` for a separator. Warnings first, then
 /// the actions ("Unlock…" or "Lock now" among them while encryption is on),
 /// Settings, the about/update-check pair, and finally Quit — and
@@ -431,9 +436,7 @@ fn disabled(
 pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
     let mut items = Vec::new();
     if view.git_missing {
-        items.push(Some(
-            "git not found — run: xcode-select --install".to_string(),
-        ));
+        items.push(Some(GIT_MISSING.to_string()));
     }
     if view.no_provider {
         items.push(Some("No cloud folder set".to_string()));
@@ -526,7 +529,7 @@ mod tests {
         assert_eq!(
             menu_labels(&s),
             vec![
-                Some("git not found — run: xcode-select --install".into()),
+                Some(GIT_MISSING.into()),
                 Some("No cloud folder set".into()),
                 Some("Error: cycle failed".into()),
                 None,
@@ -540,6 +543,13 @@ mod tests {
                 None,
                 Some("Quit Dotlore".into()),
             ]
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(GIT_MISSING, "git not found — run: xcode-select --install");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            GIT_MISSING,
+            "git not found — install Git for Windows from git-scm.com, then retry"
         );
     }
 

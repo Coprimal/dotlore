@@ -48,6 +48,7 @@ import {
   setEncryptionChoice,
   setLockPolicy,
 } from "@/lib/ipc";
+import { computers, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import {
   cloudChangedNotice,
@@ -251,7 +252,7 @@ export function EncryptionSettings() {
         <p className="text-xs text-muted-foreground">
           {status.enabled
             ? `Sensitive files are encrypted in the cloud folder. ${
-                status.unlocked ? "Unlocked on this Mac." : "Locked on this Mac."
+                status.unlocked ? `Unlocked on ${thisComputer()}.` : `Locked on ${thisComputer()}.`
               }`
             : "Sensitive files are stored readable in the cloud folder."}
         </p>
@@ -272,7 +273,7 @@ export function EncryptionSettings() {
             <span className="flex flex-col">
               Encrypt sensitive files (recommended)
               <span className="text-xs text-muted-foreground">
-                Only your Macs, with the password, can read them.
+                {`Only your ${computers()}, with the password, can read them.`}
               </span>
             </span>
           </label>
@@ -518,8 +519,7 @@ function ChangePasswordDialog({
         <DialogHeader>
           <DialogTitle>Change password</DialogTitle>
           <DialogDescription>
-            Your other Macs use the new password once they sync. The old
-            password keeps working on the cloud copy until the next wipe.
+            {`Your other ${computers()} use the new password once they sync. The old password keeps working on the cloud copy until the next wipe.`}
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-2">

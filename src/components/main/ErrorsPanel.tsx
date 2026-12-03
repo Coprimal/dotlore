@@ -22,6 +22,7 @@ import {
   type ErrorLogEntry,
 } from "@/lib/ipc";
 import { compareRoots } from "@/lib/order";
+import { anotherComputer, gitMissingRemedy, thisComputer } from "@/lib/os";
 import { hasError, useRoots, useSyncing } from "@/lib/roots";
 import type { RootRow } from "@/lib/types";
 
@@ -42,9 +43,9 @@ function errorRemedy(row: RootRow): string {
     case "RootMissing":
       return "The project folder was moved or deleted. Put it back at this path and retry. If it moved, unlink it, then link it again from its new location in the sidebar. Its synced files stay in the cloud either way.";
     case "GitMissing":
-      return "Dotlore needs the system git. Install the Xcode Command Line Tools (xcode-select --install), then retry.";
+      return gitMissingRemedy();
     default:
-      return "Do what the message asks, then retry. If this Mac's copy is out of date or damaged, for example after another Mac wiped the cloud data, Recover rebuilds it from the cloud.";
+      return `Do what the message asks, then retry. If ${thisComputer()}'s copy is out of date or damaged, for example after ${anotherComputer()} wiped the cloud data, Recover rebuilds it from the cloud.`;
   }
 }
 
@@ -161,7 +162,7 @@ function ErrorItem({ row }: { row: RootRow }) {
                 Unlink
               </TooltipTrigger>
               <TooltipContent>
-                Stop syncing on this Mac. The project stays on Dotlore, ready to link to a folder.
+                {`Stop syncing on ${thisComputer()}. The project stays on Dotlore, ready to link to a folder.`}
               </TooltipContent>
             </Tooltip>
             <Tooltip>
@@ -179,7 +180,7 @@ function ErrorItem({ row }: { row: RootRow }) {
                 Remove from Dotlore
               </TooltipTrigger>
               <TooltipContent>
-                Stop syncing and hide the project on this Mac. The cloud copy stays.
+                {`Stop syncing and hide the project on ${thisComputer()}. The cloud copy stays.`}
               </TooltipContent>
             </Tooltip>
           </>

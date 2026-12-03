@@ -1,4 +1,5 @@
 import { errorMessage } from "./errors";
+import { anotherComputer } from "./os";
 import { call, on, type UnlistenFn } from "./tauri-gate";
 
 /** Mirrors `engine::RootStatus` (`#[serde(tag = "kind", content = "detail")]`). */
@@ -305,7 +306,7 @@ export function isAlreadyDecided(message: string): boolean {
 
 /** What a closed dialog shows for a stale choice or wipe: a notice, not an error. */
 export const CLOUD_CHANGED_NOTICE =
-  "The cloud folder changed on another Mac — review and try again";
+  `The cloud folder changed on ${anotherComputer()} — review and try again`;
 
 /** [`CLOUD_CHANGED_NOTICE`] for an [`isAlreadyDecided`] refusal, else `null`. */
 export function cloudChangedNotice(err: unknown): string | null {

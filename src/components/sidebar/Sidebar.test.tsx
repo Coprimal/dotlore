@@ -160,7 +160,9 @@ describe("Sidebar Errors row", () => {
       notices: ["a:b.md: cannot exist on this computer (starts with a drive prefix)"],
     };
     const { html } = renderSidebar({ roots: [row] });
-    expect(html).toContain(">Errors<");
+    expect(html).toContain(">Notices<");
+    expect(html).not.toContain(">Errors<");
+    expect(html).not.toContain("text-status-error");
   });
 });
 

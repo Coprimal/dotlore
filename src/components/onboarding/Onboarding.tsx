@@ -29,6 +29,7 @@ import {
   listenSession,
   listenStatus,
 } from "@/lib/ipc";
+import { computers, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import {
   undecided,
@@ -464,7 +465,7 @@ function EncryptionStep({
     return (
       <StepCard
         title="Finishing setup"
-        description="Dotlore now adds the AI tools installed on this Mac."
+        description={`Dotlore now adds the AI tools installed on ${thisComputer()}.`}
         busy={finishing}
       >
         {errorLine}
@@ -492,13 +493,11 @@ function EncryptionStep({
     return (
       <StepCard
         title="Sensitive files are encrypted"
-        description="This cloud folder is encrypted. Enter the password to receive sensitive files on this Mac."
+        description={`This cloud folder is encrypted. Enter the password to receive sensitive files on ${thisComputer()}.`}
       >
         <div className="flex flex-col items-start gap-1 text-xs text-muted-foreground">
           <p>
-            If you forgot the password, the only fix is to wipe the cloud copy
-            and sync again from your Macs. Files on your Macs are not touched by
-            a wipe.
+            {`If you forgot the password, the only fix is to wipe the cloud copy and sync again from your ${computers()}. Files on your ${computers()} are not touched by a wipe.`}
           </p>
           <TipButton
             label="Forgot password?"
@@ -537,7 +536,7 @@ function EncryptionStep({
     return (
       <StepCard
         title="Encrypt sensitive files?"
-        description="Choose once for this cloud folder; your other Macs follow this choice. You can change it later in Settings."
+        description={`Choose once for this cloud folder; your other ${computers()} follow this choice. You can change it later in Settings.`}
       >
         <EncryptionChoice
           status={status}

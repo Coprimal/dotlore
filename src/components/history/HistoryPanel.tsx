@@ -26,6 +26,7 @@ import {
   reportError,
   restoreHistory,
 } from "@/lib/ipc";
+import { thisComputer } from "@/lib/os";
 import { useRoots } from "@/lib/roots";
 import {
   isLockedError,
@@ -37,7 +38,7 @@ import {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const NOTICE = "History is kept on this Mac only.";
+const NOTICE = `History is kept on ${thisComputer()} only.`;
 
 /** "Just now", "N min ago", "N h ago", "N d ago", then the date. */
 export function relativeTime(secs: number, now: Date): string {

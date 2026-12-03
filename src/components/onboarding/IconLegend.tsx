@@ -38,6 +38,7 @@ import { weightClass } from "@/components/tree/TreeNode";
 import { Badge } from "@/components/ui/badge";
 import { buttonVariants } from "@/components/ui/button";
 import { DEMO_CONFLICTS, DEMO_ROOT } from "@/lib/demo";
+import { anotherComputer, computer, computers } from "@/lib/os";
 import type { RootStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -84,10 +85,10 @@ const SYNC_STATE: LegendRow[] = [
   { sample: rootRow("Error"), meaning: "Project stopped syncing: an error or a missing folder" },
   { sample: fileDot("bg-status-synced"), meaning: "File synced" },
   { sample: fileDot("bg-status-pending"), meaning: "Pending: a change waiting for the next sync" },
-  { sample: fileDot("bg-status-conflict"), meaning: "File changed on two Macs: a conflict" },
+  { sample: fileDot("bg-status-conflict"), meaning: `File changed on two ${computers()}: a conflict` },
   {
     sample: icon(Unlink),
-    meaning: "A project from another Mac, not on this one yet: link it to a local folder",
+    meaning: `A project from ${anotherComputer()}, not on this one yet: link it to a local folder`,
   },
 ];
 
@@ -131,7 +132,7 @@ const MARKS: LegendRow[] = [
     sample: (
       <span className="font-mono text-xs text-foreground">{DEMO_CONFLICTS[0]?.sibling}</span>
     ),
-    meaning: "Conflict sibling: the other Mac's version, saved next to the file",
+    meaning: `Conflict sibling: the other ${computer()}'s version, saved next to the file`,
   },
   {
     sample: (

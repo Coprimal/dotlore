@@ -1,4 +1,5 @@
 import { ProviderChooser } from "@/components/setup/ProviderChooser";
+import { tagline } from "@/lib/os";
 
 export function ProviderSetup() {
   return (
@@ -8,9 +9,7 @@ export function ProviderSetup() {
           <h1 className="font-heading text-base font-medium text-foreground">
             Choose a cloud folder
           </h1>
-          <p className="text-sm text-muted-foreground">
-            Dotlore syncs your AI config between your Macs.
-          </p>
+          <p className="text-sm text-muted-foreground">{tagline()}</p>
           <p className="text-sm text-muted-foreground">
             Dotlore syncs through a folder you already sync — iCloud Drive,
             Google Drive, or any other.
