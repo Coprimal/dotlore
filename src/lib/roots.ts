@@ -1,6 +1,7 @@
 import { createContext, useContext, useSyncExternalStore } from "react";
 
 import { getWorkSnapshot, subscribeWork, type ErrorLogEntry } from "./ipc";
+import { pathSegments } from "./path";
 
 import type { LinkableRow, RootRow } from "./types";
 
@@ -69,6 +70,8 @@ export type RootsState = {
   cycling: boolean;
   /** Bumped each time a cycle ends, so open views reload what it changed. */
   cycleGen: number;
+  /** App-wide non-blocking report lines from the last status push (Windows). */
+  appNotices?: string[];
 };
 
 export type RootsContextValue = RootsState & {
@@ -188,19 +191,34 @@ export function errorTotal(rows: RootRow[], commandErrors: ErrorLogEntry[]): num
   return rows.filter(hasError).length + commandErrors.length;
 }
 
+/** Non-blocking report lines across linked roots plus the app-wide ones. */
+export function noticeTotal(rows: RootRow[], appNotices: string[] = []): number {
+  return (
+    rows.reduce((total, row) => total + (row.linked ? (row.notices?.length ?? 0) : 0), 0) +
+    appNotices.length
+  );
+}
+
 /** Last path segment, or the slug when the path has none. */
 export function folderName(path: string, slug: string): string {
-  const name = path.split("/").filter((part) => part.length > 0).at(-1);
+  const name = pathSegments(path).at(-1);
   return name && name.length > 0 ? name : slug;
 }
 
 /**
- * First component under `/Users/<name>` or `/home/<name>` starts with `.`.
- * Matches `Root::is_agent` closely enough to place an optimistic row.
+ * First component under `/Users/<name>`, `/home/<name>` or
+ * `C:\Users\<name>` starts with `.`. Matches `Root::is_agent` closely
+ * enough to place an optimistic row.
  */
 export function looksLikeAgent(path: string): boolean {
-  const parts = path.split("/").filter((part) => part.length > 0);
-  const atHome = parts[0] === "Users" || parts[0] === "home";
+  const parts = pathSegments(path);
+  // `C:\Users\x\.claude` → `C:`, `Users`, `x`, `.claude`: skip the drive.
+  const drive = /^[A-Za-z]:\\/.test(path);
+  if (drive) parts.shift();
+  // Windows names are case-insensitive: `c:\users\x` is the same folder.
+  const atHome = drive
+    ? parts[0]?.toLowerCase() === "users" || parts[0] === "home"
+    : parts[0] === "Users" || parts[0] === "home";
   const first = atHome ? parts[2] : undefined;
   return first !== undefined && first.startsWith(".");
 }
@@ -263,9 +281,14 @@ export function overlayStatuses(rows: RootRow[], live: RootRow[]): RootRow[] {
   return rows.map((row) => {
     const next = row.linked ? bySlug.get(row.slug) : undefined;
     // A rev-less payload (`notify`) carries no information: keep the last rev.
-    return next
-      ? { ...row, status: next.status, rev: next.rev ?? row.rev }
-      : row;
+    if (!next) return row;
+    const out = { ...row, status: next.status, rev: next.rev ?? row.rev };
+    // The same for the notices; a cycle's absent list means none.
+    if (next.rev != null) {
+      if (next.notices) out.notices = next.notices;
+      else delete out.notices;
+    }
+    return out;
   });
 }
 

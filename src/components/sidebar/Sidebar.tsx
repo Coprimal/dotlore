@@ -40,7 +40,7 @@ import {
 } from "@/lib/ipc";
 import { pickLocalPath } from "@/lib/pick";
 import { compareRoots } from "@/lib/order";
-import { conflictCount, conflictTotal, errorTotal, useRoots } from "@/lib/roots";
+import { conflictCount, conflictTotal, errorTotal, noticeTotal, useRoots } from "@/lib/roots";
 import { matchesRootQuery, useSidebarQuery } from "@/lib/sidebar-query";
 import { defaultSlug } from "@/lib/slug";
 import type { ConflictView, RootRow } from "@/lib/types";
@@ -265,10 +265,13 @@ export function Sidebar() {
     loadingRoots,
     commandErrors,
     trackedBySlug,
+    appNotices,
   } = useRoots();
   const { query, setQuery } = useSidebarQuery();
   const conflicts = conflictTotal(roots);
   const errors = errorTotal(roots, commandErrors);
+  // Non-blocking: they only open the Errors view, never add to its count.
+  const notices = noticeTotal(roots, appNotices);
   const [refreshingAgents, setRefreshingAgents] = useState(false);
   const refreshing = refreshingAgents || loadingRoots;
   const [collapsed, setCollapsed] = useState<string[]>(() =>
@@ -543,9 +546,9 @@ export function Sidebar() {
           }
           onClick={showStarred}
         />
-        {(errors > 0 || conflicts > 0) && (
+        {(errors > 0 || notices > 0 || conflicts > 0) && (
         <div data-tour="attention" className="flex flex-col gap-0.5">
-        {errors > 0 && (
+        {(errors > 0 || notices > 0) && (
           <SidebarItem
             label="Errors"
             selected={view === "errors"}

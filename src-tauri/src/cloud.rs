@@ -1029,6 +1029,25 @@ pub fn clean_name(s: &str) -> String {
         .collect()
 }
 
+/// Collapse `s` to one line of at most `max` characters, `…` appended when
+/// cut: C0/C1 controls and the bidi controls are dropped, and every run of
+/// whitespace (a line break, U+2028/U+2029 included) becomes one space. A
+/// legibility guard for text quoted from another device, not a spoofing
+/// filter: other format characters, homoglyphs and right-to-left script
+/// survive.
+pub fn bounded_line(s: &str, max: usize) -> String {
+    let printable: String = s
+        .chars()
+        .filter(|c| (!c.is_control() || c.is_whitespace()) && !is_bidi_control(*c))
+        .collect();
+    let flat = printable.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let head: String = flat.chars().take(max).collect();
+    format!("{head}…")
+}
+
 /// The bidi controls, which `char::is_control` misses: that one is category
 /// Cc, and these are Cf. A U+202E anywhere in a name or a path reverses the
 /// rendered remainder of the line it is printed on, which is enough to make

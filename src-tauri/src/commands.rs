@@ -45,7 +45,7 @@ use crate::trash::{self, TrashProject};
 use crate::login_item;
 #[cfg(windows)]
 use crate::login_win as login_item;
-use crate::state::{load_cfg, AppState, RootRow, Session, StatusPayload};
+use crate::state::{app_notices, load_cfg, AppState, RootRow, Session, StatusPayload};
 use crate::tray::one_line;
 use crate::updater;
 
@@ -1841,10 +1841,12 @@ fn status_payload(state: &AppState) -> StatusPayload {
                 .map(|root| RootRow::from_root(root, &state.home_dir, RootStatus::Checking))
                 .collect(),
             error: None,
+            notices: app_notices(),
         },
         Err(e) => StatusPayload {
             roots: Vec::new(),
             error: Some(one_line(&e)),
+            notices: app_notices(),
         },
     }
 }

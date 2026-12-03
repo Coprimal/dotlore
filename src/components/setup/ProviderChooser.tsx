@@ -19,7 +19,8 @@ import {
   reportError,
   setProvider,
 } from "@/lib/ipc";
-import { middleEllipsis } from "@/lib/path";
+import { isWindows } from "@/lib/os";
+import { middleEllipsis, pathSegments } from "@/lib/path";
 import { pickLocalPath } from "@/lib/pick";
 import { useRoots } from "@/lib/roots";
 
@@ -30,7 +31,7 @@ const ICLOUD = "icloud";
 const OTHER = "other";
 
 function mountName(path: string): string {
-  const name = path.split("/").filter(Boolean).pop();
+  const name = pathSegments(path).pop();
   return name && name.length > 0 ? name : path;
 }
 
@@ -52,6 +53,9 @@ export function ProviderChooser({ onApplied, onCancel }: ProviderChooserProps) {
   const { applyProvider, locked: appLocked } = useRoots();
   const [choice, setChoice] = useState<string | null>(null);
   const [mounts, setMounts] = useState<string[]>([]);
+  // macOS always has iCloud Drive; Windows only when iCloud for Windows made
+  // `~\iCloudDrive` (`icloud_dir` returns "" otherwise).
+  const [hasIcloud, setHasIcloud] = useState(!isWindows);
   // The folder the next apply commits to. Resolved while choosing, so the
   // button can say what it will do and stay disabled until it can do it.
   const [dir, setDir] = useState<string | null>(null);
@@ -64,6 +68,13 @@ export function ProviderChooser({ onApplied, onCancel }: ProviderChooserProps) {
       .catch((err) => {
         reportError(errorMessage(err, "Could not list cloud folders"));
       });
+    if (isWindows) {
+      void icloudDir()
+        .then((dir) => setHasIcloud(dir !== ""))
+        .catch(() => {
+          // Leave iCloud out rather than offer a folder that may not exist.
+        });
+    }
   }, []);
 
   /**
@@ -100,7 +111,9 @@ export function ProviderChooser({ onApplied, onCancel }: ProviderChooserProps) {
     setDir(null);
     if (next === ICLOUD) {
       void withLock(async () => {
-        setDir(await icloudDir());
+        // "" is no iCloud Drive (Windows only; never on macOS).
+        const d = await icloudDir();
+        setDir(d === "" ? null : d);
       });
       return;
     }
@@ -139,7 +152,7 @@ export function ProviderChooser({ onApplied, onCancel }: ProviderChooserProps) {
             value={choice ?? ""}
             onValueChange={(value) => chooseProvider(value)}
           >
-            {[ICLOUD, ...mounts, OTHER].map((id) => (
+            {[...(hasIcloud ? [ICLOUD] : []), ...mounts, OTHER].map((id) => (
               <DropdownMenuRadioItem key={id} value={id}>
                 {choiceLabel(id)}
               </DropdownMenuRadioItem>

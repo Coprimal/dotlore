@@ -1846,6 +1846,15 @@ impl Engine {
         lines
     }
 
+    /// Tests: keep `lines` as `slug`'s report, as a Windows cycle would.
+    #[cfg(test)]
+    pub(crate) fn seed_cannot_exist(&self, slug: &str, lines: Vec<String>) {
+        self.cannot_exist
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(slug.to_string(), lines);
+    }
+
     /// Whether the root's last cycle in this process skipped all git work
     /// on its clean mark.
     pub fn last_cycle_skipped(&self, slug: &str) -> bool {
@@ -3479,8 +3488,9 @@ impl Engine {
         (status, facts)
     }
 
-    /// Hash `status`, `facts`, the root's held count and the settings that
-    /// shape its file rows into its change key. No git; one file read.
+    /// Hash `status`, `facts`, the root's held count, its "cannot exist"
+    /// report lines and the settings that shape its file rows into its
+    /// change key. No git; one file read.
     fn set_change_key(&mut self, slug: &str, status: &RootStatus, facts: &CycleFacts) {
         self.record_change_key(slug, status, facts, true);
     }
@@ -3513,6 +3523,12 @@ impl Engine {
         // From the ledger file, never from `facts`: a skipped cycle rebuilds
         // those from the clean mark, and the count must not flip `rev` there.
         self.held_count(slug).ok().hash(&mut h);
+        // Only when there are any (never off Windows), so a Mac key is
+        // unchanged.
+        let cannot_exist = self.cannot_exist(slug);
+        if !cannot_exist.is_empty() {
+            cannot_exist.hash(&mut h);
+        }
         // Nothing above came from the live folder, yet the UI still lists it.
         if stuck
             && !facts.captured
@@ -6222,6 +6238,29 @@ mod tests {
             RootStatus::RootMissing
         );
         assert_ne!(a.engine.change_key("proj-claude").unwrap(), linked);
+    }
+
+    /// A "cannot exist on this computer" line moves the change key, so the
+    /// UI refreshes when one comes or goes; none leaves it as it was.
+    #[test]
+    fn the_change_key_moves_with_the_cannot_exist_lines() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        let key = |a: &mut Dev| {
+            a.engine
+                .set_change_key("proj", &RootStatus::Synced, &CycleFacts::default());
+            a.engine.change_key("proj").unwrap()
+        };
+        let none = key(&mut a);
+        assert_eq!(key(&mut a), none);
+        a.engine.seed_cannot_exist(
+            "proj",
+            vec!["a:b.md: cannot exist on this computer (contains \":\")".into()],
+        );
+        let one = key(&mut a);
+        assert_ne!(one, none);
+        a.engine.seed_cannot_exist("proj", Vec::new());
+        assert_eq!(key(&mut a), none);
     }
 
     /// The idle skip's gate: no mark, or any one condition broken, means a

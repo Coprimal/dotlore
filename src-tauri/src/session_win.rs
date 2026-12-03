@@ -50,7 +50,8 @@ const WTS_RETRY_TIMER: usize = 1;
 const WTS_RETRIES_MAX: u32 = 7;
 
 const WARNING_TITLE: &str = "Dotlore";
-const WARNING: &str = "Dotlore may not be able to detect screen lock or sleep on this computer, \
+pub(crate) const WARNING: &str =
+    "Dotlore may not be able to detect screen lock or sleep on this computer, \
 so \"On screen lock or sleep\" may not lock it automatically.";
 /// Appended to [`WARNING`] only when the key was dropped just now.
 const WARNING_LOCKED: &str = " Dotlore has locked now.";

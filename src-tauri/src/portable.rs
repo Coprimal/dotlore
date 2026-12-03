@@ -331,10 +331,27 @@ pub(crate) fn without_verbatim(path: &Path) -> Cow<'_, Path> {
     Cow::Owned(PathBuf::from(&text[4..]))
 }
 
+/// Longest quoted parts of a report line: `rel`, `device` and `why` come
+/// from another device or from git, so each is one bounded line of its own
+/// and cannot push the rest of the line out of view. `rel` gets the most
+/// room, since its tail names the file to rename; `device` matches
+/// [`crate::cloud::clean_name`].
+const REL_MAX: usize = 260;
+const DEVICE_MAX: usize = 64;
+const WHY_MAX: usize = 160;
+
+/// `part` as it is quoted in a report line ([`crate::cloud::bounded_line`]).
+fn quoted(part: &str, max: usize) -> String {
+    crate::cloud::bounded_line(part, max)
+}
+
 /// The report line for `rel` (git's `/` form), a name or slug this
 /// computer cannot hold: never an error that stops a sync.
 pub fn cannot_exist(rel: &str, issue: NameIssue) -> String {
-    format!("{rel}: cannot exist on this computer ({issue})")
+    format!(
+        "{}: cannot exist on this computer ({issue})",
+        quoted(rel, REL_MAX)
+    )
 }
 
 /// The report line for `rel`, a name in `device`'s newest bundle that
@@ -342,8 +359,9 @@ pub fn cannot_exist(rel: &str, issue: NameIssue) -> String {
 /// newer one renames or removes it. Never an error that stops a sync.
 pub fn waits_for_rename(rel: &str, issue: NameIssue, device: &str) -> String {
     format!(
-        "{}, changes from {device} wait until it is renamed",
-        cannot_exist(rel, issue)
+        "{}, changes from {} wait until it is renamed",
+        cannot_exist(rel, issue),
+        quoted(device, DEVICE_MAX)
     )
 }
 
@@ -352,7 +370,11 @@ pub fn waits_for_rename(rel: &str, issue: NameIssue, device: &str) -> String {
 /// git's own words. That bundle is held and tried again in the next cycle.
 /// Never an error that stops a sync.
 pub fn merge_waits(device: &str, why: &str) -> String {
-    format!("changes from {device} wait: git cannot merge them on this computer ({why})")
+    format!(
+        "changes from {} wait: git cannot merge them on this computer ({})",
+        quoted(device, DEVICE_MAX),
+        quoted(why, WHY_MAX)
+    )
 }
 
 /// Why Git for Windows refuses to put the raw tree name `name` in an index

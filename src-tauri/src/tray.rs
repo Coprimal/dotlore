@@ -14,7 +14,7 @@ use tauri::{App, AppHandle, Emitter, Listener, Manager};
 
 #[cfg(target_os = "macos")]
 use crate::about;
-use crate::cloud::is_bidi_control;
+use crate::cloud::bounded_line;
 use crate::daemon::Cmd;
 use crate::git;
 
@@ -480,16 +480,7 @@ pub fn menu_labels(view: &TrayView) -> Vec<Option<String>> {
 /// format characters, homoglyphs and right-to-left script all survive, and a
 /// bounded one-line label is the point rather than a canonical one.
 pub fn one_line(s: &str) -> String {
-    let printable: String = s
-        .chars()
-        .filter(|c| (!c.is_control() || c.is_whitespace()) && !is_bidi_control(*c))
-        .collect();
-    let flat = printable.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= LABEL_MAX {
-        return flat;
-    }
-    let head: String = flat.chars().take(LABEL_MAX).collect();
-    format!("{head}…")
+    bounded_line(s, LABEL_MAX)
 }
 
 #[cfg(test)]

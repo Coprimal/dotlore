@@ -2,13 +2,15 @@ import { useEffect, useState, type MouseEvent } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
+import { isWindows } from "@/lib/os";
 import { cn } from "@/lib/utils";
 
 import { TitleBarActions } from "./TitleBarActions";
 
 /**
- * Overlay titlebar: drag strip on the left (traffic lights sit here),
- * actions pinned to the far right. WKWebView ignores `data-tauri-drag-region`;
+ * Overlay titlebar: drag strip on the left (traffic lights sit here on
+ * macOS; Windows has a native title bar, so no inset), actions pinned to the
+ * far right. WKWebView ignores `data-tauri-drag-region`;
  * `startDragging()` is the supported path.
  */
 function handleMouseDown(e: MouseEvent) {
@@ -46,7 +48,11 @@ export function TitleBar({ className }: { className?: string }) {
       <div
         data-tauri-drag-region
         onMouseDown={handleMouseDown}
-        className="flex h-full min-w-0 flex-1 items-center gap-2 pl-24"
+        className={
+          isWindows
+            ? "flex h-full min-w-0 flex-1 items-center gap-2 pl-3"
+            : "flex h-full min-w-0 flex-1 items-center gap-2 pl-24"
+        }
       >
         <img
           src="/logo_256.png"

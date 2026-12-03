@@ -1,3 +1,5 @@
+import { pathSegments } from "./path";
+
 /** What the Google Drive client calls the account's own root. */
 const MY_DRIVE = "My Drive";
 
@@ -27,11 +29,25 @@ function matchService(
 }
 
 function basename(path: string): string | undefined {
-  return path.split("/").filter(Boolean).pop();
+  return pathSegments(path).pop();
+}
+
+/**
+ * The service a Windows provider folder belongs to: `~\iCloudDrive`,
+ * `~\OneDrive*`, `~\Dropbox` or Google Drive's `<drive>:\My Drive`.
+ */
+function windowsService(path: string): string | null {
+  if (/^[A-Za-z]:\\My Drive(\\|$)/.test(path)) return "Google Drive";
+  const top = /^[A-Za-z]:\\Users\\[^\\]+\\([^\\]+)/.exec(path)?.[1];
+  if (top === "iCloudDrive") return "iCloud";
+  if (top === "Dropbox") return "Dropbox";
+  if (top === "OneDrive" || top?.startsWith("OneDrive - ")) return "OneDrive";
+  return null;
 }
 
 /** The chooser label for a `~/Library/CloudStorage` mount name. */
 export function mountLabel(name: string): string {
+  if (name === MY_DRIVE) return "Google Drive";
   const service = matchService(name);
   if (service === null) return name;
   if (service.suffix === "" || service.suffix === service.key) {
@@ -59,5 +75,7 @@ export function serviceLabel(path: string): string {
   }
   const mount = /\/CloudStorage\/([^/]+)/.exec(path);
   if (mount?.[1]) return matchService(mount[1])?.brand ?? mount[1];
+  const windows = windowsService(path);
+  if (windows !== null) return windows;
   return basename(path) ?? "Other";
 }

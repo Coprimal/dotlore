@@ -224,11 +224,55 @@ function CommandErrorItem({ entry }: { entry: ErrorLogEntry }) {
   );
 }
 
-export function ErrorsPanel() {
-  const { roots, commandErrors } = useRoots();
-  const rows = roots.filter(hasError).sort(compareRoots);
+/** A root's report lines, as the engine wrote them. Never an error: no status, no actions. */
+function NoticeItem({ row }: { row: RootRow }) {
+  return (
+    <li className="flex flex-col gap-3 rounded-2xl bg-card px-4 py-3.5 ring-1 ring-foreground/20 dark:ring-foreground/10">
+      <div className="flex min-w-0 flex-col gap-1">
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate font-medium text-foreground">{row.name}</span>
+          {row.is_agent ? (
+            <Badge variant="secondary" className="shrink-0 font-normal">
+              Agent
+            </Badge>
+          ) : null}
+        </span>
+        <span className="truncate font-path text-muted-foreground" title={row.path}>
+          {shortenPath(row.path)}
+        </span>
+      </div>
+      <ul className="flex flex-col gap-1.5">
+        {row.notices?.map((line, i) => (
+          <li
+            // The engine does not promise distinct lines: key by position.
+            key={i}
+            className="rounded-lg bg-muted px-3 py-2 font-path text-xs break-words text-foreground select-text"
+          >
+            {line}
+          </li>
+        ))}
+      </ul>
+    </li>
+  );
+}
 
-  if (rows.length === 0 && commandErrors.length === 0) {
+function AppNoticeItem({ message }: { message: string }) {
+  return (
+    <li className="rounded-2xl bg-card px-4 py-3.5 ring-1 ring-foreground/20 dark:ring-foreground/10">
+      <p className="text-sm break-words text-foreground select-text">{message}</p>
+    </li>
+  );
+}
+
+export function ErrorsPanel() {
+  const { roots, commandErrors, appNotices = [] } = useRoots();
+  const rows = roots.filter(hasError).sort(compareRoots);
+  const noticed = roots
+    .filter((row) => row.linked && (row.notices?.length ?? 0) > 0)
+    .sort(compareRoots);
+  const notices = noticed.length > 0 || appNotices.length > 0;
+
+  if (rows.length === 0 && commandErrors.length === 0 && !notices) {
     return (
       <div className="flex h-full items-center justify-center px-6">
         <p className="text-center text-muted-foreground">No errors.</p>
@@ -245,6 +289,20 @@ export function ErrorsPanel() {
             <ul className="flex flex-col gap-3">
               {rows.map((row) => (
                 <ErrorItem key={row.slug} row={row} />
+              ))}
+            </ul>
+          </section>
+        )}
+        {notices && (
+          <section className="flex flex-col gap-3">
+            <h2 className="text-label text-muted-foreground">Notices</h2>
+            <ul className="flex flex-col gap-3">
+              {appNotices.map((message, i) => (
+                // Distinct lines are not promised: key by position.
+                <AppNoticeItem key={i} message={message} />
+              ))}
+              {noticed.map((row) => (
+                <NoticeItem key={row.slug} row={row} />
               ))}
             </ul>
           </section>

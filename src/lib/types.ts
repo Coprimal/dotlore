@@ -30,6 +30,11 @@ export type RootRow = {
   rev?: string | null;
   /** Incoming changes waiting in the root's held ledger for an unlock. */
   held?: number;
+  /**
+   * Non-blocking report lines (Windows): names this computer cannot hold
+   * and peer changes waiting on them. Absent means none.
+   */
+  notices?: string[];
 };
 
 /** Mirrors `commands::LinkableRow` (snake_case fields, no rename). */
@@ -136,6 +141,8 @@ export type FileContent = {
 export type StatusPayload = {
   roots: RootRow[];
   error: string | null;
+  /** App-wide non-blocking report lines (Windows). Absent means none. */
+  notices?: string[];
 };
 
 /** Mirrors `commands::DeviceRow`. `last_seen` is Unix seconds. */

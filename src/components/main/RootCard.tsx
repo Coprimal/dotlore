@@ -10,6 +10,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { isWindowsPath } from "@/lib/path";
 import { useRoots } from "@/lib/roots";
 import type { RootRow, RootStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -52,8 +53,17 @@ function statusAria(status: RootStatus): string {
   }
 }
 
-/** `~/dir/.../leaf` — keep first dir after home and the last segment. */
+/**
+ * `~/dir/.../leaf` — keep first dir after home and the last segment.
+ * A Windows path keeps its own separator: `~\dir\...\leaf`.
+ */
 export function shortenPath(path: string): string {
+  if (isWindowsPath(path)) {
+    const tilde = path.replace(/^[A-Za-z]:\\Users\\[^\\]+/i, "~");
+    const parts = tilde.split(/[/\\]/).filter((p) => p.length > 0);
+    if (parts.length <= 3) return tilde;
+    return `${parts[0]}\\${parts[1]}\\...\\${parts[parts.length - 1]}`;
+  }
   const tilde = path.replace(/^\/Users\/[^/]+/, "~");
   const parts = tilde.split("/").filter((p) => p.length > 0);
   if (parts.length <= 3) return tilde;

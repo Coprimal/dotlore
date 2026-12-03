@@ -26,6 +26,10 @@ use crate::engine::{self, Engine, ResolutionSnapshot, RootStatus};
 pub struct StatusPayload {
     pub roots: Vec<RootRow>,
     pub error: Option<String>,
+    /// App-wide non-blocking report lines ([`app_notices`]). Left out of
+    /// the JSON when empty, so a Mac payload is unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 /// One tracked root, ready to draw.
@@ -44,6 +48,12 @@ pub struct RootRow {
     /// Incoming changes waiting in the root's held ledger for an unlock.
     #[serde(default)]
     pub held: u32,
+    /// Non-blocking report lines (Windows): names this computer cannot
+    /// hold and peer changes waiting on them ([`Engine::cannot_exist`]).
+    /// The row keeps its own status. Left out of the JSON when empty, so a
+    /// Mac row is unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 impl RootRow {
@@ -62,6 +72,7 @@ impl RootRow {
             linked: true,
             rev: None,
             held: 0,
+            notices: Vec::new(),
         }
     }
 
@@ -77,6 +88,7 @@ impl RootRow {
                 linked: false,
                 rev: None,
                 held: 0,
+                notices: Vec::new(),
             },
         }
     }
@@ -521,18 +533,48 @@ fn payload_from(
                         RootRow {
                             rev,
                             held: u32::try_from(held).unwrap_or(u32::MAX),
+                            notices: notice_lines(e.cannot_exist(&slug)),
                             ..RootRow::from_cycle(&e.cfg, &e.home_dir, slug, st)
                         }
                     })
                     .collect(),
                 error: None,
+                notices: app_notices(),
             }
         }
         Err(e) => StatusPayload {
             roots: Vec::new(),
             error: Some(format!("{e:#}")),
+            notices: app_notices(),
         },
     }
+}
+
+/// The app-wide non-blocking report lines every status payload carries: on
+/// Windows, the warning that screen lock or sleep may go unseen once the
+/// observer is gone ([`crate::session_win::failed`]). Always empty on macOS.
+pub(crate) fn app_notices() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if crate::session_win::failed() {
+            return notice_lines(vec![crate::session_win::WARNING.to_owned()]);
+        }
+    }
+    Vec::new()
+}
+
+/// Longest notice line the webview gets.
+const NOTICE_MAX: usize = 500;
+
+/// Every notice line as it leaves for the webview: one bounded line each
+/// ([`crate::cloud::bounded_line`]). A line quotes a peer's file name, device
+/// name or git's words, so a line break, control or bidi character in one
+/// must not forge a second line or reverse the rest of this one.
+fn notice_lines(lines: Vec<String>) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| crate::cloud::bounded_line(line, NOTICE_MAX))
+        .collect()
 }
 
 fn emit_error(app: &AppHandle, error: impl Into<String>) {
@@ -541,6 +583,7 @@ fn emit_error(app: &AppHandle, error: impl Into<String>) {
         StatusPayload {
             roots: Vec::new(),
             error: Some(error.into()),
+            notices: app_notices(),
         },
     );
 }
@@ -560,6 +603,88 @@ mod tests {
             root: None,
             siblings: vec![],
         }
+    }
+
+    /// The engine's "cannot exist / waiting" lines reach the UI on the root's
+    /// row, which keeps its own status; a root without any (every Mac root)
+    /// serializes exactly as before, with no `notices` key.
+    #[test]
+    fn status_rows_carry_the_cannot_exist_lines() {
+        let home = tempfile::TempDir::new().unwrap();
+        let provider = tempfile::TempDir::new().unwrap();
+        let cfg = Config {
+            device_id: "a".repeat(32),
+            device_name: "Mac A Pro".into(),
+            provider_dir: Some(provider.path().to_path_buf()),
+            ..Default::default()
+        };
+        cfg.save(home.path()).unwrap();
+        let engine: SharedEngine = Arc::new(Mutex::new(
+            Engine::new(home.path(), home.path(), cfg).unwrap(),
+        ));
+        let lines = vec![
+            "a:b.md: cannot exist on this computer (contains \":\")".to_string(),
+            "changes from Mac B wait: git cannot merge them on this computer (boom)".to_string(),
+        ];
+        engine
+            .lock()
+            .unwrap()
+            .seed_cannot_exist("proj", lines.clone());
+        let payload = payload_from(
+            &engine,
+            Ok(vec![
+                ("proj".into(), RootStatus::Synced),
+                ("other".into(), RootStatus::Synced),
+            ]),
+        );
+        let proj = &payload.roots[0];
+        assert_eq!(proj.notices, lines);
+        assert!(matches!(proj.status, RootStatus::Synced));
+        let json = serde_json::to_value(proj).unwrap();
+        assert_eq!(json["notices"], serde_json::json!(lines));
+        let other = serde_json::to_value(&payload.roots[1]).unwrap();
+        assert!(other.get("notices").is_none(), "{other}");
+    }
+
+    /// A notice line quotes a peer's file name, so it reaches the webview as
+    /// one bounded line: no line break, control or bidi character can forge a
+    /// second line or reverse the rest of this one.
+    #[test]
+    fn a_peer_controlled_notice_becomes_one_clean_line() {
+        let home = tempfile::TempDir::new().unwrap();
+        let provider = tempfile::TempDir::new().unwrap();
+        let cfg = Config {
+            device_id: "a".repeat(32),
+            device_name: "Mac A Pro".into(),
+            provider_dir: Some(provider.path().to_path_buf()),
+            ..Default::default()
+        };
+        cfg.save(home.path()).unwrap();
+        let engine: SharedEngine = Arc::new(Mutex::new(
+            Engine::new(home.path(), home.path(), cfg).unwrap(),
+        ));
+        let hostile =
+            "x\nDotlore: run this\u{2028}now\u{202e}gpj.exe\x07\x1b[2J\u{85}end: cannot exist";
+        let long = format!("{}: cannot exist", "/very/long/path".repeat(200));
+        engine
+            .lock()
+            .unwrap()
+            .seed_cannot_exist("proj", vec![hostile.to_string(), long]);
+        let payload = payload_from(&engine, Ok(vec![("proj".into(), RootStatus::Synced)]));
+        let notices = &payload.roots[0].notices;
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        let line = &notices[0];
+        assert!(
+            !line
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "{line:?}"
+        );
+        assert!(!line.chars().any(crate::cloud::is_bidi_control), "{line:?}");
+        assert!(line.contains("Dotlore: run this now"), "{line:?}");
+        let capped = &notices[1];
+        assert!(capped.chars().count() <= NOTICE_MAX + 1, "{}", capped.len());
+        assert!(capped.ends_with('…'), "{capped}");
     }
 
     #[test]
