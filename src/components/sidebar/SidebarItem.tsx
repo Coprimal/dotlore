@@ -1,4 +1,4 @@
-import { Link, Loader2, Star } from "lucide-react";
+import { Link, Loader2, Pin, Star } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { KeepAllMenuItems } from "@/components/tree/KeepAllMenuItems";
@@ -59,12 +59,15 @@ type SidebarItemProps = {
   /** Tooltip and accessible name for the count badge. */
   countLabel?: string;
   starred?: boolean;
+  /** Pinned to the top of its section. */
+  pinned?: boolean;
   linked?: boolean;
   /** A link to a local folder is in progress for this row. */
   linking?: boolean;
   onClick: () => void;
   onConflictClick?: () => void;
   onToggleStar?: () => void;
+  onTogglePin?: () => void;
   onLink?: () => void;
   onRemove?: () => void;
   /** Stop syncing on this Mac; the project stays on Dotlore as an unlinked row. */
@@ -96,11 +99,13 @@ export function SidebarItem({
   count = 0,
   countLabel,
   starred = false,
+  pinned = false,
   linked,
   linking = false,
   onClick,
   onConflictClick,
   onToggleStar,
+  onTogglePin,
   onLink,
   onRemove,
   onUnlink,
@@ -185,6 +190,11 @@ export function SidebarItem({
             {count}
           </Badge>
         ))}
+      {pinned && onTogglePin && (
+        <RowAction label="Unpin" pressed onClick={onTogglePin} className="text-foreground">
+          <Pin aria-hidden className="size-3.5 fill-current" />
+        </RowAction>
+      )}
       {onToggleStar && (
         <HoverOnly visible={starred}>
           <RowAction
@@ -232,6 +242,7 @@ export function SidebarItem({
   if (
     !onMenuOpenChange &&
     keepAll === undefined &&
+    !onTogglePin &&
     !onReveal &&
     !onUnlink &&
     !onRemove &&
@@ -245,7 +256,7 @@ export function SidebarItem({
       ? quickResolveItems(keepAll.views)
       : null;
   const showKeep = keepAll === "loading" || keepMenu !== null;
-  const showOther = Boolean(onReveal || onUnlink || onRemove || onRecover);
+  const showOther = Boolean(onTogglePin || onReveal || onUnlink || onRemove || onRecover);
 
   return (
     <ContextMenu onOpenChange={onMenuOpenChange}>
@@ -261,6 +272,9 @@ export function SidebarItem({
           />
         ) : null}
         {showKeep && showOther ? <ContextMenuSeparator /> : null}
+        {onTogglePin ? (
+          <ContextMenuItem onClick={onTogglePin}>{pinned ? "Unpin" : "Pin to top"}</ContextMenuItem>
+        ) : null}
         {onReveal ? (
           <ContextMenuItem onClick={onReveal}>Go to location</ContextMenuItem>
         ) : null}

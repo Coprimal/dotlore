@@ -87,6 +87,24 @@ describe("SidebarItem", () => {
   });
 });
 
+
+describe("SidebarItem pin indicator", () => {
+  it("shows an Unpin button on a pinned row", () => {
+    const html = renderToStaticMarkup(
+      <SidebarItem label="Notes" pinned onTogglePin={() => {}} onClick={() => {}} />,
+    );
+    expect(html).toContain('aria-label="Unpin"');
+    expect(classTokens(html, 'aria-label="Unpin"')).not.toContain("hidden");
+  });
+
+  it("shows no pin button on an unpinned row", () => {
+    const html = renderToStaticMarkup(
+      <SidebarItem label="Notes" onTogglePin={() => {}} onClick={() => {}} />,
+    );
+    expect(html).not.toContain('aria-label="Unpin"');
+  });
+});
+
 /** Class tokens of the element and its still-open ancestors at `marker`. */
 function classTokens(html: string, marker: string): string[] {
   const at = html.indexOf(marker);

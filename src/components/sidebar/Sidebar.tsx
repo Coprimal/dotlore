@@ -64,6 +64,7 @@ import { SidebarSection } from "./SidebarSection";
 
 const COLLAPSED_KEY = "dotlore.sidebar.collapsed";
 const HIDE_UNLINKED_KEY = "dotlore.sidebar.hideUnlinked";
+const PINNED_KEY = "dotlore.sidebar.pinned";
 
 /** Views fetched for the one root menu that is open. */
 export type RootMenuSession = {
@@ -316,6 +317,7 @@ export function Sidebar() {
   const [hideUnlinked, setHideUnlinked] = useState<string[]>(() =>
     readIds(HIDE_UNLINKED_KEY),
   );
+  const [pinned, setPinned] = useState<string[]>(() => readIds(PINNED_KEY));
   const [pendingAdd, setPendingAdd] = useState<{
     path: string;
     slug: string;
@@ -380,6 +382,16 @@ export function Sidebar() {
     });
   }, []);
 
+  const togglePinned = useCallback((slug: string) => {
+    setPinned((current) => {
+      const next = current.includes(slug)
+        ? current.filter((item) => item !== slug)
+        : [...current, slug];
+      writeIds(PINNED_KEY, next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!focusRequest) return;
     const row = roots.find((item) => item.slug === focusRequest.slug);
@@ -420,6 +432,10 @@ export function Sidebar() {
   }, [focusRequest, collapsed, hideUnlinked]);
 
   const starred = new Set(starredSlugs);
+  const pinnedSet = new Set(pinned);
+  // Pinned rows first, each group alphabetical.
+  const byPin = (a: RootRow, b: RootRow) =>
+    Number(pinnedSet.has(b.slug)) - Number(pinnedSet.has(a.slug)) || compareRoots(a, b);
   const visible = roots.filter((row) => matchesRootQuery(row, query));
   const allAgents = visible.filter((row) => row.is_agent);
   const allProjects = visible.filter((row) => !row.is_agent);
@@ -427,10 +443,10 @@ export function Sidebar() {
   const projectsHaveUnlinked = allProjects.some((row) => !row.linked);
   const agents = allAgents
     .filter((row) => row.linked || !hideUnlinked.includes("agents"))
-    .sort(compareRoots);
+    .sort(byPin);
   const projects = allProjects
     .filter((row) => row.linked || !hideUnlinked.includes("projects"))
-    .sort(compareRoots);
+    .sort(byPin);
 
   // Roving tabindex: one row is the Tab stop — the focused row, else the
   // selected one, else the first. ↑/↓ move focus only; Enter or a click selects.
@@ -530,6 +546,7 @@ export function Sidebar() {
         {...rowProps(`root:${row.slug}`)}
         conflictCount={conflictCount(row)}
         starred={starred.has(row.slug)}
+        pinned={pinnedSet.has(row.slug)}
         linked={row.linked}
         linking={linkingSlug === row.slug}
         dimmed={trackedBySlug[row.slug]?.files === 0}
@@ -538,6 +555,7 @@ export function Sidebar() {
           openFirstConflict(row.slug);
         }}
         onToggleStar={() => toggleStar(row.slug)}
+        onTogglePin={() => togglePinned(row.slug)}
         onLink={() => void handleLink(row.slug)}
         onRemove={() => setRemoveTarget(row)}
         onUnlink={row.linked ? () => setUnlinkTarget(row) : undefined}

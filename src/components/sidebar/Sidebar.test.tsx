@@ -528,3 +528,45 @@ describe("Sidebar keep-all", () => {
     await Promise.resolve();
   });
 });
+
+describe("Sidebar pinned rows", () => {
+  const row = {
+    path: "/Users/x/root",
+    status: { kind: "Synced" as const },
+    is_agent: false,
+    linked: true,
+  };
+  const roots = [
+    { ...row, slug: "alpha", name: "Alpha" },
+    { ...row, slug: "beta", name: "Beta" },
+    { ...row, slug: "zeta", name: "Zeta" },
+  ];
+
+  function stubPinned(ids: string[]) {
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) =>
+        key === "dotlore.sidebar.pinned" ? JSON.stringify(ids) : null,
+      setItem: () => {},
+    });
+  }
+
+  beforeEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function order(html: string): string[] {
+    return roots
+      .map((item) => item.name)
+      .sort((a, b) => html.indexOf(`>${a}</span>`) - html.indexOf(`>${b}</span>`));
+  }
+
+  it("keeps alphabetical order with nothing pinned", () => {
+    stubPinned([]);
+    expect(order(renderSidebar({ roots }).html)).toEqual(["Alpha", "Beta", "Zeta"]);
+  });
+
+  it("puts pinned rows on top of their section, alphabetical within each group", () => {
+    stubPinned(["zeta", "beta"]);
+    expect(order(renderSidebar({ roots }).html)).toEqual(["Beta", "Zeta", "Alpha"]);
+  });
+});

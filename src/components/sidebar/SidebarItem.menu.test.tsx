@@ -54,3 +54,24 @@ describe("SidebarItem context menu", () => {
     expect(renderMenu()).not.toContain(">Unlink<");
   });
 });
+
+describe("SidebarItem pin menu item", () => {
+  beforeEach(() => items.clear());
+
+  it("offers Pin to top on an unpinned row and calls the handler", () => {
+    const onTogglePin = vi.fn();
+    renderMenu({ onTogglePin });
+    items.get("Pin to top")?.onClick?.();
+    expect(onTogglePin).toHaveBeenCalledOnce();
+  });
+
+  it("offers Unpin on a pinned row", () => {
+    const html = renderMenu({ onTogglePin: () => {}, pinned: true });
+    expect(html).toContain(">Unpin<");
+    expect(html).not.toContain(">Pin to top<");
+  });
+
+  it("leaves the pin item out without a handler", () => {
+    expect(renderMenu()).not.toContain("Pin to top");
+  });
+});
