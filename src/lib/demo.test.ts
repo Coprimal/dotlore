@@ -30,7 +30,8 @@ import { listenOpenUnlock, takeOpenUnlock } from "./types";
 //   `DemoModeError` — without calling `invoke`. `DEMO_READS` is what the tour
 //   window reads on mount: `FileTree` (tracked files, conflicts, entries, max
 //   file size), `FileViewer` (file, encryption status), `Footer` (conflicts,
-//   upload state), `UpdateBadge`, `sensitive-files` (`listRoots`), and the
+//   upload state), `UpdateBadge`, `sensitive-files` (`listRoots`), the
+//   sidebar's Trash count (`listTrash`, an empty trash), and the
 //   title bar's `SettingsPopover` (`takeOpenSettings`, demo value `false`).
 // - The classification below is closed: an export that is not a demo read, a
 //   `listen*` wrapper, a local helper (`LOCAL_HELPERS`, they run no command)
@@ -54,6 +55,8 @@ const DEMO_READS = [
   "encryptionStatus",
   "cloudUpload",
   "updateAvailable",
+  // The sidebar's Trash count: an empty demo trash, never the user's.
+  "listTrash",
   // `SettingsPopover`'s mount effect: answered (false) in demo mode, so the
   // real one-shot flag is not consumed and the mount does not reject.
   "takeOpenSettings",

@@ -45,7 +45,6 @@ import {
   conflicts as fetchConflicts,
   importInstalledAgents,
   linkRoot,
-  listTrash,
   recoverRoot,
   removeRoot,
   reportError,
@@ -56,7 +55,7 @@ import { visibleSyncError } from "@/lib/errors";
 import { conflictCount, conflictTotal, errorTotal, noticeTotal, useRoots } from "@/lib/roots";
 import { matchesRootQuery, useSidebarQuery } from "@/lib/sidebar-query";
 import { defaultSlug } from "@/lib/slug";
-import { setTrashCount, useTrashCount } from "@/lib/trash-count";
+import { refreshTrashCount, useTrashCount } from "@/lib/trash-count";
 import type { ConflictView, RootRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -403,11 +402,7 @@ export function Sidebar() {
   // (idle polls included). The Trash view updates the count too.
   const trashReloadKey = sensitiveReloadKey(roots);
   useEffect(() => {
-    void listTrash()
-      .then((list) => setTrashCount(list.length))
-      .catch(() => {
-        // The Trash view reports listing errors.
-      });
+    void refreshTrashCount();
   }, [trashReloadKey]);
 
   useEffect(() => {
@@ -712,7 +707,7 @@ export function Sidebar() {
           selected={view === "trash"}
           count={trashCount ?? 0}
           showZero={trashCount !== null}
-          countLabel={`${trashCount ?? 0} ${trashCount === 1 ? "item" : "items"} in the trash`}
+          countLabel={`${trashCount ?? 0} ${trashCount === 1 ? "project" : "projects"} in the trash`}
           leading={
             <Trash2 aria-hidden className="size-4 shrink-0 text-muted-foreground" />
           }

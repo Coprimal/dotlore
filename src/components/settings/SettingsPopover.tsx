@@ -76,6 +76,7 @@ import {
 import { computer, gitInstallCopy, gitMissingBanner, thisComputer } from "@/lib/os";
 import { useRoots, useTaskLabel } from "@/lib/roots";
 import { useTheme } from "@/lib/theme";
+import { refreshTrashCount } from "@/lib/trash-count";
 import type { DeviceRow, EncryptionStatus } from "@/lib/types";
 
 const SETTINGS_TABS = [
@@ -221,7 +222,11 @@ function SettingsLimits() {
                 onBlur={(event) => {
                   void commitMb(
                     Number(event.target.value),
-                    setTrashMaxMb,
+                    async (mb) => {
+                      await setTrashMaxMb(mb);
+                      // A lower cap prunes at once, with no project change to re-list on.
+                      void refreshTrashCount();
+                    },
                     trashMaxMb,
                     setTrashMb,
                     locked,

@@ -18,7 +18,7 @@ import { loadBiggest, type BiggestFailure, type BiggestProject } from "./biggest
 import { BiggestTree, type BiggestSelection } from "./BiggestTree";
 
 const NOTICE =
-  "The heaviest tracked projects, folders and files, largest first. Right-click one to untrack it.";
+  "The heaviest tracked projects, folders and files, largest first. Right-click a folder or file to untrack it.";
 const MB = 1024 * 1024;
 
 function exists(projects: BiggestProject[], selection: BiggestSelection | null): boolean {

@@ -163,6 +163,8 @@ const DEMO_READS: Record<string, (args: Args) => unknown> = {
   list_entries: (args) => forDemo(args, DEMO_ENTRIES, []),
   conflicts: (args) => forDemo(args, DEMO_CONFLICTS, []),
   max_file_mb: () => DEMO_MAX_FILE_MB,
+  // The sidebar's Trash count: an empty trash, never the user's.
+  list_trash: () => [],
   read_file: (args) => demoFile(String(args?.rel ?? "")),
   encryption_status: () => DEMO_ENCRYPTION,
   cloud_upload: () => DEMO_UPLOAD,

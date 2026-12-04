@@ -596,6 +596,9 @@ describe("Sidebar Trash count", () => {
   it("shows the top-level item count, and 0 when empty", () => {
     setTrashCount(4);
     expect(trashTail(renderSidebar().html)).toContain(">4<");
+    expect(renderSidebar().html).toContain('aria-label="4 projects in the trash"');
+    setTrashCount(1);
+    expect(renderSidebar().html).toContain('aria-label="1 project in the trash"');
     setTrashCount(0);
     expect(trashTail(renderSidebar().html)).toContain(">0<");
   });
