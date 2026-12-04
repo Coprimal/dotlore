@@ -66,6 +66,7 @@ function demoRoots(nav: DemoNav, setNav: (next: DemoNav) => void): RootsContextV
     showErrors: show("errors"),
     showTrash: show("trash"),
     showSensitive: show("sensitive"),
+    showBiggest: show("biggest"),
     showHistory: noop,
     toggleStar: noop,
     applyProvider: noop,

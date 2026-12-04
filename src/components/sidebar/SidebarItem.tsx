@@ -58,6 +58,8 @@ type SidebarItemProps = {
   count?: number;
   /** Tooltip and accessible name for the count badge. */
   countLabel?: string;
+  /** Show the count badge at 0 too. */
+  showZero?: boolean;
   starred?: boolean;
   /** Pinned to the top of its section. */
   pinned?: boolean;
@@ -98,6 +100,7 @@ export function SidebarItem({
   conflictCount = 0,
   count = 0,
   countLabel,
+  showZero = false,
   starred = false,
   pinned = false,
   linked,
@@ -173,7 +176,7 @@ export function SidebarItem({
           <TooltipContent>{conflictLabel}</TooltipContent>
         </Tooltip>
       )}
-      {count > 0 &&
+      {(count > 0 || showZero) &&
         (countLabel ? (
           <Tooltip>
             <TooltipTrigger

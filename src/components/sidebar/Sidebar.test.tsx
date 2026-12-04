@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { emptyRootsState, RootsContext, type RootsContextValue } from "@/lib/roots";
+import { setTrashCount } from "@/lib/trash-count";
 import type { ConflictView, RootRow } from "@/lib/types";
 
 import {
@@ -49,6 +50,7 @@ vi.mock("@/lib/ipc", () => ({
   recoverRoot: vi.fn(),
   addRoot: vi.fn(),
   removeRoot: vi.fn(),
+  listTrash: vi.fn(async () => []),
   conflicts,
 }));
 
@@ -568,5 +570,33 @@ describe("Sidebar pinned rows", () => {
   it("puts pinned rows on top of their section, alphabetical within each group", () => {
     stubPinned(["zeta", "beta"]);
     expect(order(renderSidebar({ roots }).html)).toEqual(["Beta", "Zeta", "Alpha"]);
+  });
+});
+
+describe("Sidebar Biggest things row", () => {
+  it("sits between Sensitive and Trash and is selected in its view", () => {
+    const { html } = renderSidebar({ view: "biggest" });
+    const biggest = html.indexOf(">Biggest things</span>");
+    expect(biggest).toBeGreaterThan(html.indexOf(">Sensitive</span>"));
+    expect(biggest).toBeLessThan(html.indexOf(">Trash</span>"));
+    expect(html.slice(0, biggest)).toMatch(/aria-current="true"[^<]*><svg[^]*$/);
+  });
+});
+
+describe("Sidebar Trash count", () => {
+  function trashTail(html: string): string {
+    const at = html.indexOf(">Trash</span>");
+    return html.slice(at, html.indexOf("</div>", at));
+  }
+
+  it("shows nothing before the trash is listed", () => {
+    expect(trashTail(renderSidebar().html)).not.toMatch(/>\d+</);
+  });
+
+  it("shows the top-level item count, and 0 when empty", () => {
+    setTrashCount(4);
+    expect(trashTail(renderSidebar().html)).toContain(">4<");
+    setTrashCount(0);
+    expect(trashTail(renderSidebar().html)).toContain(">0<");
   });
 });

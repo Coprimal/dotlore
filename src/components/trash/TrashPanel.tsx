@@ -41,6 +41,7 @@ import {
   restoreTrash,
   trashMaxMb,
 } from "@/lib/ipc";
+import { setTrashCount } from "@/lib/trash-count";
 import { fileManagerName, thisComputer } from "@/lib/os";
 import { composeLivePath } from "@/lib/path";
 import { useRoots } from "@/lib/roots";
@@ -551,6 +552,7 @@ export function TrashPanel() {
     try {
       const list = await listTrash();
       setProjects(list);
+      setTrashCount(list.length);
       setListError(null);
       setSelection((current) => (locate(list, current) ? current : null));
     } catch (cause) {

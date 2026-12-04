@@ -105,6 +105,18 @@ describe("SidebarItem pin indicator", () => {
   });
 });
 
+
+describe("SidebarItem zero count", () => {
+  it("hides a 0 count unless showZero is set", () => {
+    const plain = renderToStaticMarkup(<SidebarItem label="Trash" count={0} onClick={() => {}} />);
+    expect(plain).not.toContain(">0<");
+    const zero = renderToStaticMarkup(
+      <SidebarItem label="Trash" count={0} showZero onClick={() => {}} />,
+    );
+    expect(zero).toContain(">0<");
+  });
+});
+
 /** Class tokens of the element and its still-open ancestors at `marker`. */
 function classTokens(html: string, marker: string): string[] {
   const at = html.indexOf(marker);

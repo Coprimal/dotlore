@@ -11,6 +11,7 @@ import {
   CircleAlert,
   Eye,
   EyeOff,
+  HardDrive,
   Info,
   KeyRound,
   LayoutGrid,
@@ -22,6 +23,7 @@ import {
 } from "lucide-react";
 
 import { statusAria } from "@/components/main/RootCard";
+import { sensitiveReloadKey } from "@/components/sensitive/sensitive-files";
 import { QuickResolveDialog } from "@/components/tree/QuickResolveDialog";
 import type { QuickResolveTarget } from "@/components/tree/quick-resolve";
 import { Button } from "@/components/ui/button";
@@ -43,6 +45,7 @@ import {
   conflicts as fetchConflicts,
   importInstalledAgents,
   linkRoot,
+  listTrash,
   recoverRoot,
   removeRoot,
   reportError,
@@ -53,6 +56,7 @@ import { visibleSyncError } from "@/lib/errors";
 import { conflictCount, conflictTotal, errorTotal, noticeTotal, useRoots } from "@/lib/roots";
 import { matchesRootQuery, useSidebarQuery } from "@/lib/sidebar-query";
 import { defaultSlug } from "@/lib/slug";
+import { setTrashCount, useTrashCount } from "@/lib/trash-count";
 import type { ConflictView, RootRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -289,6 +293,7 @@ export function Sidebar() {
     showErrors,
     showTrash,
     showSensitive,
+    showBiggest,
     toggleStar,
     refreshRoots,
     locked,
@@ -301,6 +306,7 @@ export function Sidebar() {
     error,
     appNotices,
   } = useRoots();
+  const trashCount = useTrashCount();
   const { query, setQuery } = useSidebarQuery();
   const conflicts = conflictTotal(roots);
   // The global sync error is one more item in the Errors view.
@@ -392,6 +398,18 @@ export function Sidebar() {
     });
   }, []);
 
+  // Trash copies are written only when a cycle changes live files, which moves a
+  // root's rev, so re-list on the roots' change key rather than on every cycle
+  // (idle polls included). The Trash view updates the count too.
+  const trashReloadKey = sensitiveReloadKey(roots);
+  useEffect(() => {
+    void listTrash()
+      .then((list) => setTrashCount(list.length))
+      .catch(() => {
+        // The Trash view reports listing errors.
+      });
+  }, [trashReloadKey]);
+
   useEffect(() => {
     if (!focusRequest) return;
     const row = roots.find((item) => item.slug === focusRequest.slug);
@@ -456,6 +474,7 @@ export function Sidebar() {
     ...(errors > 0 ? ["view:errors"] : []),
     ...(conflicts > 0 ? ["view:conflicts"] : []),
     "view:sensitive",
+    "view:biggest",
     "view:trash",
     ...(collapsed.includes("agents") ? [] : agents.map((row) => `root:${row.slug}`)),
     ...(collapsed.includes("projects") ? [] : projects.map((row) => `root:${row.slug}`)),
@@ -677,11 +696,23 @@ export function Sidebar() {
           onClick={() => showSensitive?.()}
         />
         </div>
+        <SidebarItem
+          label="Biggest things"
+          {...rowProps("view:biggest")}
+          selected={view === "biggest"}
+          leading={
+            <HardDrive aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          }
+          onClick={() => showBiggest?.()}
+        />
         <div data-tour="trash" className="flex flex-col">
         <SidebarItem
           label="Trash"
           {...rowProps("view:trash")}
           selected={view === "trash"}
+          count={trashCount ?? 0}
+          showZero={trashCount !== null}
+          countLabel={`${trashCount ?? 0} ${trashCount === 1 ? "item" : "items"} in the trash`}
           leading={
             <Trash2 aria-hidden className="size-4 shrink-0 text-muted-foreground" />
           }

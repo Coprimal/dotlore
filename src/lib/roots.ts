@@ -13,6 +13,7 @@ export type AppView =
   | "errors"
   | "trash"
   | "sensitive"
+  | "biggest"
   | "history";
 
 export type FocusRequest = {
@@ -91,6 +92,7 @@ export type RootsContextValue = RootsState & {
   showErrors: () => void;
   showTrash: () => void;
   showSensitive?: () => void;
+  showBiggest?: () => void;
   /** Open a file's history, or the project's deleted files when `rel` is null. */
   showHistory: (slug: string, rel?: string | null) => void;
   toggleStar: (slug: string) => void;

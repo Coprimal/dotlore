@@ -33,6 +33,7 @@ import { EncryptionUpgradePrompt } from "@/components/security/EncryptionUpgrade
 import { UnlockDialog } from "@/components/security/UnlockDialog";
 import { Sidebar } from "@/components/sidebar/Sidebar";
 import { SensitivePanel } from "@/components/sensitive/SensitivePanel";
+import { BiggestPanel } from "@/components/biggest/BiggestPanel";
 import { ProviderSetup } from "@/components/setup/ProviderSetup";
 import { TrashPanel } from "@/components/trash/TrashPanel";
 import { TrackConfirmDialog } from "@/components/tree/EntryPickerDialog";
@@ -198,6 +199,7 @@ function MainPanel({ openingSlug = null }: { openingSlug?: string | null }) {
   if (view === "errors") return <ErrorsPanel />;
   if (view === "trash") return <TrashPanel />;
   if (view === "sensitive") return <SensitivePanel />;
+  if (view === "biggest") return <BiggestPanel />;
   if (view === "history" && historyTarget) {
     const { slug, rel, nonce } = historyTarget;
     return (
@@ -722,6 +724,16 @@ export function App() {
     );
   }, [guardLeave]);
 
+  const showBiggest = useCallback(() => {
+    guardLeave(() =>
+      setState((current) => ({
+        ...current,
+        view: "biggest",
+        resolvingRel: null,
+      })),
+    );
+  }, [guardLeave]);
+
   const showHistory = useCallback((slug: string, rel: string | null = null) => {
     guardLeave(() => setState((current) => applyShowHistory(current, slug, rel)));
   }, [guardLeave]);
@@ -884,6 +896,7 @@ export function App() {
       showErrors,
       showTrash,
       showSensitive,
+      showBiggest,
       showHistory,
       toggleStar,
       applyProvider,
@@ -911,6 +924,7 @@ export function App() {
       showErrors,
       showTrash,
       showSensitive,
+      showBiggest,
       showHistory,
       toggleStar,
       applyProvider,
