@@ -1,3 +1,11 @@
+## v0.12.0 (2026-12-04)
+
+### Desktop app
+
+- **Pin projects and agents to the top.** Right-click a project or agent in the sidebar and choose "Pin to top". Pinned rows stay at the top of their section, alphabetical within the pinned group, and show a pin you can click to unpin. The pins are kept on this Mac only. [#2ee91279](https://github.com/Coprimal/dotlore/commit/2ee91279)
+- **A "Biggest things" view.** A new sidebar item lists your tracked projects, folders and files, largest first, so a heavy file that was tracked by mistake stands out. Files too large to sync are flagged. Right-click a folder or file to untrack it, or choose "Go to location". [#96655cef](https://github.com/Coprimal/dotlore/commit/96655cef)
+- **The Trash row shows how many projects it holds.** A count sits at the right of "Trash", and reads 0 when it is empty. It updates when a project changes and after you lower the trash size limit in Settings. [#96655cef](https://github.com/Coprimal/dotlore/commit/96655cef) [#61b9482c](https://github.com/Coprimal/dotlore/commit/61b9482c)
+
 ## v0.11.0 (2026-12-03)
 
 ### Platform
