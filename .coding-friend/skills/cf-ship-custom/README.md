@@ -28,7 +28,7 @@ version-less aliases `Dotlore-windows-x64-setup.exe` and
 reads (five platform keys: `darwin-aarch64`, `darwin-x86_64`,
 `darwin-universal`, `windows-x86_64`, `windows-aarch64`, written and checked by
 `scripts/latest_json.py`). Last, `scripts/publish-cask.sh` writes the Homebrew cask
-`Casks/dotlore.rb` to the tap `Coprimal/homebrew-tap` (`brew install --cask coprimal/tap/dotlore`). The macOS part takes **25-35 minutes**, almost all of it the universal Rust
+`Casks/dotlore.rb` to the tap `Coprimal/homebrew-tap` (`brew install --cask coprimal/tap/dotlore`). After the checks, `pnpm release --expect-version <version> --clean-local` (only once the release is published and latest) sweeps this Mac's Cargo builds unused for 7 days. The macOS part takes **25-35 minutes**, almost all of it the universal Rust
 build and Apple's notarization round-trip, and the two Windows cross-builds come
 on top, so the model runs it in the background and waits for it to exit.
 

@@ -189,6 +189,14 @@ lipo -archs "<mounted>/Dotlore.app/Contents/MacOS/dotlore"       # expect: x86_6
 - The shipped app has **one** binary, `Contents/MacOS/dotlore`.
 - **The Homebrew cask** is at this version: `gh api repos/Coprimal/homebrew-tap/contents/Casks/dotlore.rb --jq .content | base64 -D | grep -qF 'version "<version>"'` succeeds. If it fails and B7 did not already rerun it, run `GH_REPO=Coprimal/dotlore scripts/publish-cask.sh <version>` once and check again. A cask that still fails does not fail B8 (the release is out): report it in B9 as `Homebrew: not updated: <reason>`.
 
+### Step B8.5: Sweep this Mac's stale builds
+
+Only after B8 passed. The script refuses unless `v<version>` is published, not a prerelease, and GitHub's latest release. It runs `cargo sweep --time 7` on the SSD target dir (Cargo builds unused for 7 days: old dev, test and release builds), and prints "skipped" when the SSD is not mounted. The bundles in the target dir, the `xwin-cache`, `dist/` and the installed app stay. Report the before → after it printed.
+
+```bash
+pnpm release --expect-version <version> --clean-local
+```
+
 ### Step B9: Report
 
 ```
@@ -197,6 +205,7 @@ Released:
 
   Channel: stable — every install is offered this version
   Homebrew: brew install --cask coprimal/tap/dotlore (Coprimal/homebrew-tap, v<version>)   (or: not updated: <reason>)
+  This Mac: Cargo target dir <before> → <after> (cargo sweep --time 7)   (or: SSD not mounted, skipped)
 ```
 
 Take `<url>` from the script's final `release:` line or `gh release view v<version> --json url -q .url`; do not hardcode it.

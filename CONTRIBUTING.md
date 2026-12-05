@@ -51,6 +51,8 @@ pnpm sweep:cargo -- --days 7
 pnpm sweep:cargo -- "$HOME/git"  # every Cargo project under that tree
 ```
 
+After a release, `/cf-ship` runs `pnpm release --expect-version X.Y.Z --clean-local`: once vX.Y.Z is published and latest, it runs `cargo sweep --time 7` on this repo's target dir (skipped when the SSD is not mounted); the bundles stay.
+
 Never `find -mtime … -delete` inside `target/`.
 
 ### Target on the external SSD

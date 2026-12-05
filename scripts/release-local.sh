@@ -6,6 +6,7 @@
 # GitHub release (draft, upload, publish), dispatch the website deploy and update the
 # Homebrew cask in the tap Coprimal/homebrew-tap (scripts/publish-cask.sh).
 # Nothing is tagged or published unless the build and every check pass.
+# After the release, --clean-local sweeps this Mac's stale Cargo builds.
 #
 # Secrets come from the login keychain and ~/.tauri, travel only as an env
 # prefix on the scripts/build.sh call, and are never printed.
@@ -21,12 +22,13 @@ updater_service="dotlore-updater-signing"
 
 usage() {
 	cat <<EOF
-Usage: scripts/release-local.sh --expect-version <X.Y.Z> [--dry-run | --build-only | --publish-only]
+Usage: scripts/release-local.sh --expect-version <X.Y.Z> [--dry-run | --build-only | --publish-only | --clean-local]
 
   --expect-version <v>  the version to release as tag v<v> (must match src-tauri/Cargo.toml)
   --dry-run             run the preflight checks only (no build, tag or publish)
   --build-only          build and check every artifact, no tag and no publish
   --publish-only        resume after the tag push: reuse the built artifacts and publish
+  --clean-local         after the release is published: sweep Cargo builds unused for 7 days
   -h, --help            show this help
 EOF
 }
@@ -45,8 +47,8 @@ while [ $# -gt 0 ]; do
 			ver="$2"
 			shift
 			;;
-		--dry-run | --build-only | --publish-only)
-			[ "$mode" = "release" ] || fail "--dry-run, --build-only and --publish-only are mutually exclusive"
+		--dry-run | --build-only | --publish-only | --clean-local)
+			[ "$mode" = "release" ] || fail "--dry-run, --build-only, --publish-only and --clean-local are mutually exclusive"
 			mode="${1#--}"
 			;;
 		-h | --help)
@@ -78,6 +80,28 @@ unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_CERTIFICATE APPLE_CERTIFICATE_
 # scripts/build.sh takes its Windows route whenever DOTLORE_TARGET is set; the
 # macOS build must never be skipped by one left in this shell.
 unset DOTLORE_TARGET
+
+# After a release: once $tag is GitHub's latest stable release, its builds are no
+# longer needed (a --publish-only rerun refuses a published release, and the cask
+# step needs no local file). cargo sweep drops the Cargo builds unused for 7 days,
+# on the SSD target dir that .cargo/config.toml names; it leaves the bundles alone.
+if [ "$mode" = "clean-local" ]; then
+	state="$(gh release view "$tag" --json isDraft,isPrerelease -q '"\(.isDraft) \(.isPrerelease)"' 2>/dev/null || true)"
+	[ "$state" = "false false" ] || fail "release $tag is not published as a stable release yet: publish it first (its builds may still be needed)"
+	latest="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
+	[ "$latest" = "$tag" ] || fail "GitHub's latest release is ${latest:-unknown}, not $tag"
+	unset CARGO_TARGET_DIR
+	target_dir="$(cargo metadata --no-deps --format-version 1 --manifest-path "$root/src-tauri/Cargo.toml" |
+		python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+	if [ -d "$target_dir" ]; then
+		before="$(du -sh "$target_dir" | cut -f1)"
+		cargo sweep --time 7 "$root/src-tauri"
+		echo "Cargo target dir $target_dir: $before → $(du -sh "$target_dir" | cut -f1)"
+	else
+		echo "Cargo target dir $target_dir is not mounted: skipped"
+	fi
+	exit 0
+fi
 
 tmp="$(mktemp -d)"
 tag_pushed=0
