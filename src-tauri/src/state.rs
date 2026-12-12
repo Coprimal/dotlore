@@ -98,17 +98,28 @@ pub struct RootRow {
 }
 
 impl RootRow {
-    pub(crate) fn from_root(root: &Root, home_dir: &Path, status: RootStatus) -> Self {
-        let name = root
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    /// `name` is the synced override (`Config::display_names`); an agent
+    /// ignores it and keeps its folder name.
+    pub(crate) fn from_root(
+        root: &Root,
+        home_dir: &Path,
+        name: Option<&str>,
+        status: RootStatus,
+    ) -> Self {
+        let is_agent = root.is_agent(home_dir);
+        let name = match name {
+            Some(name) if !is_agent => name.to_string(),
+            _ => root
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
         Self {
             slug: root.slug.clone(),
             path: root.path.to_string_lossy().into_owned(),
             name,
-            is_agent: root.is_agent(home_dir),
+            is_agent,
             status,
             linked: true,
             rev: None,
@@ -119,7 +130,10 @@ impl RootRow {
 
     fn from_cycle(cfg: &Config, home_dir: &Path, slug: String, status: RootStatus) -> Self {
         match cfg.roots.iter().find(|r| r.slug == slug) {
-            Some(root) => Self::from_root(root, home_dir, status),
+            Some(root) => {
+                let name = cfg.display_names.get(&root.slug).map(String::as_str);
+                Self::from_root(root, home_dir, name, status)
+            }
             None => Self {
                 slug,
                 path: String::new(),
@@ -433,6 +447,7 @@ impl AppState {
         let handle = app.clone();
         let cycle_handle = app.clone();
         let root_handle = app.clone();
+        let settings_handle = app.clone();
         let root_engine = engine.clone();
         let session = self.session.clone();
         let gate = self.status_gate.clone();
@@ -472,6 +487,11 @@ impl AppState {
                         #[cfg(feature = "bench-counters")]
                         eprintln!("dotlore-bench: status emit (root)");
                     }
+                },
+                // A peer's settings (a project rename) changed: the UI
+                // rediscovers the roots, unlinked rows included.
+                move || {
+                    let _ = settings_handle.emit("dotlore://settings", ());
                 },
             );
         });
@@ -680,6 +700,22 @@ mod tests {
             root: None,
             siblings: vec![],
         }
+    }
+
+    /// A synced name replaces a project's folder name; an agent keeps its own.
+    #[test]
+    fn root_rows_use_the_synced_name_for_projects_only() {
+        let home = Path::new("/Users/x");
+        let root = |path: PathBuf| Root {
+            slug: "s".into(),
+            path,
+            initializing: false,
+        };
+        let row = |path, name| RootRow::from_root(&root(path), home, name, RootStatus::Checking);
+
+        assert_eq!(row(home.join("site"), Some("Website")).name, "Website");
+        assert_eq!(row(home.join("site"), None).name, "site");
+        assert_eq!(row(home.join(".claude"), Some("Renamed")).name, ".claude");
     }
 
     /// The engine's "cannot exist / waiting" lines reach the UI on the root's

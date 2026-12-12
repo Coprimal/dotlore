@@ -190,6 +190,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::set_max_seed_folder_mb,
             commands::trash_max_mb,
             commands::set_trash_max_mb,
+            commands::set_root_name,
             commands::list_cloud_mounts,
             commands::icloud_dir,
             commands::login_item_enabled,

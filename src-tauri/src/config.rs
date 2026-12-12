@@ -114,6 +114,10 @@ pub struct Config {
     /// gen 1 when that field holds an override, else 0 (see `settings.rs`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings_gens: BTreeMap<String, u64>,
+    /// Project slug → the name the user renamed it to; a missing slug keeps
+    /// its default name. Synced as the `names.<slug>` settings keys.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub display_names: BTreeMap<String, String>,
     /// Last `project::BUILTIN_REV` whose additions this device merged into
     /// the global overrides. Local, never synced.
     #[serde(default)]

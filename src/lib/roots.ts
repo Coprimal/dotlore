@@ -287,15 +287,18 @@ export function overlayStatuses(rows: RootRow[], live: RootRow[]): RootRow[] {
     const rev = next.rev ?? row.rev;
     // The same for the notices; a cycle's absent list means none.
     const notices = next.rev != null ? next.notices : row.notices;
+    // A peer's rename; a fallback row for an untracked slug has no name.
+    const name = next.linked ? next.name : row.name;
     // The same row when nothing in it moved, so memoized readers skip it.
     if (
       rev === row.rev &&
+      name === row.name &&
       sameStatus(next.status, row.status) &&
       JSON.stringify(notices) === JSON.stringify(row.notices)
     ) {
       return row;
     }
-    const out: RootRow = { ...row, status: next.status, rev };
+    const out: RootRow = { ...row, name, status: next.status, rev };
     if (notices) out.notices = notices;
     else delete out.notices;
     return out;

@@ -278,7 +278,10 @@ pub async fn list_roots(
         Ok(cfg
             .roots
             .iter()
-            .map(|root| RootRow::from_root(root, &home_dir, RootStatus::Checking))
+            .map(|root| {
+                let name = cfg.display_names.get(&root.slug).map(String::as_str);
+                RootRow::from_root(root, &home_dir, name, RootStatus::Checking)
+            })
             .collect())
     })
     .await
@@ -978,6 +981,27 @@ pub async fn link_root(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .link_root(&slug, Path::new(&path))
+            .map_err(front_err)
+    })
+    .await
+    .map_err(front_msg)??;
+    notify(&app, &state)
+}
+
+/// `None` or a blank name clears the override; the engine checks the rest.
+#[tauri::command]
+pub async fn set_root_name(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    name: Option<String>,
+) -> Result<(), String> {
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_root_name(&slug, name.as_deref())
             .map_err(front_err)
     })
     .await
@@ -2037,7 +2061,10 @@ fn status_payload(state: &AppState) -> StatusPayload {
             roots: cfg
                 .roots
                 .iter()
-                .map(|root| RootRow::from_root(root, &state.home_dir, RootStatus::Checking))
+                .map(|root| {
+                    let name = cfg.display_names.get(&root.slug).map(String::as_str);
+                    RootRow::from_root(root, &state.home_dir, name, RootStatus::Checking)
+                })
                 .collect(),
             error: None,
             notices: app_notices(),
@@ -2658,10 +2685,18 @@ fn list_linkable_sync(engine: &Engine) -> Result<Vec<LinkableRow>, String> {
         .into_iter()
         .filter(|info| !tracked.contains(&info.slug.as_str()))
         .filter(|info| !engine.cfg.dismissed_slugs.contains(&info.slug))
-        .map(|info| LinkableRow {
-            slug: info.slug,
-            display_name: info.display_name,
-            is_agent: info.is_agent,
+        .map(|info| {
+            // A synced name wins over the manifest's creation-time name; an
+            // agent keeps its own.
+            let display_name = match engine.cfg.display_names.get(&info.slug) {
+                Some(name) if !info.is_agent => name.clone(),
+                _ => info.display_name,
+            };
+            LinkableRow {
+                slug: info.slug,
+                display_name,
+                is_agent: info.is_agent,
+            }
         })
         .collect())
 }
@@ -3865,7 +3900,7 @@ mod tests {
 
     #[test]
     fn list_linkable_reports_unlinked_projects_with_display_names() {
-        let fx = fixture();
+        let mut fx = fixture();
         fx.engine
             .cloud
             .write_manifest_once(&Manifest {
@@ -3877,11 +3912,22 @@ mod tests {
         fx.engine
             .cloud
             .write_manifest_once(&Manifest {
+                slug: "old-site".into(),
+                display_name: "site".into(),
+                is_agent: false,
+            })
+            .unwrap();
+        fx.engine
+            .cloud
+            .write_manifest_once(&Manifest {
                 slug: "claude".into(),
                 display_name: ".claude".into(),
                 is_agent: true,
             })
             .unwrap();
+        let names = &mut fx.engine.cfg.display_names;
+        names.insert("old-site".into(), "Website".into());
+        names.insert("claude".into(), "Renamed".into());
 
         let rows = list_linkable_sync(&fx.engine).expect("list_linkable");
         assert!(
@@ -3894,6 +3940,8 @@ mod tests {
             .expect("unlinked project must be listed");
         assert_eq!(notes.display_name, "Notes");
         assert!(!notes.is_agent);
+        let site = rows.iter().find(|r| r.slug == "old-site").unwrap();
+        assert_eq!(site.display_name, "Website", "the synced name wins");
         let agent = rows
             .iter()
             .find(|r| r.slug == "claude")

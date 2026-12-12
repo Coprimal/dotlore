@@ -212,6 +212,14 @@ describe("overlayStatuses", () => {
     expect(overlayStatuses([previous], [{ ...same, rev: null }])[0]).toBe(previous);
     expect(overlayStatuses([previous], [{ ...same, rev: "r2" }])[0]).not.toBe(previous);
   });
+
+  it("carries a linked row's new name, never an untracked fallback's empty one", () => {
+    const previous = linkedRow({ rev: "r1" });
+    const renamed = linkedRow({ rev: "r1", name: "Renamed" });
+    expect(overlayStatuses([previous], [renamed])[0]?.name).toBe("Renamed");
+    const fallback = linkedRow({ rev: "r1", linked: false, path: "", name: "" });
+    expect(overlayStatuses([previous], [fallback])[0]?.name).toBe("notes");
+  });
 });
 
 describe("revsToReload", () => {

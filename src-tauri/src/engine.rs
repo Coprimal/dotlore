@@ -3203,6 +3203,42 @@ impl Engine {
         Ok(())
     }
 
+    /// Rename project `slug` on every device, tracked here or only seen in
+    /// the cloud. `None` or a blank name clears the override, so the project
+    /// shows its default name again. An agent keeps its folder name.
+    pub fn set_root_name(&mut self, slug: &str, name: Option<&str>) -> Result<()> {
+        check_slug(slug)?;
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        // Peers drop a name `clean_name` would change, so it must never be stored.
+        if name.is_some_and(|n| cloud::clean_name(n) != n) {
+            bail!("a project name can have at most 64 characters and no control characters");
+        }
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        // A tracked root is checked first: `read_manifest` may sleep under the lock.
+        let is_agent = match self.cfg.roots.iter().find(|r| r.slug == slug) {
+            Some(root) => root.is_agent(&self.home_dir),
+            None => match self.cloud().read_manifest(slug) {
+                Some(m) => m.is_agent,
+                None => bail!("no project with slug {slug}"),
+            },
+        };
+        if is_agent {
+            bail!("an agent keeps its folder name");
+        }
+        let key = format!("names.{slug}");
+        let before = settings::gen_of(&self.cfg, &key);
+        if self.cfg.display_names.get(slug).map(String::as_str) == name {
+            return Ok(());
+        }
+        let names = &mut self.cfg.display_names;
+        match name {
+            Some(n) => names.insert(slug.to_string(), n.to_string()),
+            None => names.remove(slug),
+        };
+        self.save_setting(&g, &key, before)
+    }
+
     /// Prune the trash to its cap; the daemon runs this at startup.
     pub fn prune_trash(&mut self) -> Result<()> {
         let g = config::lock(&self.home)?;
@@ -11480,6 +11516,74 @@ mod tests {
             .unwrap();
         assert_eq!(cfg_of(&a).settings_gens, gens);
         assert_eq!(cloud_of(&a).settings_max_seq(&a_id), 2);
+    }
+
+    #[test]
+    fn set_root_name_syncs_to_a_peer() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        let mut b = device(provider.path(), 'b');
+        write(&a, "CLAUDE.md", b"one\n");
+        let slug = add(&mut a);
+
+        a.engine.set_root_name(&slug, Some("  Notes  ")).unwrap();
+        assert!(b.engine.sync_settings().unwrap());
+        assert_eq!(cfg_of(&b).display_names[&slug], "Notes");
+
+        a.engine.set_root_name(&slug, None).unwrap();
+        assert!(b.engine.sync_settings().unwrap());
+        assert!(!cfg_of(&b).display_names.contains_key(&slug));
+        assert!(!cfg_of(&a).display_names.contains_key(&slug));
+    }
+
+    /// Refused on the device that tracks the agent and on a peer that only
+    /// sees its manifest; nothing is stored or published.
+    #[test]
+    fn set_root_name_refuses_an_agent() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        let mut b = device(provider.path(), 'b');
+        let user_home = TempDir::new().unwrap();
+        a.engine.home_dir = crate::portable::canonicalize(user_home.path()).unwrap();
+        let claude = a.engine.home_dir.join(".claude");
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(claude.join("CLAUDE.md"), "hi\n").unwrap();
+        a.engine.add_root(&claude, Some("claude-agent")).unwrap();
+
+        for dev in [&mut a, &mut b] {
+            let id = dev.engine.cfg.device_id.clone();
+            let gens = cfg_of(dev).settings_gens;
+            let seq = cloud_of(dev).settings_max_seq(&id);
+            let err = dev
+                .engine
+                .set_root_name("claude-agent", Some("Mine"))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "an agent keeps its folder name");
+            let cfg = cfg_of(dev);
+            assert!(cfg.display_names.is_empty());
+            assert_eq!(cfg.settings_gens, gens);
+            assert_eq!(cloud_of(dev).settings_max_seq(&id), seq);
+        }
+    }
+
+    #[test]
+    fn set_root_name_same_value_keeps_the_gen() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        let a_id = a.engine.cfg.device_id.clone();
+        write(&a, "CLAUDE.md", b"one\n");
+        let slug = add(&mut a);
+        let key = format!("names.{slug}");
+
+        a.engine.set_root_name(&slug, None).unwrap();
+        assert!(!cfg_of(&a).settings_gens.contains_key(&key));
+
+        a.engine.set_root_name(&slug, Some("Notes")).unwrap();
+        let gen = cfg_of(&a).settings_gens[&key];
+        let seq = cloud_of(&a).settings_max_seq(&a_id);
+        a.engine.set_root_name(&slug, Some(" Notes ")).unwrap();
+        assert_eq!(cfg_of(&a).settings_gens[&key], gen);
+        assert_eq!(cloud_of(&a).settings_max_seq(&a_id), seq);
     }
 
     #[test]
