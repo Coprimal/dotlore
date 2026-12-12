@@ -1,3 +1,10 @@
+## v0.13.0 (2026-12-12)
+
+### Projects
+
+- **Rename a project, on all your devices.** Right-click a project in the sidebar and choose "Rename…", or use the pencil button on its card. The name syncs to your other devices as a per-key setting (the higher generation wins), nothing in the cloud folder is rewritten, and an empty name goes back to the default. Agents keep their fixed names. [#170bbb2f](https://github.com/Coprimal/dotlore/commit/170bbb2f) [#406cb7ef](https://github.com/Coprimal/dotlore/commit/406cb7ef)
+- **Choose a new folder for a project whose folder moved.** The "Folder missing" card in Errors now has "Choose new folder…": pick where the project went and syncing carries on under the same project, in one step instead of Unlink then Link. The old staging copy is moved to `recovery/`, never deleted. After the move Dotlore offers to rename the project to the new folder name. A file edited while the folder was missing becomes a whole-file conflict, and a file another device deleted meanwhile comes back. [#0afb69d9](https://github.com/Coprimal/dotlore/commit/0afb69d9) [#2228d9b1](https://github.com/Coprimal/dotlore/commit/2228d9b1)
+
 ## v0.12.0 (2026-12-04)
 
 ### Desktop app
