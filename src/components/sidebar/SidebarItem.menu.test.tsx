@@ -75,3 +75,25 @@ describe("SidebarItem pin menu item", () => {
     expect(renderMenu()).not.toContain("Pin to top");
   });
 });
+
+describe("SidebarItem rename menu item", () => {
+  beforeEach(() => items.clear());
+
+  it("offers Rename… before Go to location, disabled while writes are blocked", () => {
+    const html = renderMenu({ onRename: () => {}, onReveal: () => {}, writeDisabled: true });
+    expect(html.indexOf(">Rename…<")).toBeGreaterThan(-1);
+    expect(html.indexOf(">Rename…<")).toBeLessThan(html.indexOf(">Go to location<"));
+    expect(items.get("Rename…")?.disabled).toBe(true);
+  });
+
+  it("shows the menu for a row whose only handler is Rename…", () => {
+    const onRename = vi.fn();
+    renderMenu({ onRemove: undefined, onRename });
+    items.get("Rename…")?.onClick?.();
+    expect(onRename).toHaveBeenCalledOnce();
+  });
+
+  it("leaves Rename… out without a handler", () => {
+    expect(renderMenu()).not.toContain("Rename…");
+  });
+});

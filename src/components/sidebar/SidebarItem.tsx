@@ -71,6 +71,8 @@ type SidebarItemProps = {
   onToggleStar?: () => void;
   onTogglePin?: () => void;
   onLink?: () => void;
+  /** Open the rename dialog for this row. */
+  onRename?: () => void;
   onRemove?: () => void;
   /** Stop syncing on this Mac; the project stays on Dotlore as an unlinked row. */
   onUnlink?: () => void;
@@ -110,6 +112,7 @@ export function SidebarItem({
   onToggleStar,
   onTogglePin,
   onLink,
+  onRename,
   onRemove,
   onUnlink,
   onReveal,
@@ -246,6 +249,7 @@ export function SidebarItem({
     !onMenuOpenChange &&
     keepAll === undefined &&
     !onTogglePin &&
+    !onRename &&
     !onReveal &&
     !onUnlink &&
     !onRemove &&
@@ -259,7 +263,9 @@ export function SidebarItem({
       ? quickResolveItems(keepAll.views)
       : null;
   const showKeep = keepAll === "loading" || keepMenu !== null;
-  const showOther = Boolean(onTogglePin || onReveal || onUnlink || onRemove || onRecover);
+  const showOther = Boolean(
+    onTogglePin || onRename || onReveal || onUnlink || onRemove || onRecover,
+  );
 
   return (
     <ContextMenu onOpenChange={onMenuOpenChange}>
@@ -277,6 +283,11 @@ export function SidebarItem({
         {showKeep && showOther ? <ContextMenuSeparator /> : null}
         {onTogglePin ? (
           <ContextMenuItem onClick={onTogglePin}>{pinned ? "Unpin" : "Pin to top"}</ContextMenuItem>
+        ) : null}
+        {onRename ? (
+          <ContextMenuItem disabled={writeDisabled} onClick={onRename}>
+            Rename…
+          </ContextMenuItem>
         ) : null}
         {onReveal ? (
           <ContextMenuItem onClick={onReveal}>Go to location</ContextMenuItem>

@@ -61,6 +61,7 @@ import { cn } from "@/lib/utils";
 
 import { AddRootDialog } from "./AddRootDialog";
 import { RemoveRootAlert } from "./RemoveRootAlert";
+import { RenameRootDialog } from "./RenameRootDialog";
 import { SearchBar } from "./SearchBar";
 import { SidebarItem } from "./SidebarItem";
 import { SidebarSection } from "./SidebarSection";
@@ -329,6 +330,7 @@ export function Sidebar() {
   } | null>(null);
   const [removeTarget, setRemoveTarget] = useState<RootRow | null>(null);
   const [unlinkTarget, setUnlinkTarget] = useState<RootRow | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{ slug: string; name: string } | null>(null);
   const [linkingSlug, setLinkingSlug] = useState<string | null>(null);
   const [unlinkingSlug, setUnlinkingSlug] = useState<string | null>(null);
   const [menuSession, setMenuSession] = useState<RootMenuSession | null>(null);
@@ -571,6 +573,9 @@ export function Sidebar() {
         onToggleStar={() => toggleStar(row.slug)}
         onTogglePin={() => togglePinned(row.slug)}
         onLink={() => void handleLink(row.slug)}
+        onRename={
+          row.is_agent ? undefined : () => setRenameTarget({ slug: row.slug, name: row.name })
+        }
         onRemove={() => setRemoveTarget(row)}
         onUnlink={row.linked ? () => setUnlinkTarget(row) : undefined}
         onReveal={
@@ -816,6 +821,15 @@ export function Sidebar() {
           if (!open) setUnlinkTarget(null);
         }}
         onUnlink={handleUnlink}
+      />
+      <RenameRootDialog
+        slug={renameTarget?.slug ?? ""}
+        current={renameTarget?.name ?? ""}
+        open={renameTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        writeDisabled={locked}
       />
       <QuickResolveDialog
         slug={keepSelection?.slug ?? ""}
