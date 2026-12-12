@@ -1046,6 +1046,7 @@ fn relink_after_remove_onto_moved_folder() {
     assert!(b.staging(SLUG).exists(), "remove_root keeps the staging");
     assert!(!recovery.exists());
 
+    let a_before: Vec<PathBuf> = collect(a.root.path()).into_keys().collect();
     sync_cloud(&[&a, &b]);
     b.engine.link_root(SLUG, &new_root).unwrap();
     dance(&mut [&mut a, &mut b]);
@@ -1060,7 +1061,14 @@ fn relink_after_remove_onto_moved_folder() {
         "B's old staging is not in recovery/: {archived:?}"
     );
 
-    // No mass deletion: A keeps every file both sides had, byte for byte.
+    // No mass deletion: A keeps every file it had before the relink, and the
+    // files both sides had are unchanged byte for byte.
+    let a_after = collect(a.root.path());
+    let lost: Vec<_> = a_before
+        .iter()
+        .filter(|p| !a_after.contains_key(*p))
+        .collect();
+    assert!(lost.is_empty(), "the relink deleted files on A: {lost:?}");
     assert_eq!(read(&a, "icon.png"), icon);
     assert!(a.root.path().join("CLAUDE.md").is_file());
     no_markers(a.root.path());
