@@ -2,6 +2,11 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { X } from "lucide-react";
 import { useRef, useState } from "react";
 
+import {
+  MoveRenamePrompt,
+  renameOffer,
+  type MoveRenameOffer,
+} from "@/components/main/MoveRenamePrompt";
 import { shortenPath } from "@/components/main/RootCard";
 import { RemoveRootAlert } from "@/components/sidebar/RemoveRootAlert";
 import { Badge } from "@/components/ui/badge";
@@ -18,12 +23,14 @@ import {
   clearErrors,
   dismissError,
   recoverRoot,
+  relocateRoot,
   removeRoot,
   syncNow,
   type ErrorLogEntry,
 } from "@/lib/ipc";
 import { compareRoots } from "@/lib/order";
 import { anotherComputer, gitMissingRemedy, thisComputer } from "@/lib/os";
+import { pickLocalPath } from "@/lib/pick";
 import { hasError, useRoots, useSyncing } from "@/lib/roots";
 import type { RootRow } from "@/lib/types";
 
@@ -42,6 +49,9 @@ function errorTitle(row: RootRow): string {
 function errorRemedy(row: RootRow): string {
   switch (row.status.kind) {
     case "RootMissing":
+      if (!row.is_agent) {
+        return "The project folder was moved or deleted. If it moved, choose its new folder. Otherwise put it back at this path and retry. Its synced files stay in the cloud either way.";
+      }
       return "The project folder was moved or deleted. Put it back at this path and retry. If it moved, unlink it, then link it again from its new location in the sidebar. Its synced files stay in the cloud either way.";
     case "GitMissing":
       return gitMissingRemedy();
@@ -50,7 +60,14 @@ function errorRemedy(row: RootRow): string {
   }
 }
 
-function ErrorItem({ row }: { row: RootRow }) {
+function ErrorItem({
+  row,
+  onRelocated,
+}: {
+  row: RootRow;
+  /** Called after a successful move, before the roots refresh. */
+  onRelocated?: (row: RootRow, path: string) => void;
+}) {
   const { selectRoot, refreshRoots, locked, seeding } = useRoots();
   const syncing = useSyncing();
   const writeDisabled = locked || seeding.some((item) => item.slug === row.slug);
@@ -58,6 +75,8 @@ function ErrorItem({ row }: { row: RootRow }) {
   // Held through `refreshRoots()`: a second `remove_root` would hide the project.
   const unlinkingRef = useRef(false);
   const [unlinking, setUnlinking] = useState(false);
+  const relocatingRef = useRef(false);
+  const [relocating, setRelocating] = useState(false);
 
   /** Back to an unlinked row: the project stays on Dotlore, ready to link. */
   async function handleUnlink() {
@@ -72,6 +91,25 @@ function ErrorItem({ row }: { row: RootRow }) {
     } finally {
       unlinkingRef.current = false;
       setUnlinking(false);
+    }
+  }
+
+  /** Relink the slug onto the folder the project moved to. */
+  async function handleRelocate() {
+    if (writeDisabled || relocatingRef.current) return;
+    relocatingRef.current = true;
+    try {
+      const path = await pickLocalPath();
+      if (path === null) return;
+      setRelocating(true);
+      if ((await relocateRoot(row.slug, path)) === BLOCKED) return;
+      onRelocated?.(row, path);
+      await refreshRoots();
+    } catch {
+      // Banner is set by `runTask()`.
+    } finally {
+      relocatingRef.current = false;
+      setRelocating(false);
     }
   }
 
@@ -149,6 +187,25 @@ function ErrorItem({ row }: { row: RootRow }) {
         )}
         {row.status.kind === "RootMissing" && (
           <>
+            {!row.is_agent && (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={writeDisabled || relocating}
+                      onClick={() => void handleRelocate()}
+                    />
+                  }
+                >
+                  Choose new folder…
+                </TooltipTrigger>
+                <TooltipContent>
+                  Pick the folder this project moved to. Syncing goes on from there.
+                </TooltipContent>
+              </Tooltip>
+            )}
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -309,66 +366,85 @@ export function ErrorsPanel() {
     .filter((row) => row.linked && (row.notices?.length ?? 0) > 0)
     .sort(compareRoots);
   const notices = noticed.length > 0 || appNotices.length > 0;
+  // Held here, not in `ErrorItem`: the relocated row leaves the list on refresh.
+  const [offer, setOffer] = useState<MoveRenameOffer | null>(null);
+
+  const prompt = <MoveRenamePrompt offer={offer} onDone={() => setOffer(null)} />;
 
   if (syncError === null && rows.length === 0 && commandErrors.length === 0 && !notices) {
     return (
-      <div className="flex h-full items-center justify-center px-6">
-        <p className="text-center text-muted-foreground">No errors.</p>
-      </div>
+      <>
+        {prompt}
+        <div className="flex h-full items-center justify-center px-6">
+          <p className="text-center text-muted-foreground">No errors.</p>
+        </div>
+      </>
     );
   }
 
   return (
-    <ScrollArea className="h-full">
-      <div className="flex flex-col gap-6 p-6">
-        {syncError !== null && (
-          <section className="flex flex-col gap-3">
-            <h2 className="text-label text-muted-foreground">Sync</h2>
-            <ul className="flex flex-col gap-3">
-              <SyncErrorItem raw={syncError} />
-            </ul>
-          </section>
-        )}
-        {rows.length > 0 && (
-          <section className="flex flex-col gap-3">
-            <h2 className="text-label text-muted-foreground">Projects</h2>
-            <ul className="flex flex-col gap-3">
-              {rows.map((row) => (
-                <ErrorItem key={row.slug} row={row} />
-              ))}
-            </ul>
-          </section>
-        )}
-        {notices && (
-          <section className="flex flex-col gap-3">
-            <h2 className="text-label text-muted-foreground">Notices</h2>
-            <ul className="flex flex-col gap-3">
-              {appNotices.map((message, i) => (
-                // Distinct lines are not promised: key by position.
-                <AppNoticeItem key={i} message={message} />
-              ))}
-              {noticed.map((row) => (
-                <NoticeItem key={row.slug} row={row} />
-              ))}
-            </ul>
-          </section>
-        )}
-        {commandErrors.length > 0 && (
-          <section className="flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-label text-muted-foreground">Recent errors</h2>
-              <Button variant="ghost" size="xs" onClick={() => clearErrors()}>
-                Clear all
-              </Button>
-            </div>
-            <ul className="flex flex-col gap-3">
-              {commandErrors.map((entry) => (
-                <CommandErrorItem key={entry.id} entry={entry} />
-              ))}
-            </ul>
-          </section>
-        )}
-      </div>
-    </ScrollArea>
+    <>
+      {prompt}
+      <ScrollArea className="h-full">
+        <div className="flex flex-col gap-6 p-6">
+          {syncError !== null && (
+            <section className="flex flex-col gap-3">
+              <h2 className="text-label text-muted-foreground">Sync</h2>
+              <ul className="flex flex-col gap-3">
+                <SyncErrorItem raw={syncError} />
+              </ul>
+            </section>
+          )}
+          {rows.length > 0 && (
+            <section className="flex flex-col gap-3">
+              <h2 className="text-label text-muted-foreground">Projects</h2>
+              <ul className="flex flex-col gap-3">
+                {rows.map((row) => (
+                  <ErrorItem
+                    key={row.slug}
+                    row={row}
+                    onRelocated={(moved, path) => {
+                      const newName = renameOffer(moved.name, path);
+                      if (newName) {
+                        setOffer({ slug: moved.slug, previousName: moved.name, newName });
+                      }
+                    }}
+                  />
+                ))}
+              </ul>
+            </section>
+          )}
+          {notices && (
+            <section className="flex flex-col gap-3">
+              <h2 className="text-label text-muted-foreground">Notices</h2>
+              <ul className="flex flex-col gap-3">
+                {appNotices.map((message, i) => (
+                  // Distinct lines are not promised: key by position.
+                  <AppNoticeItem key={i} message={message} />
+                ))}
+                {noticed.map((row) => (
+                  <NoticeItem key={row.slug} row={row} />
+                ))}
+              </ul>
+            </section>
+          )}
+          {commandErrors.length > 0 && (
+            <section className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-label text-muted-foreground">Recent errors</h2>
+                <Button variant="ghost" size="xs" onClick={() => clearErrors()}>
+                  Clear all
+                </Button>
+              </div>
+              <ul className="flex flex-col gap-3">
+                {commandErrors.map((entry) => (
+                  <CommandErrorItem key={entry.id} entry={entry} />
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
+      </ScrollArea>
+    </>
   );
 }

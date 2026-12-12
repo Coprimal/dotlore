@@ -441,6 +441,12 @@ export function linkRoot(slug: string, path: string): Promise<void | typeof BLOC
   );
 }
 
+export function relocateRoot(slug: string, path: string): Promise<void | typeof BLOCKED> {
+  return runTask(`Relinking ${slug}…`, () =>
+    call<void>("relocate_root", { slug, path }),
+  );
+}
+
 export function removeRoot(slug: string): Promise<void | typeof BLOCKED> {
   return runTask(`Unlinking ${slug}…`, () =>
     call<void>("remove_root", { slug }),
@@ -872,6 +878,11 @@ export function setTrashMaxMb(mb: number): Promise<void> {
   return run(() => call("set_trash_max_mb", { mb }));
 }
 
+/** `null` or a blank name goes back to the folder name; agents are refused. */
+export function setRootName(slug: string, name: string | null): Promise<void> {
+  return run(() => call("set_root_name", { slug, name }));
+}
+
 export function icloudDir(): Promise<string> {
   return call("icloud_dir");
 }
@@ -906,6 +917,11 @@ export function listenCycle(
   handler: (running: boolean) => void,
 ): Promise<UnlistenFn> {
   return on<boolean>("dotlore://cycle", handler);
+}
+
+/** `dotlore://settings`: a cycle's settings sync changed something (a rename). */
+export function listenSettings(handler: () => void): Promise<UnlistenFn> {
+  return on<void>("dotlore://settings", handler);
 }
 
 /** `dotlore://update-progress`, from `updater.rs`. */

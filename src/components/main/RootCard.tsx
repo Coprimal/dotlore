@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Star, Trash2 } from "lucide-react";
+import { Pencil, Star, Trash2 } from "lucide-react";
 
 import { RemoveRootAlert } from "@/components/sidebar/RemoveRootAlert";
+import { RenameRootDialog } from "@/components/sidebar/RenameRootDialog";
 import { formatBytes } from "@/components/tree/entries";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -90,6 +91,7 @@ export function RootCard({ row }: RootCardProps) {
   const fileCount = tracked?.files ?? 0;
   const trackedBytes = tracked?.bytes ?? 0;
   const [removeOpen, setRemoveOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   const conflicts = row.status.kind === "Conflicts" ? row.status.detail : 0;
   const seedingThis = seeding.some((item) => item.slug === row.slug);
 
@@ -192,6 +194,26 @@ export function RootCard({ row }: RootCardProps) {
             </TooltipTrigger>
             <TooltipContent>{starLabel}</TooltipContent>
           </Tooltip>
+          {row.is_agent ? null : (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    disabled={locked || seedingThis}
+                    aria-label="Rename project"
+                    onClick={() => setRenameOpen(true)}
+                    className="text-muted-foreground hover:text-foreground"
+                  />
+                }
+              >
+                <Pencil aria-hidden />
+              </TooltipTrigger>
+              <TooltipContent>Rename project</TooltipContent>
+            </Tooltip>
+          )}
           <Tooltip>
             <TooltipTrigger
               render={
@@ -218,6 +240,15 @@ export function RootCard({ row }: RootCardProps) {
         open={removeOpen}
         onOpenChange={setRemoveOpen}
       />
+      {row.is_agent ? null : (
+        <RenameRootDialog
+          slug={row.slug}
+          current={row.name}
+          open={renameOpen}
+          onOpenChange={setRenameOpen}
+          writeDisabled={locked}
+        />
+      )}
     </div>
   );
 }

@@ -3,10 +3,12 @@
 //! Synced keys: `patterns.<catalog>` for every builtin catalog id
 //! (`patterns.projects` is `Config::default_patterns`, every other id is
 //! `Config::agent_patterns[id]`), `default_ignore`, `sensitive_patterns`,
-//! `max_file_mb`, `max_seed_folder_mb`, `trash_max_mb` and
-//! `encryption_choice`. Device fields stay local. A [`Snapshot`] maps each
-//! key to a [`Field`]: a generation plus the raw config value as JSON, where
-//! `null` means the builtin.
+//! `max_file_mb`, `max_seed_folder_mb`, `trash_max_mb`,
+//! `encryption_choice`, and `names.<slug>` for every project with a renamed
+//! display name (`Config::display_names`). Device fields stay local. A
+//! [`Snapshot`] maps each key to a [`Field`]: a generation plus the raw
+//! config value as JSON, where `null` means the builtin (for a name, no
+//! override).
 //!
 //! [`apply`] merges per key: the higher gen wins; an equal gen is broken by the
 //! greater canonical value bytes, `null` lowest, so every device converges
@@ -22,11 +24,18 @@
 //! (100 MB): a lower value is dropped, so a peer cannot push a tiny cap.
 //! `encryption_choice` takes exactly `"plain"` or `"encrypted"` (`null` =
 //! undecided); any other value is dropped, so a peer cannot plant a third state.
+//! A `names.<slug>` key needs a valid slug, and its value is `null` (no
+//! override) or a non-empty name with no surrounding whitespace that
+//! [`crate::cloud::clean_name`] leaves unchanged (no control or bidi
+//! characters, at most 64 characters); anything else is dropped.
 //!
 //! An older app does not know `trash_max_mb`: it drops the key on apply and
 //! never publishes it, but drops the field from its own config.json while
 //! keeping its gen; after an upgrade that device publishes `{gen, null}`,
 //! which loses to a peer's equal-gen value, so it imports the value back.
+//! `names.<slug>` behaves the same way on an older app: dropped on apply,
+//! never published, and its `display_names` lost from config.json while the
+//! gens stay, so an upgraded device imports the names back.
 //!
 //! Trust boundary: the merge assumes every writer of the cloud folder is one
 //! of the user's own devices, as bundles already do. A writer that is not can
@@ -58,6 +67,7 @@ pub const MAX_SNAPSHOT_BYTES: usize = 1 << 20;
 pub const MAX_GEN: u64 = u32::MAX as u64;
 
 const PATTERNS_PREFIX: &str = "patterns.";
+const NAMES_PREFIX: &str = "names.";
 
 /// One synced key: its merge generation and raw value (`null` = builtin).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -90,6 +100,7 @@ enum Slot<'a> {
     MaxSeedFolder,
     TrashMax,
     EncryptionChoice,
+    Name(&'a str),
 }
 
 /// Catalog ids in dropdown order, as `engine::catalog_ids` lists them.
@@ -100,7 +111,7 @@ fn catalog_ids() -> impl Iterator<Item = &'static str> {
         .filter(|id| project::catalog_label(id).is_some())
 }
 
-/// Every synced key.
+/// Every fixed synced key; `names.<slug>` keys come from config.
 pub fn keys() -> Vec<String> {
     catalog_ids()
         .map(|id| format!("{PATTERNS_PREFIX}{id}"))
@@ -121,6 +132,9 @@ pub fn keys() -> Vec<String> {
 fn slot(key: &str) -> Option<Slot<'_>> {
     if let Some(id) = key.strip_prefix(PATTERNS_PREFIX) {
         return project::catalog_label(id).map(|_| Slot::Catalog(id));
+    }
+    if let Some(slug) = key.strip_prefix(NAMES_PREFIX) {
+        return crate::repo::valid_slug(slug).then_some(Slot::Name(slug));
     }
     match key {
         "default_ignore" => Some(Slot::DefaultIgnore),
@@ -144,6 +158,7 @@ fn raw_value(cfg: &Config, slot: Slot) -> Value {
         Slot::MaxSeedFolder => serde_json::to_value(cfg.max_seed_folder_mb),
         Slot::TrashMax => serde_json::to_value(cfg.trash_max_mb),
         Slot::EncryptionChoice => serde_json::to_value(&cfg.encryption_choice),
+        Slot::Name(slug) => serde_json::to_value(cfg.display_names.get(slug)),
     };
     v.expect("config fields always serialize")
 }
@@ -171,8 +186,17 @@ fn wins(a: &Field, b: &Field) -> bool {
 
 /// This device's snapshot: every key with an effective gen above 0.
 pub fn local(cfg: &Config) -> Snapshot {
+    let names = cfg
+        .display_names
+        .keys()
+        .map(|s| format!("{NAMES_PREFIX}{s}"));
+    let reset_names = cfg
+        .settings_gens
+        .keys()
+        .filter(|k| k.starts_with(NAMES_PREFIX))
+        .cloned();
     let mut fields = BTreeMap::new();
-    for key in keys() {
+    for key in keys().into_iter().chain(names).chain(reset_names) {
         let Some(slot) = slot(&key) else { continue };
         let gen = effective_gen(cfg, &key, slot);
         if gen > 0 {
@@ -302,6 +326,11 @@ fn normalized(slot: Slot, value: &Value) -> Option<Value> {
             c @ ("plain" | "encrypted") => serde_json::to_value(c),
             _ => return None,
         },
+        Slot::Name(_) => {
+            let s = value.as_str()?;
+            let clean = !s.is_empty() && s.trim() == s && crate::cloud::clean_name(s) == s;
+            serde_json::to_value(clean.then_some(s)?)
+        }
     };
     v.ok()
 }
@@ -331,6 +360,14 @@ fn store(cfg: &mut Config, slot: Slot, value: Value) {
         Slot::EncryptionChoice => {
             cfg.encryption_choice = serde_json::from_value(value).ok().flatten()
         }
+        Slot::Name(slug) => match serde_json::from_value(value).ok().flatten() {
+            Some(name) => {
+                cfg.display_names.insert(slug.to_string(), name);
+            }
+            None => {
+                cfg.display_names.remove(slug);
+            }
+        },
     }
 }
 
@@ -656,6 +693,46 @@ mod tests {
             assert!(apply(&mut cfg, &remote), "{good} was rejected");
             assert_eq!(local(&cfg).fields[key], field(gen, json!(good)));
         }
+    }
+
+    #[test]
+    fn a_project_name_merges_by_gen_and_a_null_reset_clears_it() {
+        let a = snap(&[("names.s", field(2, json!("Old")))]);
+        let b = snap(&[("names.s", field(3, json!("New")))]);
+        for cfg in [applied(&a, &b), applied(&b, &a)] {
+            assert_eq!(cfg.display_names["s"], "New");
+            assert_eq!(local(&cfg).fields["names.s"], field(3, json!("New")));
+        }
+        let mut cfg = applied(&a, &b);
+        let reset = snap(&[("names.s", field(4, Value::Null))]);
+        assert!(apply(&mut cfg, &reset));
+        assert!(!cfg.display_names.contains_key("s"));
+        // The cleared name is still published so peers clear it too.
+        assert_eq!(local(&cfg).fields["names.s"], field(4, Value::Null));
+    }
+
+    /// Project names come from peers: a bad value or slug is dropped.
+    #[test]
+    fn an_invalid_project_name_or_slug_is_dropped() {
+        let mut cfg = Config::default();
+        for bad in [
+            json!("bad\u{7}name"),
+            json!("x".repeat(65)),
+            json!(" padded "),
+            json!(""),
+            json!(7),
+        ] {
+            let remote = snap(&[("names.s", field(3, bad.clone()))]);
+            assert!(!apply(&mut cfg, &remote), "{bad} was accepted");
+        }
+        let bad_slug = snap(&[("names.Bad Slug", field(3, json!("Fine")))]);
+        assert!(!apply(&mut cfg, &bad_slug));
+        assert!(cfg.display_names.is_empty());
+        assert!(cfg.settings_gens.is_empty());
+
+        let ok = snap(&[("names.s", field(3, json!("Fine")))]);
+        assert!(apply(&mut cfg, &ok));
+        assert_eq!(local(&cfg).fields["names.s"], field(3, json!("Fine")));
     }
 
     #[test]

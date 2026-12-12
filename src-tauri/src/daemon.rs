@@ -214,7 +214,9 @@ pub enum Event {
 /// a cycle is in flight. During the first cycle only, `on_root` is called
 /// after each root with the statuses so far, so a cold start shows roots as
 /// they finish rather than after all of them; later cycles report whole,
-/// because a UI keeps the last full report as the roots' known statuses. A
+/// because a UI keeps the last full report as the roots' known statuses.
+/// `on_settings` is called after a cycle's settings sync changed something
+/// (a peer's project rename, say), so a UI can rediscover the roots. A
 /// cycle always runs before the first wait.
 pub fn run(
     engine: SharedEngine,
@@ -223,6 +225,7 @@ pub fn run(
     mut on_status: impl FnMut(Result<Vec<(String, RootStatus)>>),
     mut on_cycle: impl FnMut(bool),
     mut on_root: impl FnMut(&[(String, RootStatus)]),
+    mut on_settings: impl FnMut(),
 ) {
     let mut watcher: Option<RecommendedWatcher> = None;
     let mut live = Live::default();
@@ -235,7 +238,14 @@ pub fn run(
     // The `Config` the caller built the engine from may already be stale, so
     // the watch set comes from the cycle rather than the other way round.
     on_cycle(true);
-    let (status, wanted, filters, base) = cycle(&engine, &mut on_root, &gens, &live, &mut memo);
+    let (status, wanted, filters, base) = cycle(
+        &engine,
+        &mut on_root,
+        &mut on_settings,
+        &gens,
+        &live,
+        &mut memo,
+    );
     rebuild(
         &tx,
         &wanted,
@@ -302,7 +312,14 @@ pub fn run(
             clear_marks(&engine);
         }
         on_cycle(true);
-        let (status, wanted, filters, base) = cycle(&engine, &mut |_| {}, &gens, &live, &mut memo);
+        let (status, wanted, filters, base) = cycle(
+            &engine,
+            &mut |_| {},
+            &mut on_settings,
+            &gens,
+            &live,
+            &mut memo,
+        );
         if wanted != live.paths || filters != filtering {
             if wanted != built_for || filters != filtering {
                 clear_marks(&engine);
@@ -443,6 +460,7 @@ fn sweep(engine: &SharedEngine, sweeps: &mut Sweeps, now: Instant) {
 fn cycle(
     engine: &SharedEngine,
     on_root: &mut impl FnMut(&[(String, RootStatus)]),
+    on_settings: &mut impl FnMut(),
     gens: &Gens,
     live: &Live,
     memo: &mut FilterMemo,
@@ -459,10 +477,15 @@ fn cycle(
     }
     // Its own statement, so the guard is dropped before the roots loop.
     // Settings are best-effort: a failure here must not stop root sync.
-    // Changed or unknown settings may change what any root mirrors.
-    match lock().sync_settings() {
+    // Changed or unknown settings may change what any root mirrors. Bound
+    // first, so the guard is dropped before `on_settings` runs.
+    let settings = lock().sync_settings();
+    match settings {
         Ok(false) => {}
-        Ok(true) => dirty_all(gens),
+        Ok(true) => {
+            dirty_all(gens);
+            on_settings();
+        }
         Err(e) => {
             eprintln!("dotlore: settings sync: {e:#}");
             dirty_all(gens);
@@ -867,6 +890,7 @@ mod tests {
                 },
                 |_| {},
                 |_| {},
+                || {},
             )
         });
         srx.recv_timeout(Duration::from_secs(30))
@@ -1017,6 +1041,7 @@ mod tests {
                 move |so_far| {
                     let _ = ptx.send(("root", so_far.to_vec()));
                 },
+                || {},
             )
         });
 
@@ -1075,6 +1100,7 @@ mod tests {
         cycle(
             &engine,
             &mut |_| {},
+            &mut || {},
             &gens,
             &Live::default(),
             &mut FilterMemo::new(),
@@ -1092,6 +1118,7 @@ mod tests {
         let _ = cycle(
             &engine,
             &mut |_| {},
+            &mut || {},
             &gens,
             &Live::default(),
             &mut FilterMemo::new(),
@@ -1120,7 +1147,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         tx.send(Event::Control(Cmd::Quit)).unwrap();
-        run(engine, tx, rx, |_| {}, |_| {}, |_| {});
+        run(engine, tx, rx, |_| {}, |_| {}, |_| {}, || {});
 
         let left: Vec<bool> = days
             .iter()
@@ -1150,6 +1177,7 @@ mod tests {
         let status = cycle(
             &engine,
             &mut |_| {},
+            &mut || {},
             &Gens::default(),
             &Live::default(),
             &mut FilterMemo::new(),
@@ -1485,6 +1513,7 @@ mod tests {
             let status = cycle(
                 &engine,
                 &mut |_| on_root(),
+                &mut || {},
                 &gens,
                 live,
                 &mut FilterMemo::new(),
@@ -1644,9 +1673,16 @@ mod tests {
         const SKIP: (bool, bool) = (true, false);
         const WATCH: (bool, bool) = (true, true);
         let run = || {
-            let status = cycle(&engine, &mut |_| {}, &gens, &live, &mut FilterMemo::new())
-                .0
-                .unwrap();
+            let status = cycle(
+                &engine,
+                &mut |_| {},
+                &mut || {},
+                &gens,
+                &live,
+                &mut FilterMemo::new(),
+            )
+            .0
+            .unwrap();
             assert!(status.iter().all(|(_, s)| *s == RootStatus::Synced));
             assert_eq!(status.len(), 2);
             let e = engine.lock().unwrap();

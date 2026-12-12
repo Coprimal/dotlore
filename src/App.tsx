@@ -54,6 +54,7 @@ import {
   listLinkable,
   listRoots,
   listenCycle,
+  listenSettings,
   listenStatus,
   onboardingState,
   providerDir as fetchProviderDir,
@@ -514,10 +515,16 @@ export function App() {
       setState((current) => applyCycle(current, cycling));
     });
 
+    // A peer's rename reaches unlinked rows only through discovery.
+    const unlistenSettings = listenSettings(() => {
+      void refreshCombined().catch(() => {});
+    });
+
     return () => {
       cancelled = true;
       void unlisten.then((stop) => stop());
       void unlistenCycle.then((stop) => stop());
+      void unlistenSettings.then((stop) => stop());
     };
   }, [refreshCombined, queueCounts]);
 
