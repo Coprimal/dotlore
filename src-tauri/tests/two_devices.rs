@@ -1007,6 +1007,94 @@ fn link_onto_empty_root_creates_no_local_commit() {
     assert_dir_eq(c.root.path(), a.root.path());
 }
 
+/// B unlinks a slug it has published to, its folder moves, and it links the
+/// same slug again at the new path: the shape "Choose new folder…" builds on.
+/// B's old staging (the merge base) is archived, so B's folder meets the
+/// cloud history with no common ancestor.
+#[test]
+fn relink_after_remove_onto_moved_folder() {
+    let (mut a, mut b) = standard_start();
+    edit_line(&b, "CLAUDE.md", 10, "line 10 from B");
+    dance(&mut [&mut a, &mut b]);
+    assert!(
+        !own_bundles(&b).is_empty(),
+        "B must own history it wrote before its folder moved"
+    );
+
+    b.engine.remove_root(SLUG).unwrap();
+    let moved = TempDir::new().unwrap();
+    let new_root = moved.path().join("proj");
+    fs::rename(b.root.path(), &new_root).unwrap();
+    let b_file = |rel: &str| new_root.join(rel);
+
+    // While B's folder is "missing": A deletes a file and syncs alone, B
+    // edits another line of `CLAUDE.md` in the moved folder.
+    let published = bundle_count(&a);
+    fs::remove_file(a.root.path().join("agents/x.md")).unwrap();
+    dance(&mut [&mut a]);
+    assert!(bundle_count(&a) > published, "A's delete was not published");
+    let b_claude = with_line(
+        &String::from_utf8(fs::read(b_file("CLAUDE.md")).unwrap()).unwrap(),
+        20,
+        "line 20 from B",
+    );
+    fs::write(b_file("CLAUDE.md"), &b_claude).unwrap();
+    let icon = read(&a, "icon.png");
+    let a_claude = text(&a, "CLAUDE.md");
+
+    let recovery = b.home.path().join("recovery");
+    assert!(b.staging(SLUG).exists(), "remove_root keeps the staging");
+    assert!(!recovery.exists());
+
+    sync_cloud(&[&a, &b]);
+    b.engine.link_root(SLUG, &new_root).unwrap();
+    dance(&mut [&mut a, &mut b]);
+
+    // The old staging (with B's merge base) is archived, never deleted.
+    let archived: Vec<String> = fs::read_dir(&recovery)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        archived.iter().any(|n| n.starts_with(&format!("{SLUG}-"))),
+        "B's old staging is not in recovery/: {archived:?}"
+    );
+
+    // No mass deletion: A keeps every file both sides had, byte for byte.
+    assert_eq!(read(&a, "icon.png"), icon);
+    assert!(a.root.path().join("CLAUDE.md").is_file());
+    no_markers(a.root.path());
+    no_markers(&new_root);
+    assert_dir_eq(a.root.path(), &new_root);
+
+    // Only the file that really differs conflicts: identical files (icon.png)
+    // get no sibling. `CLAUDE.md` differs, and with no common ancestor it is
+    // a whole-file conflict: B's line-20 edit is kept on both devices, as the
+    // live file or the conflict side.
+    for dev in [&mut a, &mut b] {
+        let cs = dev.engine.conflicts(SLUG).unwrap();
+        assert_eq!(cs.len(), 1, "{cs:?}");
+        assert_eq!(cs[0].live, Path::new("CLAUDE.md"));
+        let (live, sibling) = dev
+            .engine
+            .conflict_sides(SLUG, &cs[0].live, &cs[0].sibling)
+            .unwrap();
+        let mut both = [live, sibling];
+        both.sort();
+        let mut want = [a_claude.clone().into_bytes(), b_claude.clone().into_bytes()];
+        want.sort();
+        assert_eq!(both, want, "a version went missing on {}", dev.id8());
+    }
+
+    // A deleted `agents/x.md` while B's folder was missing. With the merge
+    // base archived, B's folder is captured as a history unrelated to the
+    // cloud's, so its copy is an addition the merge keeps: the file comes
+    // back on both devices. A delete made elsewhere during the move is
+    // undone by the relink (resurrected, never lost).
+    assert_eq!(read(&a, "agents/x.md"), b"agent x\n");
+    assert_eq!(fs::read(b_file("agents/x.md")).unwrap(), b"agent x\n");
+}
+
 fn tracked_rels(dev: &mut Device) -> Vec<String> {
     dev.engine
         .tracked_files(SLUG)

@@ -1511,6 +1511,30 @@ impl Engine {
         self.link_root_locked(&g, &cloud, slug, path)
     }
 
+    /// Point a tracked project whose folder is missing at the folder it moved
+    /// to, keeping its slug: Unlink + Link under one home lock (never through
+    /// [`Engine::remove_root`], whose lock is not re-entrant). Every check
+    /// runs before the first change; the changes are Link's own, so the old
+    /// staging repo moves to `recovery/` before the new path is registered.
+    /// Agents are refused; display names and pins are untouched.
+    pub fn relocate_root(&mut self, slug: &str, path: &Path) -> Result<RootStatus> {
+        let g = config::lock(&self.home)?;
+        self.reload(&g)?;
+        let cloud = self.cloud();
+        let path = self.check_relocate(&cloud, slug, path)?;
+        // What this engine remembers of the old folder goes with it; the
+        // config entry is replaced by `register`.
+        self.marks.remove(slug);
+        self.stat_caches.remove(slug);
+        self.change_keys.remove(slug);
+        for map in [&self.cannot_exist, &self.held_bundles] {
+            map.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(slug);
+        }
+        self.link_tail(&g, &cloud, slug, path)
+    }
+
     /// One full cycle for one root.
     pub fn sync_root(&mut self, slug: &str) -> Result<RootStatus> {
         self.sync_root_watched(slug, None)
@@ -3786,6 +3810,15 @@ impl Engine {
         slug: &str,
         path: &Path,
     ) -> Result<RootStatus> {
+        let path = self.check_link_target(cloud, slug, path)?;
+        self.check_unregistered(slug, &path)?;
+        self.link_tail(g, cloud, slug, path)
+    }
+
+    /// The checks Link and relocate share: a valid slug with a readable
+    /// manifest, and a resolved target that is a directory outside the state
+    /// home and the provider folder. Returns the resolved target.
+    fn check_link_target(&self, cloud: &Cloud, slug: &str, path: &Path) -> Result<PathBuf> {
         check_slug(slug)?;
         cloud.read_manifest(slug).ok_or_else(|| {
             anyhow!(
@@ -3800,8 +3833,84 @@ impl Engine {
             Err(e) => return Err(e).with_context(|| format!("{} is missing", path.display())),
         }
         self.check_placement(&path)?;
-        self.check_unregistered(slug, &path)?;
+        Ok(path)
+    }
 
+    /// The relocate-only checks around [`Engine::check_link_target`], all
+    /// read-only: the slug is a tracked project whose folder is missing, the
+    /// new folder would not be an agent, cloud writes and git are available,
+    /// no rejoin is pending, the new folder is no other root's, and no sync
+    /// left a journal behind (a missing staging repo has none, so a relocate
+    /// that failed half-way can be retried). Returns the resolved target.
+    fn check_relocate(&self, cloud: &Cloud, slug: &str, path: &Path) -> Result<PathBuf> {
+        let root = self.root_cfg(slug)?;
+        if root_present(&root.path) {
+            bail!(
+                "{slug} is not missing: {} still exists",
+                root.path.display()
+            );
+        }
+        if root.is_agent(&self.home_dir) || is_catalog_agent(&self.home_dir, &root.path) {
+            bail!("{slug} is an agent folder and cannot move");
+        }
+        if !cloud.gate().is_open() {
+            return Err(anyhow::Error::new(CloudRefused));
+        }
+        if let Some(msg) = &self.epoch_error {
+            bail!("{msg}");
+        }
+        if self.awaiting_rejoin(slug) {
+            bail!("{slug} is waiting to rejoin the cloud folder");
+        }
+        if git::which_git().is_none() {
+            bail!("git was not found");
+        }
+        let path = self.check_link_target(cloud, slug, path)?;
+        let target = Root {
+            slug: slug.to_string(),
+            path: path.clone(),
+            initializing: true,
+        };
+        if target.is_agent(&self.home_dir) || is_catalog_agent(&self.home_dir, &path) {
+            bail!("{} is an agent folder", path.display());
+        }
+        if crate::portable::same_path(&root.path, &path) {
+            bail!("{slug} is already tracked at {}", path.display());
+        }
+        if let Some(r) = self
+            .cfg
+            .roots
+            .iter()
+            .find(|r| crate::portable::same_path(&r.path, &path))
+        {
+            bail!("{} is already tracked as {}", path.display(), r.slug);
+        }
+        let journal = self
+            .home
+            .join("repos")
+            .join(slug)
+            .join(".git")
+            .join("dotlore-apply.json");
+        match fs::symlink_metadata(&journal) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => bail!(
+                "A sync of this project did not finish. Put the folder back at its old path \
+                 and retry, or unlink it and link it again."
+            ),
+        }
+        Ok(path)
+    }
+
+    /// The changes Link and relocate share, in this order: archive the old
+    /// staging repo, start a fresh one, name this device in the cloud,
+    /// register `path` (replacing any same-slug entry), then one cycle.
+    fn link_tail(
+        &mut self,
+        g: &HomeLock,
+        cloud: &Cloud,
+        slug: &str,
+        path: PathBuf,
+    ) -> Result<RootStatus> {
         // No `.dotloreignore`, no `.dotloreproject`, and no local first
         // commit: all three arrive with the history the creating device
         // published.
@@ -9450,6 +9559,96 @@ mod tests {
         );
         // The re-link starts on an unborn HEAD: no deletion to capture.
         assert!(trash_files(&b).is_empty(), "{:?}", trash_files(&b));
+    }
+
+    /// "Choose new folder…": a tracked root whose folder was moved follows
+    /// it under the same slug, and its peer sees no deletion.
+    #[test]
+    fn relocate_root_moves_a_missing_folder() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        write(&a, "AGENTS.md", b"x\n");
+        add(&mut a);
+        let mut b = device(provider.path(), 'b');
+        let b_root = b.root.path().to_path_buf();
+        assert_eq!(
+            b.engine.link_root("proj-claude", &b_root).unwrap(),
+            RootStatus::Synced
+        );
+
+        let moved = TempDir::new().unwrap();
+        let new_path = moved.path().join("renamed");
+        fs::rename(&b_root, &new_path).unwrap();
+        assert_eq!(
+            b.engine.relocate_root("proj-claude", &new_path).unwrap(),
+            RootStatus::Synced
+        );
+        let cfg = Config::load(b.home.path()).unwrap();
+        assert_eq!(cfg.roots.len(), 1);
+        assert_eq!(cfg.roots[0].slug, "proj-claude");
+        assert_eq!(
+            cfg.roots[0].path,
+            crate::portable::canonicalize(&new_path).unwrap()
+        );
+        assert!(!cfg.roots[0].initializing);
+        assert_eq!(fs::read(new_path.join("CLAUDE.md")).unwrap(), b"one\n");
+        assert_eq!(fs::read(new_path.join("AGENTS.md")).unwrap(), b"x\n");
+        // The old staging repo is moved aside, never deleted.
+        assert_eq!(
+            fs::read_dir(b.home.path().join("recovery"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            a.engine.sync_root("proj-claude").unwrap(),
+            RootStatus::Synced
+        );
+        assert_eq!(fs::read(a.root.path().join("CLAUDE.md")).unwrap(), b"one\n");
+        assert_eq!(fs::read(a.root.path().join("AGENTS.md")).unwrap(), b"x\n");
+        assert!(trash_files(&a).is_empty(), "{:?}", trash_files(&a));
+    }
+
+    /// Every relocate check runs before the first change: a refusal by the
+    /// last one leaves config, the staging repo and `recovery/` as they were.
+    #[test]
+    fn relocate_root_refused_late_changes_nothing() {
+        let provider = TempDir::new().unwrap();
+        let mut a = device(provider.path(), 'a');
+        write(&a, "CLAUDE.md", b"one\n");
+        add(&mut a);
+        let elsewhere = TempDir::new().unwrap();
+
+        // Early: the old folder is still there.
+        let err = a
+            .engine
+            .relocate_root("proj-claude", elsewhere.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not missing"), "{err}");
+
+        let new_path = elsewhere.path().join("renamed");
+        fs::rename(a.root.path(), &new_path).unwrap();
+        fs::write(staging(&a).join(".git/dotlore-apply.json"), b"{}").unwrap();
+        let roots = Config::load(a.home.path()).unwrap().roots;
+        let staged = files_in(&staging(&a));
+
+        // Late: a sync of the slug did not finish.
+        let err = a
+            .engine
+            .relocate_root("proj-claude", &new_path)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "A sync of this project did not finish. Put the folder back at its old path and \
+             retry, or unlink it and link it again."
+        );
+        assert_eq!(Config::load(a.home.path()).unwrap().roots, roots);
+        assert_eq!(files_in(&staging(&a)), staged);
+        assert!(!a.home.path().join("recovery").exists());
     }
 
     #[test]

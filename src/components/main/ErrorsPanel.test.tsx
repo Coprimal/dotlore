@@ -19,6 +19,7 @@ vi.mock("@/lib/ipc", () => ({
   BLOCKED: Symbol("blocked"),
   recoverRoot: vi.fn(),
   removeRoot,
+  relocateRoot: vi.fn(),
   forgetRoot: vi.fn(),
   syncNow: vi.fn(),
   dismissError,
@@ -33,6 +34,8 @@ vi.mock("@/lib/ipc", () => ({
     errors: [],
   }),
 }));
+
+vi.mock("@/lib/pick", () => ({ pickLocalPath: vi.fn() }));
 
 vi.mock("@/components/ui/button", async () => {
   const actual = await vi.importActual<typeof import("@/components/ui/button")>(
@@ -140,6 +143,15 @@ describe("errors panel", () => {
     const failed = render([row("a", { kind: "Error", detail: "boom" })]);
     expect(failed).not.toContain(">Unlink<");
     expect(failed).not.toContain(">Remove from Dotlore<");
+  });
+
+  it("offers Choose new folder… for a missing project folder, not for an agent", () => {
+    const project = render([row("a", { kind: "RootMissing" })]);
+    expect(project).toContain(">Choose new folder…<");
+    expect(project).toContain("If it moved, choose its new folder.");
+    const agent = render([{ ...row("a", { kind: "RootMissing" }), is_agent: true }]);
+    expect(agent).not.toContain("Choose new folder");
+    expect(agent).toContain("If it moved, unlink it, then link it again");
   });
 
   it("unlinks a missing folder at once, without a dialog", () => {

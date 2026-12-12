@@ -988,6 +988,27 @@ pub async fn link_root(
     notify(&app, &state)
 }
 
+/// Point a project whose folder is missing at the folder it moved to.
+#[tauri::command]
+pub async fn relocate_root(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    slug: String,
+    path: String,
+) -> Result<(), String> {
+    let engine = state.shared_engine().map_err(front_msg)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        engine
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .relocate_root(&slug, Path::new(&path))
+            .map_err(front_err)
+    })
+    .await
+    .map_err(front_msg)??;
+    notify(&app, &state)
+}
+
 /// `None` or a blank name clears the override; the engine checks the rest.
 #[tauri::command]
 pub async fn set_root_name(

@@ -441,6 +441,12 @@ export function linkRoot(slug: string, path: string): Promise<void | typeof BLOC
   );
 }
 
+export function relocateRoot(slug: string, path: string): Promise<void | typeof BLOCKED> {
+  return runTask(`Relinking ${slug}…`, () =>
+    call<void>("relocate_root", { slug, path }),
+  );
+}
+
 export function removeRoot(slug: string): Promise<void | typeof BLOCKED> {
   return runTask(`Unlinking ${slug}…`, () =>
     call<void>("remove_root", { slug }),
