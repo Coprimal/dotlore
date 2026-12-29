@@ -192,9 +192,11 @@ script needs on this Mac are documented in `.github/release-setup.md`.
   `scripts/release-local.sh` dispatches `pages.yml` after publishing — never
   before the app. If the dispatch fails the script warns and prints
   `gh workflow run pages.yml --ref main`; run it by hand.
-- **Release for Linux.** macOS and Windows only. The Windows installers are not
-  Authenticode-signed, so SmartScreen asks on first run ("More info" → "Run
-  anyway").
+- **Build the Linux bundles.** They are optional per release: built on Linux and
+  handed over through `DOTLORE_LINUX_ARTIFACTS`, which `/cf-ship` does not set
+  (see `.github/release-setup.md`).
+- **Authenticode-sign the Windows installers.** SmartScreen asks on first run
+  ("More info" → "Run anyway").
 - **Handle entitlements or a provisioning profile.** Dotlore declares none, so
   there is no embedded profile to check and nothing that expires.
 

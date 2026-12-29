@@ -48,10 +48,11 @@ Good to know:
 
 - These are x86_64 packages. The aarch64 ones are named `Dotlore-linux-aarch64.*`, in releases that include them; aarch64 is untested.
 - The packages are not code-signed.
-- Updates: the AppImage is updated in place from the in-app prompt. deb and rpm installs update through the same in-app prompt, which asks for an administrator password.
-- Tray: stock GNOME shows no tray item without the AppIndicator extension. Dotlore keeps syncing in the background, and launching it again brings its window back.
-- "On screen lock or sleep" (encryption) is detected through logind and the desktop's screen saver. If logind cannot be reached, Dotlore warns and locks at once under that setting.
-- Cloud folder: Dotlore suggests the sync folders it finds in your home (`~/OneDrive*`, `~/Dropbox`, `~/Google Drive`, `~/Nextcloud`, `~/ownCloud`, `~/MEGA`, `~/Seafile`, `~/SynologyDrive`, `~/kDrive`, `~/Tresorit`, `~/Sync`), or pick any folder. It must be a real local folder that supports hard links: virtual mounts such as GNOME's Google Drive or pCloud's drive do not work.
+- Updates: the AppImage is updated in place from the in-app prompt. A deb or rpm install downloads the new package from the same prompt and installs it after asking for an administrator password (`pkexec`, or `sudo`). Any other copy, such as an unpacked AppImage, never updates itself, and "Check for Updates…" says so.
+- Tray: stock GNOME shows no tray item without the AppIndicator extension. Dotlore keeps syncing in the background, announces an update in a dialog, and launching it again brings its window back.
+- "On screen lock or sleep" (encryption) is detected through logind and the desktop's screen saver, and the computer waits to suspend until the key is dropped. If logind cannot be reached, Dotlore warns and locks at once under that setting. A screen locker that tells neither, such as plain `i3lock`, is not detected.
+- Cloud folder: Dotlore suggests the sync folders it finds in your home (`~/OneDrive*`, `~/Dropbox`, `~/Google Drive`, `~/Nextcloud`, `~/ownCloud`, `~/MEGA`, `~/Seafile`, `~/SynologyDrive`, `~/kDrive`, `~/Tresorit`, `~/Sync`), or pick any folder. Virtual mounts such as GNOME's Google Drive (gvfs) or pCloud's drive are not suggested, and often lack both hard links and a no-replace rename; publishing needs one of the two.
+- AppImage: the file manager or browser it opens inherits the AppImage's library paths, which can make them misbehave on some distributions. The deb and rpm do not do this.
 
 ### 💻 macOS, Windows and Linux
 
@@ -136,6 +137,7 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
 ```bash
 # Debian / Ubuntu
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+# (build-essential brings dpkg-dev, which the AppImage step needs)
 # Fedora (from the Tauri docs, not tried here), plus the C development tools group
 sudo dnf install webkit2gtk4.1-devel openssl-devel curl wget file libappindicator-gtk3-devel librsvg2-devel libxdo-devel
 ```

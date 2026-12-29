@@ -944,10 +944,22 @@ docs/</pre>
                     deleted from your other computers.
                   </li>
                   <li>
-                    Linux has no iCloud, and iCloud Drive is not offered. The
-                    cloud folder must be a real local folder that supports hard
-                    links: virtual mounts such as GNOME's Google Drive or
-                    pCloud's drive do not work.
+                    Linux has no iCloud, and iCloud Drive is not offered.
+                    Virtual mounts such as GNOME's Google Drive (gvfs) or
+                    pCloud's drive are not suggested, and often lack both hard
+                    links and a no-replace rename; publishing needs one of the
+                    two.
+                  </li>
+                  <li>
+                    Linux updates: the AppImage updates in place; a
+                    <code>.deb</code> or <code>.rpm</code> install asks for an
+                    administrator password. Other copies do not update
+                    themselves.
+                  </li>
+                  <li>
+                    Linux "On screen lock or sleep" uses logind and the
+                    desktop's screen saver. A locker that tells neither, such as
+                    plain <code>i3lock</code>, is not detected.
                   </li>
                   <li>
                     Linux: stock GNOME shows no tray item without the

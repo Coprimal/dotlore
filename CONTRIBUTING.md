@@ -129,7 +129,9 @@ pnpm build                 # AppImage, .deb and .rpm
 pnpm build --bundles deb   # one format
 ```
 
-The bundles land in `<target>/release/bundle/{appimage,deb,rpm}/`; `<target>` is `src-tauri/target` unless `.cargo/config.toml` says otherwise. Export `TAURI_SIGNING_PRIVATE_KEY` and `_PASSWORD` as for a macOS build: without them the bundles are written and the build then fails at signing. The Tauri bundler downloads the AppImage tooling on the first build. When `/dev/fuse` is missing (containers, some servers), `scripts/build.sh` sets `APPIMAGE_EXTRACT_AND_RUN` itself. Tests run natively with `pnpm test`.
+The bundles land in `<target>/release/bundle/{appimage,deb,rpm}/`; `<target>` is `src-tauri/target` unless `.cargo/config.toml` says otherwise. Export `TAURI_SIGNING_PRIVATE_KEY` and `_PASSWORD` as for a macOS build: without them the bundles are written and the build then fails at signing. The Tauri bundler downloads the AppImage tooling on the first build. `scripts/build.sh` runs that tooling unpacked, so it needs no FUSE: it exports `APPIMAGE_EXTRACT_AND_RUN=1` unless the variable is already set. On Debian and Ubuntu the AppImage step also needs `dpkg-architecture` (package `dpkg-dev`, which `build-essential` brings in). Tests run natively with `pnpm test`.
+
+Verified on Debian 13 x86_64 with Rust 1.101 (the minimum stays 1.89): `Dotlore_<v>_amd64.AppImage` (about 97 MB), `Dotlore_<v>_amd64.deb` and `Dotlore-<v>-1.x86_64.rpm` (about 10 MB each), plus a `.sig` for each when the updater key is exported.
 
 ### Idle benchmark
 
@@ -203,8 +205,9 @@ Modules added for Windows support in `src-tauri/src/` (`nofollow.rs` and `portab
 Modules added for Linux support in `src-tauri/src/`:
 
 - `login_linux.rs` — start at login on Linux, as an XDG autostart entry written in process. `main.rs` hands it `XDG_CONFIG_HOME` and `APPIMAGE`.
-- `session_linux.rs` — locks the encryption session on screen lock or sleep, under the same policy, from logind (`PrepareForSleep`, session `Lock` / `LockedHint`) and the desktop's ScreenSaver D-Bus signal. Without logind it warns and locks at once.
-- `lib.rs` — the second-launch handover on Linux: a socket in the state folder brings the running copy's window back.
+- `session_linux.rs` — locks the encryption session when the screen locks or the computer suspends, under the same policy, over D-Bus: logind (`PrepareForSleep`, session `Lock` / `LockedHint`) and the `ActiveChanged` signal of the freedesktop, GNOME, Cinnamon, MATE and Xfce ScreenSaver interfaces. It holds a logind delay inhibitor, so the computer does not suspend before the key is dropped. It fails closed: if logind cannot be reached, then under "On screen lock or sleep" it locks at once and warns.
+- `instance_linux.rs` — a second launch brings back the running copy's window: the running copy listens on `<state folder>/app.sock` (mode 0600, replaced only while holding `app.lock`; anything there that is not a socket is left alone). Keyed by the state folder, so a dev copy with another `DOTLORE_HOME` starts on its own.
+- `tray_linux.rs` — tells whether the desktop shows tray icons (a `StatusNotifierWatcher` on the session bus). Where it does not, a background check that finds an update prompts in a dialog.
 
 ## Known limits on Windows
 
@@ -216,19 +219,22 @@ Modules added for Linux support in `src-tauri/src/`:
 
 ## Known limits on Linux
 
-- Stock GNOME without the AppIndicator extension shows no tray item. Dotlore keeps syncing, and launching it again brings the window back.
+- Stock GNOME without the AppIndicator extension shows no tray item. Dotlore keeps syncing, a found update is announced in a dialog, and launching Dotlore again brings the window back.
 - The tray item has no tooltip (AppIndicator has none); a click opens the menu.
 - There is no iCloud: upload status and placeholder download are macOS only, and iCloud Drive is not offered.
-- The cloud folder must support hard links. FUSE and other virtual mounts usually do not.
-- File watching uses inotify. A very large tree can exceed `fs.inotify.max_user_watches`: raise it with `sysctl` if a project is not picked up promptly (the daemon also rescans periodically).
-- aarch64 compiles from the same code but is untested.
-- A `%` in the install path may keep some desktops from launching the autostart entry.
+- Publishing needs hard links or an atomic no-replace rename (`renameat2` with `RENAME_NOREPLACE`) in the cloud folder; a folder with neither cannot be used. Virtual mounts such as GNOME's Google Drive (gvfs) or pCloud's drive are not suggested and often lack both.
+- File watching uses inotify, and the watcher never follows symlinks. A project folder or cloud `dotlore` folder that is itself a symlink is polled every 30 s instead. A very large tree can exceed `fs.inotify.max_user_watches`; that folder then falls back to polling (raise the sysctl).
+- A screen locker that tells neither logind nor a ScreenSaver interface, such as plain `i3lock`, is not detected.
+- An AppImage passes its own library paths (`LD_LIBRARY_PATH`, `GTK_PATH`, …) to what it opens through `xdg-open` (file manager, browser), which can misbehave on some distributions. The deb and rpm do not.
+- A `%` in the install path may keep some desktops from launching the autostart entry, and after moving an AppImage file "Start at login" has to be turned off and on again.
+- aarch64 builds from the same code but is untested.
+- Not tried on a real desktop session, on Wayland or across a real suspend: testing ran under Xvfb with private D-Bus buses, and lock and sleep against a fake logind. Installing an update is untested too, as there is no Linux release yet.
 
 ## Invariants
 
 Breaking any of these loses or leaks user data.
 
-- **No shell, ever.** `std::process::Command` with argv arrays. On macOS only `git`, `brctl`, `hostname`, `launchctl` may run; on Windows only `git` (the device name comes from `GetComputerNameExW` and start at login from the registry, both in process); on Linux only `git` may run (the device name is read from `/proc/sys/kernel/hostname` and start at login is a file under `~/.config/autostart`, both in process). This governs the sync engine. _Exceptions:_ `tauri-plugin-updater`, reached only from `src-tauri/src/updater.rs`: on macOS it runs `touch`, re-execs the app, and may use an admin AppleScript to move the new bundle; on Windows it runs the downloaded NSIS installer; on Linux it replaces the AppImage in place and re-execs the app, or for a deb or rpm install runs `dpkg -i` / `rpm -U` through `pkexec`, falling back to `sudo` (with a `zenity` or `kdialog` password prompt first). And on Linux `tauri-plugin-opener` runs `xdg-open` (its fallbacks: `gio open`, `gnome-open`, `kde-open`) to open a folder, reached from `commands::open_folder`, or a link, from the title bar's `openUrl`. Nothing in the engine may call either.
+- **No shell, ever.** `std::process::Command` with argv arrays. On macOS only `git`, `brctl`, `hostname`, `launchctl` may run; on Windows only `git` (the device name comes from `GetComputerNameExW` and start at login from the registry, both in process); on Linux only `git` may run (the device name is read from `/proc/sys/kernel/hostname` and start at login is a file under `~/.config/autostart`, both in process). This governs the sync engine. _Exceptions:_ `tauri-plugin-updater`, reached only from `src-tauri/src/updater.rs`: on macOS it runs `touch`, re-execs the app, and may use an admin AppleScript to move the new bundle; on Windows it runs the downloaded NSIS installer; on Linux it replaces the AppImage in place and runs only the restarted app, or for a deb or rpm install runs `dpkg -i` / `rpm -U` through `pkexec`, falling back to `sudo -S` with a `zenity` or `kdialog` password prompt, or to plain `sudo`, and then the restarted app. A copy that is none of the three never updates itself (`updater::updates_itself`). And on Linux `tauri-plugin-opener` runs `xdg-open` (its fallbacks: `gio open`, `gnome-open`, `kde-open`) to open a folder, reached from `commands::open_folder`, or a link, from the title bar's `openUrl`. Nothing in the engine may call either.
 - **Hermetic git.** Every call goes through `Git::command`, which runs `env_clear()` and sets only the hermetic variables (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, author/committer, `GIT_EDITOR=true`, `GIT_TERMINAL_PROMPT=0`) plus `PATH`, on every OS: `PATH` is the only ambient variable passed through. Never switch to `env_remove`: `GIT_CONFIG_PARAMETERS` and `GIT_TEMPLATE_DIR` both reach code execution, and a denylist cannot keep up.
 - **No console windows.** On Windows every child process gets `CREATE_NO_WINDOW` (`git::no_window`), or each `git` call would flash a console.
 - **No environment reads.** Only `main.rs` calls `config::default_home()`. Everything else takes `home: &Path`. On Windows `USERPROFILE` and `LOCALAPPDATA` are read only there too (`main.rs` and `config::default_home`). On Linux `XDG_DATA_HOME` is read in `config::default_home`, and `XDG_CONFIG_HOME` and `APPIMAGE` only in `main.rs`, which hands them to `login_linux` through `dotlore::set_environment`.
@@ -257,7 +263,7 @@ Synced files hold API keys: widening permissions, leaving temp copies, or loggin
 
 ## Dependencies
 
-Locked to `anyhow`, `serde`, `serde_json`, `ignore`, `notify` (`tempfile` for tests), plus the RustCrypto crates for sensitive-file encryption (`crypt.rs`): `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`, `zeroize`, `getrandom`. They give an age-style recipient encryption (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, Argon2id password wrap) without the `age` crate's ~58 packages. On Windows only, `windows-sys` for the in-process Win32 calls (no-follow opens, the `Run` key, power and session notifications, the computer name) and `tauri-plugin-single-instance`. On Linux only, `gio` (already part of Tauri's GTK stack, no new package) for the D-Bus signals of screen lock and sleep. Prefer stdlib; a new crate needs a reason.
+Locked to `anyhow`, `serde`, `serde_json`, `ignore`, `notify` (`tempfile` for tests), plus the RustCrypto crates for sensitive-file encryption (`crypt.rs`): `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`, `zeroize`, `getrandom`. They give an age-style recipient encryption (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, Argon2id password wrap) without the `age` crate's ~58 packages. On Windows only, `windows-sys` for the in-process Win32 calls (no-follow opens, the `Run` key, power and session notifications, the computer name) and `tauri-plugin-single-instance`. On Linux only, `gio` (already part of Tauri's GTK stack, no new package) for D-Bus: screen lock, sleep and the tray watcher. Prefer stdlib; a new crate needs a reason.
 
 ## Tests
 
@@ -268,7 +274,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 ```
 
-In-file `#[cfg(test)]` modules with `tempfile::TempDir`. A test must fail when its fix is reverted — check it. The two-device smoke test is `src-tauri/tests/two_devices.rs`.
+In-file `#[cfg(test)]` modules with `tempfile::TempDir`. A test must fail when its fix is reverted — check it. The two-device smoke test is `src-tauri/tests/two_devices.rs`. On Linux, the D-Bus tests in `session_linux.rs` and `tray_linux.rs` start a private `dbus-daemon`, and skip with a message when it is not installed.
 
 ## Commits
 

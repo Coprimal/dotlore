@@ -35,9 +35,10 @@ Platforms: macOS (universal: Apple silicon and Intel), Windows 11 (x64 and ARM64
 - macOS only: the iCloud upload status ("Synced to cloud"), the download of iCloud placeholder files (`brctl`), and the native About panel.
 - The executable bit is kept on macOS and Linux but cannot be set on Windows.
 - Names Windows cannot hold (reserved device names such as `CON.md`, a `:` in a name, a trailing dot or space, names that differ only in case) are reported in the Notices panel and never written on Windows. They are never deleted from other computers. Linux syncs them as usual, and names that differ only in case can both exist there.
-- Linux has no iCloud (no upload status, no placeholder download, iCloud Drive is not offered), and About is a plain message box. The cloud folder must be a real local folder that supports hard links: virtual mounts such as GNOME's Google Drive (gvfs) or pCloud's drive do not work.
-- Linux tray: it needs StatusNotifierItem/AppIndicator support, so stock GNOME without the AppIndicator extension shows no item; Dotlore keeps syncing, and launching it again brings its window back. The tray item has no tooltip.
-- Linux "On screen lock or sleep": detected through logind and the desktop's screen saver; if logind cannot be reached, Dotlore warns and locks at once under that setting.
+- Linux has no iCloud (no upload status, no placeholder download, iCloud Drive is not offered), and About is a plain message box. Virtual mounts such as GNOME's Google Drive (gvfs) or pCloud's drive are not suggested, and often lack both hard links and a no-replace rename; publishing needs one of the two.
+- Linux tray: it needs StatusNotifierItem/AppIndicator support, so stock GNOME without the AppIndicator extension shows no item; Dotlore keeps syncing, announces an update in a dialog, and launching it again brings its window back. The tray item has no tooltip.
+- Linux "On screen lock or sleep": detected through logind and the desktop's screen saver; if logind cannot be reached, Dotlore warns and locks at once under that setting. A locker that tells neither, such as plain `i3lock`, is not detected.
+- Linux updates: the AppImage updates in place; a deb or rpm install downloads the new package and installs it after an administrator prompt (`pkexec`, or `sudo`). Any other copy does not update itself.
 
 ## Encrypting sensitive files
 
