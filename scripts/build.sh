@@ -78,11 +78,10 @@ if [ "$(uname -s)" = "Linux" ]; then
 	rm -rf "$bundle_dir/appimage" "$bundle_dir/deb" "$bundle_dir/rpm"
 
 	# The AppImage tools (linuxdeploy, appimagetool) are AppImages themselves
-	# and cannot mount without FUSE (containers, some servers): tell them to
-	# unpack and run instead.
-	if [ ! -e /dev/fuse ]; then
-		export APPIMAGE_EXTRACT_AND_RUN=1
-	fi
+	# and only mount with FUSE 2 (libfuse.so.2), which containers and current
+	# distros often lack even where /dev/fuse exists. Unpack-and-run works
+	# everywhere, so it is the default; an exported value still wins.
+	export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
 
 	# The status is kept, not left to set -e: without the updater key the CLI
 	# writes the bundles and then fails at signing, and the paths of what it did
