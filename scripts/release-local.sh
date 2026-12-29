@@ -8,6 +8,11 @@
 # Nothing is tagged or published unless the build and every check pass.
 # After the release, --clean-local sweeps this Mac's stale Cargo builds.
 #
+# Linux bundles cannot be built on a Mac. To ship them, build on each Linux
+# machine with `pnpm build` (same commit, updater key exported), copy the
+# AppImage, its .sig, the .deb and the .rpm into one folder here, and set
+# DOTLORE_LINUX_ARTIFACTS to it. Unset, the release has no Linux files.
+#
 # Secrets come from the login keychain and ~/.tauri, travel only as an env
 # prefix on the scripts/build.sh call, and are never printed.
 set -euo pipefail
@@ -30,6 +35,9 @@ Usage: scripts/release-local.sh --expect-version <X.Y.Z> [--dry-run | --build-on
   --publish-only        resume after the tag push: reuse the built artifacts and publish
   --clean-local         after the release is published: sweep Cargo builds unused for 7 days
   -h, --help            show this help
+
+  DOTLORE_LINUX_ARTIFACTS=<absolute dir>  also release the Linux bundles in <dir>
+                                          (set it again with --publish-only)
 EOF
 }
 
@@ -110,6 +118,9 @@ cleanup() {
 	rm -rf "$tmp"
 	if [ "$status" -ne 0 ] && [ "$tag_pushed" -eq 1 ]; then
 		echo "tag $tag is pushed; never delete it. Resume: pnpm release --expect-version $ver --publish-only" >&2
+		if [ -n "${DOTLORE_LINUX_ARTIFACTS:-}" ]; then
+			echo "keep DOTLORE_LINUX_ARTIFACTS=$DOTLORE_LINUX_ARTIFACTS set for the resume, or it publishes without Linux" >&2
+		fi
 	fi
 }
 trap cleanup EXIT
@@ -154,6 +165,49 @@ awk -v v="$ver" '
 	found { print }
 ' CHANGELOG.md >"$tmp/notes.md"
 grep -q '[^[:space:]]' "$tmp/notes.md" || fail "CHANGELOG.md has no non-empty '## $tag' section"
+
+# --- Linux artifacts (opt-in) -----------------------------------------------------
+# Built elsewhere, so checked before anything is built here, and copied into $tmp
+# under their release names: a change in the folder during the long Mac build
+# cannot reach the release. An arch is shipped whole or not at all.
+linux_assets=()
+linux_manifest=()
+if [ -n "${DOTLORE_LINUX_ARTIFACTS:-}" ]; then
+	linux_dir="$DOTLORE_LINUX_ARTIFACTS"
+	case "$linux_dir" in /*) ;; *) fail "DOTLORE_LINUX_ARTIFACTS must be an absolute path" ;; esac
+	[ -d "$linux_dir" ] || fail "DOTLORE_LINUX_ARTIFACTS is not a directory: $linux_dir"
+	known=" "
+	for arch in x86_64 aarch64; do
+		# The bundler's own names; the arch spelling differs per package format.
+		case "$arch" in
+			x86_64) appimage="Dotlore_${ver}_amd64.AppImage" deb="Dotlore_${ver}_amd64.deb" ;;
+			aarch64) appimage="Dotlore_${ver}_aarch64.AppImage" deb="Dotlore_${ver}_arm64.deb" ;;
+		esac
+		rpm="Dotlore-${ver}-1.$arch.rpm"
+		known="$known$appimage $deb $rpm "
+		[ -e "$linux_dir/$appimage" ] || [ -e "$linux_dir/$deb" ] || [ -e "$linux_dir/$rpm" ] || continue
+		for f in "$appimage" "$appimage.sig" "$deb" "$rpm"; do
+			[ -s "$linux_dir/$f" ] || fail "missing or empty Linux artifact: $linux_dir/$f"
+		done
+		python3 scripts/latest_json.py linux-sig src-tauri/tauri.conf.json "$linux_dir/$appimage.sig" "$appimage"
+		stable="Dotlore-linux-$arch"
+		cp "$linux_dir/$appimage" "$tmp/$stable.AppImage"
+		cp "$linux_dir/$appimage.sig" "$tmp/$stable.AppImage.sig"
+		cp "$linux_dir/$deb" "$tmp/$stable.deb"
+		cp "$linux_dir/$rpm" "$tmp/$stable.rpm"
+		linux_assets+=("$tmp/$stable.AppImage" "$tmp/$stable.AppImage.sig" "$tmp/$stable.deb" "$tmp/$stable.rpm")
+		linux_manifest+=("--linux-$arch" "https://github.com/$repo/releases/download/$tag/$stable.AppImage" "$tmp/$stable.AppImage.sig")
+	done
+	# A package of another version, or a renamed one, must not be skipped in silence.
+	for f in "$linux_dir"/*.AppImage "$linux_dir"/*.deb "$linux_dir"/*.rpm; do
+		[ -e "$f" ] || continue
+		case "$known" in
+			*" $(basename "$f") "*) ;;
+			*) fail "unexpected file in DOTLORE_LINUX_ARTIFACTS (not a $ver bundle): $f" ;;
+		esac
+	done
+	[ "${#linux_assets[@]}" -gt 0 ] || fail "no $ver Linux bundles in $linux_dir"
+fi
 
 # --- repository state -------------------------------------------------------------
 if [ "$mode" = "release" ] || [ "$mode" = "dry-run" ]; then
@@ -300,7 +354,8 @@ win_arm64="$(windows_setup aarch64-pc-windows-msvc arm64)"
 # The updater manifest. Version and tag come from --expect-version, which the
 # Cargo.toml check above already matched.
 python3 scripts/latest_json.py build "$ver" "$tag" "$repo" \
-	"$app.tar.gz.sig" "$win_x64.sig" "$win_arm64.sig" >"$tmp/latest.json"
+	"$app.tar.gz.sig" "$win_x64.sig" "$win_arm64.sig" \
+	${linux_manifest[@]+"${linux_manifest[@]}"} >"$tmp/latest.json"
 python3 scripts/latest_json.py check "$tmp/latest.json" "$ver"
 
 if [ "$mode" = "build-only" ]; then
@@ -310,6 +365,10 @@ if [ "$mode" = "build-only" ]; then
 	for f in "$app" "$app.tar.gz" "$app.tar.gz.sig" "$dmg" "$win_x64" "$win_x64.sig" "$win_arm64" "$win_arm64.sig" "$bundle/latest.json"; do
 		echo "artifact: $f"
 	done
+	# Their copies in $tmp go away with this run.
+	if [ -n "${DOTLORE_LINUX_ARTIFACTS:-}" ]; then
+		echo "Linux bundles checked in $DOTLORE_LINUX_ARTIFACTS"
+	fi
 	exit 0
 fi
 
@@ -346,7 +405,8 @@ cp "$win_arm64" "$tmp/Dotlore-windows-arm64-setup.exe"
 gh release upload "$tag" "$dmg" "$tmp/Dotlore-universal.dmg" "$app.tar.gz" "$app.tar.gz.sig" \
 	"$win_x64" "$win_x64.sig" "$tmp/Dotlore-windows-x64-setup.exe" \
 	"$win_arm64" "$win_arm64.sig" "$tmp/Dotlore-windows-arm64-setup.exe" \
-	"$tmp/latest.json"
+	"$tmp/latest.json" \
+	${linux_assets[@]+"${linux_assets[@]}"}
 gh release edit "$tag" --draft=false
 
 # /releases/latest serves neither drafts nor prereleases.

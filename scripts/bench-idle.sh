@@ -45,6 +45,12 @@
 # this.
 set -euo pipefail
 
+# Built on macOS tools (`sample`, `/usr/bin/time -l`, .app bundles).
+if [ "$(uname -s)" != "Darwin" ]; then
+	echo "error: scripts/bench-idle.sh runs on macOS only" >&2
+	exit 1
+fi
+
 SEED_CMD="cargo run --release --manifest-path src-tauri/Cargo.toml --example idle_bench --"
 STEP=5
 

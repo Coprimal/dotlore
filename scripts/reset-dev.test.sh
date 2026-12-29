@@ -2,8 +2,11 @@
 #
 # Tests for scripts/reset-dev.sh. Isolates $HOME so WebKit / LaunchAgents
 # never touch the real user directories, and stubs launchctl so --yes
-# cannot bootout the live Dotlore LaunchAgent.
+# cannot bootout the live Dotlore LaunchAgent. The XDG variables are dropped for
+# the same reason $HOME is replaced: on Linux they would point --yes at the real
+# user directories.
 set -euo pipefail
+unset XDG_DATA_HOME XDG_CACHE_HOME XDG_CONFIG_HOME
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 script="$root/scripts/reset-dev.sh"
@@ -257,5 +260,79 @@ if grep -F -- "$state6/Library/WebKit" <<<"$out6" >/dev/null; then
 	fail "mentioned WebKit under DOTLORE_HOME"$'\n'"$out6"
 fi
 echo "ok: WebKit path is \$HOME, not DOTLORE_HOME"
+
+# ---------------------------------------------------------------------------
+# Linux: XDG data/cache and the autostart entry, by default and by XDG_*. A
+# stubbed uname runs these on any host.
+# ---------------------------------------------------------------------------
+fake_os() {
+	mkdir -p "$workdir/os-$1"
+	printf '#!/usr/bin/env bash\necho %s\n' "$1" >"$workdir/os-$1/uname"
+	chmod +x "$workdir/os-$1/uname"
+}
+fake_os Linux
+fake_os Darwin
+
+# seed <data> <cache> <config>: the Linux leftovers, plus what must survive
+# every run — the installed app's real state and another autostart entry.
+seed() {
+	mkdir -p "$1/dev.dinhanhthi.dotlore" "$1/dotlore" "$2/dev.dinhanhthi.dotlore" "$3/autostart"
+	printf 'real' >"$1/dotlore/config.json"
+	printf 'x' >"$3/autostart/dev.dinhanhthi.dotlore.desktop"
+	printf 'x' >"$3/autostart/other.desktop"
+}
+
+# run_linux_case <label> <data> <cache> <config> [VAR=value …]
+run_linux_case() {
+	local label="$1" data="$2" cache="$3" config="$4" out p
+	shift 4
+	local home="$workdir/$label-home" state="$workdir/$label-state"
+	local paths=(
+		"$data/dev.dinhanhthi.dotlore"
+		"$cache/dev.dinhanhthi.dotlore"
+		"$config/autostart/dev.dinhanhthi.dotlore.desktop"
+	)
+	mkdir -p "$home" "$state"
+	seed "$data" "$cache" "$config"
+
+	out=$(env HOME="$home" DOTLORE_HOME="$state" PATH="$workdir/os-Linux:$PATH" "$@" bash "$script" 2>&1) ||
+		fail "$label dry-run failed"$'\n'"$out"
+	for p in "${paths[@]}"; do
+		assert_file "$p"
+		grep -F -q -- "would remove $p" <<<"$out" || fail "$label dry-run did not list $p"$'\n'"$out"
+	done
+
+	out=$(env HOME="$home" DOTLORE_HOME="$state" PATH="$workdir/os-Linux:$PATH" "$@" bash "$script" --yes 2>&1) ||
+		fail "$label --yes failed"$'\n'"$out"
+	for p in "${paths[@]}"; do
+		assert_gone "$p"
+		grep -F -q -- "removed $p" <<<"$out" || fail "$label --yes did not report $p"$'\n'"$out"
+	done
+	assert_file "$data/dotlore/config.json"
+	assert_file "$config/autostart/other.desktop"
+}
+
+h="$workdir/xdg-default-home"
+run_linux_case xdg-default "$h/.local/share" "$h/.cache" "$h/.config"
+echo "ok: Linux removes the default XDG leftovers, never the installed app's state"
+
+x="$workdir/xdg-custom"
+run_linux_case xdg-set "$x/data" "$x/cache" "$x/config" \
+	XDG_DATA_HOME="$x/data" XDG_CACHE_HOME="$x/cache" XDG_CONFIG_HOME="$x/config"
+echo "ok: Linux follows the XDG variables"
+
+h="$workdir/xdg-relative-home"
+run_linux_case xdg-relative "$h/.local/share" "$h/.cache" "$h/.config" \
+	XDG_DATA_HOME=rel XDG_CACHE_HOME=rel XDG_CONFIG_HOME=rel
+echo "ok: relative XDG variables are ignored"
+
+h="$workdir/darwin-home"
+seed "$h/.local/share" "$h/.cache" "$h/.config"
+out=$(HOME="$h" DOTLORE_HOME="$workdir/darwin-state" PATH="$workdir/os-Darwin:$PATH" bash "$script" --yes 2>&1) ||
+	fail "non-Linux run failed"$'\n'"$out"
+assert_file "$h/.local/share/dev.dinhanhthi.dotlore"
+assert_file "$h/.cache/dev.dinhanhthi.dotlore"
+assert_file "$h/.config/autostart/dev.dinhanhthi.dotlore.desktop"
+echo "ok: off Linux the XDG paths are left alone"
 
 echo "all tests passed"
