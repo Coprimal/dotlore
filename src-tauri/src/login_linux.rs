@@ -42,8 +42,9 @@ fn environment() -> &'static Environment {
     ENVIRONMENT.get_or_init(Environment::default)
 }
 
-/// Whether the entry is installed and not switched off with `Hidden=true`,
-/// which is how a desktop's own startup settings may disable it.
+/// Whether the entry is installed and not switched off with `Hidden=true` or
+/// `X-GNOME-Autostart-enabled=false`, which is how a desktop's own startup
+/// settings may disable it.
 pub fn is_enabled(home_dir: &Path) -> bool {
     entry_enabled(&entry_path(
         environment().xdg_config_home.as_deref(),
@@ -121,8 +122,12 @@ fn entry_enabled(entry: &Path) -> bool {
     is_regular(entry).unwrap_or(false)
         && fs::read_to_string(entry).is_ok_and(|text| {
             !text.lines().any(|line| {
-                line.split_once('=')
-                    .is_some_and(|(k, v)| k.trim() == "Hidden" && v.trim() == "true")
+                line.split_once('=').is_some_and(|(k, v)| {
+                    matches!(
+                        (k.trim(), v.trim()),
+                        ("Hidden", "true") | ("X-GNOME-Autostart-enabled", "false")
+                    )
+                })
             })
         })
 }
@@ -259,18 +264,24 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_entry_is_off_until_enabled_again() {
+    fn an_entry_a_desktop_tool_disabled_is_off_until_enabled_again() {
         let td = TempDir::new().unwrap();
         let entry = entry_path(None, td.path());
         let program = Path::new("/usr/bin/dotlore");
         enable(&entry, program).unwrap();
-        let mut text = fs::read_to_string(&entry).unwrap();
-        text.push_str("Hidden=true\n");
-        fs::write(&entry, text).unwrap();
-        assert!(!entry_enabled(&entry));
+        let on = fs::read_to_string(&entry).unwrap();
+        let gnome = "X-GNOME-Autostart-enabled=";
+        for off in [
+            format!("{on}Hidden=true\n"),
+            on.replace(&format!("{gnome}true"), &format!("{gnome}false")),
+        ] {
+            assert_ne!(off, on);
+            fs::write(&entry, &off).unwrap();
+            assert!(!entry_enabled(&entry), "{off}");
 
-        enable(&entry, program).unwrap();
-        assert!(entry_enabled(&entry));
+            enable(&entry, program).unwrap();
+            assert!(entry_enabled(&entry));
+        }
     }
 
     #[test]

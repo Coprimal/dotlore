@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::event::{AccessKind, AccessMode};
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config as WatchConfig, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::engine::{Engine, RootStatus, WatchGen};
 use crate::project::{EntryList, ProjectFile};
@@ -614,21 +614,42 @@ fn watch_filters(e: &Engine, memo: &mut FilterMemo) -> Filters {
 /// deleted root or a transport dir that no device has published into yet is
 /// absent from the set, so the set differs again the moment it appears and the
 /// next cycle rebuilds.
+///
+/// On Linux a path that is itself a symlink is dropped too: the watcher would
+/// walk whatever tree it points at, yet not watch the top of it. [`POLL`]
+/// still covers it, and [`watch_pair`] never lets its roots skip a cycle.
 fn wanted_paths(e: &Engine) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = e.cfg.roots.iter().map(|r| r.path.clone()).collect();
     v.push(e.cloud.base.clone());
     v.extend(e.cloud_top_dir());
-    v.retain(|p| p.exists());
+    v.retain(|p| p.exists() && !(cfg!(target_os = "linux") && p.is_symlink()));
     v.sort();
     v.dedup();
     v
+}
+
+/// Free every inotify watch of the previous watcher before a new one is built.
+///
+/// The kernel counts watches per user, so with both installed a tree over half
+/// of `max_user_watches` would fail every rebuild. notify frees them on its own
+/// thread, which drops the callback, and the callback's `gens`, last: wait for
+/// that, but never hang the daemon on it.
+#[cfg(target_os = "linux")]
+fn release(watcher: &mut Option<RecommendedWatcher>, gens: &Gens) {
+    drop(watcher.take());
+    let deadline = Instant::now() + QUIET;
+    while Arc::strong_count(gens) > 1 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Install a watcher for `wanted`, then drop the previous one.
 ///
 /// In that order: the two overlap for an instant, which costs duplicate events
 /// the debounce collapses, where the reverse would leave a window with nothing
-/// watching. A path that cannot be watched is left out of `live.paths` rather
+/// watching. Linux takes the reverse, for its quota (see [`release`]). A change
+/// in that window wakes nothing, but the rebuild dirties all, so the next cycle,
+/// at most [`POLL`] away, runs every root's mirror pass. A path that cannot be watched is left out of `live.paths` rather
 /// than reported — the root's own `RootMissing` status already says it — and
 /// is retried next cycle because the sets then differ.
 ///
@@ -653,9 +674,11 @@ fn rebuild(
             .ok()
             .filter(|c| c != base),
     );
+    #[cfg(target_os = "linux")]
+    release(watcher, gens);
     let sender = tx.clone();
     let dirty = Arc::clone(gens);
-    let made = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+    let on_event = move |res: notify::Result<notify::Event>| {
         let Some(d) = dirty_for(&matchers, &bases, &res) else {
             return;
         };
@@ -664,11 +687,15 @@ fn rebuild(
             .unwrap_or_else(PoisonError::into_inner)
             .bump(&d);
         let _ = sender.send(Event::Watch);
-    });
-    let Ok(mut w) = made else {
-        // No new watcher: the old one (if any) keeps waking the daemon, but
-        // its filters are stale, so nothing counts as covered and the next
-        // cycle tries again.
+    };
+    // Symlinks are never followed: one to `/` in a project or the cloud folder
+    // would have inotify watch the whole disk. FSEvents and the Windows
+    // watcher ignore the option.
+    let config = WatchConfig::default().with_follow_symlinks(false);
+    let Ok(mut w) = RecommendedWatcher::new(on_event, config) else {
+        // No new watcher: the old one (if any, never on Linux) keeps waking
+        // the daemon, but its filters are stale, so nothing counts as covered
+        // and the next cycle tries again.
         *live = Live::default();
         dirty_all(gens);
         return;
@@ -1476,6 +1503,136 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("a write did not wake the daemon");
         assert!(gens.lock().unwrap().slugs.contains_key("a"));
+    }
+
+    /// `rebuild` for one unfiltered root with slug `a`.
+    #[cfg(target_os = "linux")]
+    fn rebuild_for(
+        root: &Path,
+        tx: &Sender<Event>,
+        gens: &Gens,
+        watcher: &mut Option<RecommendedWatcher>,
+    ) {
+        let filter = RootFilter {
+            slug: "a".into(),
+            ignore: String::new(),
+            tracked: None,
+        };
+        let mut live = Live::default();
+        rebuild(
+            tx,
+            &[root.to_path_buf()],
+            &Filters::from([(root.to_path_buf(), filter)]),
+            Path::new("/nonexistent-dotlore-base"),
+            gens,
+            watcher,
+            &mut live,
+        );
+        assert_eq!(live.paths, [root]);
+    }
+
+    /// A symlink in a project or the cloud folder may point at `/`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_symlink_in_a_watched_root_is_not_followed() {
+        let (td, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let root = crate::portable::canonicalize(td.path()).unwrap();
+        fs::create_dir(other.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(other.path(), root.join("link")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (gens, mut watcher) = (Gens::default(), None);
+        rebuild_for(&root, &tx, &gens, &mut watcher);
+
+        fs::write(other.path().join("a.md"), b"one").unwrap();
+        fs::write(other.path().join("sub/a.md"), b"one").unwrap();
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a change behind a symlink woke the daemon"
+        );
+
+        fs::write(root.join("a.md"), b"one").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("a write in the root did not wake the daemon");
+    }
+
+    /// A cloud folder that is itself a symlink is polled, not watched; one
+    /// reached through a symlinked provider is stored resolved and watched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wanted_path_that_is_a_symlink_is_not_watched() {
+        let (home, td) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let real = crate::portable::canonicalize(td.path()).unwrap();
+        fs::create_dir_all(real.join("provider/dotlore")).unwrap();
+        fs::create_dir(real.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(real.join("provider"), real.join("alias")).unwrap();
+        let engine = engine_at(home.path(), &real.join("alias"));
+        let base = real.join("provider/dotlore");
+        assert_eq!(wanted_paths(&engine.lock().unwrap()), [base.clone()]);
+
+        fs::remove_dir(&base).unwrap();
+        std::os::unix::fs::symlink(real.join("elsewhere"), &base).unwrap();
+        assert!(wanted_paths(&engine.lock().unwrap()).is_empty());
+    }
+
+    /// inotify watches count per user, so two watchers at once need twice the
+    /// quota.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rebuild_frees_the_old_watches_before_it_adds_new_ones() {
+        use std::os::unix::fs::MetadataExt;
+
+        /// How many inotify instances of this process watch `inode`.
+        fn watching(inode: u64) -> usize {
+            let field = format!(" ino:{inode:x} ");
+            fs::read_dir("/proc/self/fdinfo")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| fs::read_to_string(e.path()).ok())
+                .filter(|t| {
+                    t.lines()
+                        .any(|l| l.starts_with("inotify") && l.contains(&field))
+                })
+                .count()
+        }
+
+        /// The old watcher's callback. notify drops it once the old watches
+        /// are gone, so whatever it counts then is the new watcher's.
+        struct Old {
+            inode: u64,
+            seen: Sender<usize>,
+            _gens: Gens,
+        }
+        impl Drop for Old {
+            fn drop(&mut self) {
+                // Time for a rebuild that does not wait to get ahead.
+                thread::sleep(Duration::from_millis(200));
+                let _ = self.seen.send(watching(self.inode));
+            }
+        }
+
+        let td = TempDir::new().unwrap();
+        let root = crate::portable::canonicalize(td.path()).unwrap();
+        let inode = fs::metadata(&root).unwrap().ino();
+        let gens = Gens::default();
+        let (seen, counted) = mpsc::channel();
+        let old = Old {
+            inode,
+            seen,
+            _gens: Arc::clone(&gens),
+        };
+        let mut w = notify::recommended_watcher(move |_| {
+            let _ = &old;
+        })
+        .unwrap();
+        w.watch(&root, RecursiveMode::Recursive).unwrap();
+        assert_eq!(watching(inode), 1);
+
+        let (tx, _rx) = mpsc::channel();
+        let mut watcher = Some(w);
+        rebuild_for(&root, &tx, &gens, &mut watcher);
+        let during = counted.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(during, 0, "both watchers were installed at once");
+        assert_eq!(watching(inode), 1);
     }
 
     /// The watcher skip trusts these generations, so every event the

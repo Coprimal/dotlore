@@ -5,6 +5,9 @@
 //! that lock the screen without telling logind announce it on the session
 //! bus instead, so that is watched too.
 //!
+//! logind suspends without waiting for anyone, so a delay lock ([`Inhibitor`])
+//! makes it wait until the key is dropped.
+//!
 //! Everything is asynchronous on the main thread's GLib loop: a bus that is
 //! missing or hangs never delays the window.
 //!
@@ -14,14 +17,17 @@
 //! the same run locks and warns again ([`policy_changed`]). A missing session
 //! bus is only logged: logind still reports the lock.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use gio::glib::{self, MainContext, Variant};
+use gio::glib::{self, MainContext, Variant, VariantTy};
 use gio::prelude::*;
-use gio::{BusType, DBusCallFlags, DBusConnection, DBusSignalFlags};
+use gio::{BusType, DBusCallFlags, DBusConnection, DBusSignalFlags, UnixFDList};
 use tauri::{App, AppHandle, Manager};
 
 use crate::config::LockPolicy;
@@ -125,8 +131,91 @@ pub(crate) async fn connect(bus: BusType) -> Result<DBusConnection, String> {
     }
 }
 
-/// Call `lock` when logind announces sleep, or a lock of the session of
-/// `pid`. An error means logind is not there.
+/// logind's "delay" lock on sleep. While its fd is open, logind waits for us
+/// (5 s by default) between announcing sleep and suspending, so the key is
+/// out of memory before the machine stops or writes it to disk.
+///
+/// Held whatever the policy: the user may change that at any time, and the
+/// announcement releases the lock at once, so holding it delays nothing.
+#[derive(Clone, Default)]
+struct Inhibitor(Rc<RefCell<Delay>>);
+
+#[derive(Default)]
+struct Delay {
+    /// Between the announcement of sleep and the resume.
+    asleep: bool,
+    /// Closing it lets the suspend go on.
+    fd: Option<OwnedFd>,
+}
+
+impl Inhibitor {
+    /// Ask logind for the lock. Being refused is only logged, not a failure
+    /// of the observer: logind still announces sleep, and dropping the key
+    /// then almost always wins the race. The next resume asks again.
+    async fn take(&self, bus: &DBusConnection) {
+        match inhibit_sleep(bus).await {
+            Ok(fd) => {
+                let mut delay = self.0.borrow_mut();
+                // Sleep announced before the answer got here has been handled
+                // already: keeping the lock would hold it up for nothing.
+                if !delay.asleep {
+                    delay.fd = Some(fd);
+                }
+            }
+            Err(e) => eprintln!("dotlore: session: sleep may not wait for the lock: {e}"),
+        }
+    }
+
+    /// Follow `PrepareForSleep`, after the key was dropped: let the suspend
+    /// go on, or get ready for the next one on resume.
+    fn prepare_for_sleep(&self, bus: &DBusConnection, args: &Variant) {
+        let Some((asleep,)) = args.get::<(bool,)>() else {
+            return;
+        };
+        self.0.borrow_mut().asleep = asleep;
+        if asleep {
+            self.0.borrow_mut().fd = None;
+        } else {
+            let (inhibitor, bus) = (self.clone(), bus.clone());
+            MainContext::ref_thread_default()
+                .spawn_local(async move { inhibitor.take(&bus).await });
+        }
+    }
+}
+
+async fn inhibit_sleep(bus: &DBusConnection) -> Result<OwnedFd, String> {
+    let args = ("sleep", "Dotlore", "Lock the encryption key", "delay").to_variant();
+    let (reply, fds) = bus
+        .call_with_unix_fd_list_future(
+            Some(LOGIND),
+            LOGIND_PATH,
+            LOGIND_MANAGER,
+            "Inhibit",
+            Some(&args),
+            Some(VariantTy::new("(h)").map_err(|e| e.to_string())?),
+            DBusCallFlags::NONE,
+            TIMEOUT.as_millis() as i32,
+            None::<&UnixFDList>,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    // Taken out of the list rather than duplicated: logind waits until every
+    // copy is closed.
+    let fds: Vec<OwnedFd> = fds
+        .steal_fds()
+        .into_iter()
+        // SAFETY: the list gave up these open fds, so each has one owner here.
+        .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+        .collect();
+    let handle = reply.child_value(0).get::<glib::variant::Handle>();
+    handle
+        .and_then(|h| usize::try_from(h.0).ok())
+        .and_then(|i| fds.into_iter().nth(i))
+        .ok_or_else(|| "logind sent no lock".into())
+}
+
+/// Call `lock` when logind announces sleep, before letting it go on, or a
+/// lock of the session of `pid`. An error means logind is not there.
 async fn watch_logind(
     bus: &DBusConnection,
     pid: u32,
@@ -136,7 +225,22 @@ async fn watch_logind(
         let lock = lock.clone();
         subscribe(bus, Some(LOGIND), interface, member, path, arg0, lock);
     };
-    watch(LOGIND_MANAGER, "PrepareForSleep", Some(LOGIND_PATH), None);
+    let inhibitor = Inhibitor::default();
+    let (on_sleep, lock_first) = (inhibitor.clone(), lock.clone());
+    bus.signal_subscribe(
+        Some(LOGIND),
+        Some(LOGIND_MANAGER),
+        Some("PrepareForSleep"),
+        Some(LOGIND_PATH),
+        None,
+        DBusSignalFlags::NONE,
+        move |bus, _, _, interface, member, args| {
+            if locks_session(interface, member, args) {
+                lock_first();
+            }
+            on_sleep.prepare_for_sleep(bus, args);
+        },
+    );
 
     let found = call(
         bus,
@@ -168,6 +272,7 @@ async fn watch_logind(
         session,
         Some(LOGIND_SESSION),
     );
+    inhibitor.take(bus).await;
     Ok(())
 }
 
@@ -427,8 +532,9 @@ pub(crate) mod test_bus {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::rc::Rc;
-    use std::sync::Arc;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
 
     use super::test_bus::{own, run, settle, TestBus};
     use super::*;
@@ -522,18 +628,58 @@ mod tests {
         }
     }
 
-    /// Own logind's name and answer `GetSessionByPID` for `known` only.
-    async fn fake_logind(bus: &DBusConnection, known: u32) {
+    /// logind's ends of the delay locks it handed out, oldest first.
+    type Locks = Arc<Mutex<Vec<UnixStream>>>;
+
+    /// Whether each lock is still held: closing its last copy ends the stream.
+    fn held(locks: &Locks) -> Vec<bool> {
+        let open = |mut end: &UnixStream| match end.read(&mut [0]) {
+            Ok(0) => false,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => true,
+            other => panic!("{other:?}"),
+        };
+        locks.lock().unwrap().iter().map(open).collect()
+    }
+
+    async fn until_held(locks: &Locks, want: &[bool]) {
+        for _ in 0..500 {
+            if held(locks) == want {
+                return;
+            }
+            glib::timeout_future(Duration::from_millis(10)).await;
+        }
+        panic!("{:?} are held, not {want:?}", held(locks));
+    }
+
+    /// Own logind's name, answer `GetSessionByPID` for `known` only and hand
+    /// out delay locks on sleep.
+    async fn fake_logind(bus: &DBusConnection, known: u32) -> Locks {
+        let locks = Locks::default();
+        let given = locks.clone();
         let xml = "<node><interface name='org.freedesktop.login1.Manager'>\
              <method name='GetSessionByPID'><arg type='u' direction='in'/>\
-             <arg type='o' direction='out'/></method></interface></node>";
+             <arg type='o' direction='out'/></method>\
+             <method name='Inhibit'><arg type='s' direction='in'/>\
+             <arg type='s' direction='in'/><arg type='s' direction='in'/>\
+             <arg type='s' direction='in'/><arg type='h' direction='out'/>\
+             </method></interface></node>";
         let node = gio::DBusNodeInfo::for_xml(xml).unwrap();
         let interface = node.lookup_interface(LOGIND_MANAGER).unwrap();
         bus.register_object(
             LOGIND_PATH,
             &interface,
-            move |_, _, _, _, _, args, invocation| {
-                if args.get() == Some((known,)) {
+            move |_, _, _, _, method, args, invocation| {
+                if method == "Inhibit" {
+                    let (what, _, _, mode) =
+                        args.get::<(String, String, String, String)>().unwrap();
+                    assert_eq!((what.as_str(), mode.as_str()), ("sleep", "delay"));
+                    let (ours, theirs) = UnixStream::pair().unwrap();
+                    ours.set_nonblocking(true).unwrap();
+                    given.lock().unwrap().push(ours);
+                    let fds = UnixFDList::from_array([theirs]);
+                    let reply = (glib::variant::Handle(0),).to_variant();
+                    invocation.return_value_with_unix_fd_list(Some(&reply), Some(&fds));
+                } else if args.get() == Some((known,)) {
                     let path = ObjectPath::try_from(OWN_SESSION.to_owned()).unwrap();
                     invocation.return_value(Some(&(path,).to_variant()));
                 } else {
@@ -546,6 +692,67 @@ mod tests {
         )
         .unwrap();
         own(bus, LOGIND).await;
+        locks
+    }
+
+    #[test]
+    fn suspend_waits_for_the_lock_and_resume_gets_ready_for_the_next() {
+        let Some(daemon) = TestBus::start() else {
+            return;
+        };
+        run(async {
+            let (logind, bus) = (daemon.connect(), daemon.connect());
+            let locks = fake_logind(&logind, 42).await;
+            let at_lock = Rc::new(RefCell::new(Vec::new()));
+            let lock = {
+                let (locks, at_lock) = (locks.clone(), at_lock.clone());
+                move || at_lock.borrow_mut().push(held(&locks))
+            };
+            watch_logind(&bus, 42, lock).await.unwrap();
+            assert_eq!(held(&locks), [true], "not taken at install");
+            // The fake's own copy of the fd is gone once its answer is sent.
+            settle(&logind, &bus).await;
+
+            let sleep = |on: bool| {
+                let args = (on,).to_variant();
+                logind
+                    .emit_signal(
+                        None,
+                        LOGIND_PATH,
+                        LOGIND_MANAGER,
+                        "PrepareForSleep",
+                        Some(&args),
+                    )
+                    .unwrap();
+            };
+            sleep(true);
+            until_held(&locks, &[false]).await;
+            assert_eq!(*at_lock.borrow(), [[true]], "released before the lock");
+
+            sleep(false);
+            until_held(&locks, &[false, true]).await;
+            sleep(true);
+            until_held(&locks, &[false, false]).await;
+            assert_eq!(at_lock.borrow().len(), 2);
+            assert_eq!(at_lock.borrow()[1], [false, true]);
+        });
+    }
+
+    /// The answer to `Inhibit` can arrive after sleep was announced, when
+    /// nothing is left to release it.
+    #[test]
+    fn a_delay_lock_granted_during_suspend_is_not_kept() {
+        let Some(daemon) = TestBus::start() else {
+            return;
+        };
+        run(async {
+            let (logind, bus) = (daemon.connect(), daemon.connect());
+            let locks = fake_logind(&logind, 42).await;
+            let inhibitor = Inhibitor::default();
+            inhibitor.prepare_for_sleep(&bus, &(true,).to_variant());
+            inhibitor.take(&bus).await;
+            until_held(&locks, &[false]).await;
+        });
     }
 
     #[test]
