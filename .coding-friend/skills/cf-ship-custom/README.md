@@ -20,7 +20,7 @@ verifies the published artifacts. `scripts/release-local.sh` builds, signs and
 notarizes the macOS app, cross-builds the two Windows NSIS installers
 (`DOTLORE_TARGET=… scripts/build.sh`, updater-signed, not Authenticode-signed),
 checks every artifact, and only then pushes the tag and publishes eleven
-assets (four more per Linux architecture when `DOTLORE_LINUX_ARTIFACTS` is set): a universal `.dmg`, a version-less `Dotlore-universal.dmg` alias, the
+assets (six more per Linux architecture when `DOTLORE_LINUX_ARTIFACTS` is set): a universal `.dmg`, a version-less `Dotlore-universal.dmg` alias, the
 updater's `Dotlore.app.tar.gz` and its `.sig`, `Dotlore_<version>_x64-setup.exe`
 and `Dotlore_<version>_arm64-setup.exe` with their `.sig` files, the
 version-less aliases `Dotlore-windows-x64-setup.exe` and

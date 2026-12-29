@@ -2,11 +2,12 @@
 """The updater manifest (latest.json) for scripts/release-local.sh.
 
   latest_json.py build <version> <tag> <repo> <darwin.sig> <win-x64.sig> <win-arm64.sig>
-        [--linux-x86_64 <url> <appimage.sig>] [--linux-aarch64 <url> <appimage.sig>]
-      print latest.json to stdout
+        [--linux-<arch> <appimage-url> <appimage.sig> <deb-url> <deb.sig> <rpm-url> <rpm.sig>]
+      print latest.json to stdout; <arch> is x86_64 or aarch64, each at most
+      once, and always with all three formats
   latest_json.py check <latest.json> <version>
-      assert every platform key (Linux keys are optional, but checked when
-      present); exit non-zero on the first problem
+      assert every platform key (Linux keys are optional, but an arch with any
+      of them needs all three); exit non-zero on the first problem
   latest_json.py linux-sig <tauri.conf.json> <sigfile> <file-name>
       assert a .sig built on another machine was made with the key in
       tauri.conf.json, for a file of that name
@@ -27,8 +28,21 @@ PLATFORMS = (
     "windows-x86_64",
     "windows-aarch64",
 )
-# The AppImage. Absent from a release that had no Linux artifacts.
-LINUX_PLATFORMS = ("linux-x86_64", "linux-aarch64")
+# The updater tries "linux-<arch>-<bundle>" first and falls back to
+# "linux-<arch>", which is the AppImage. Without the -deb and -rpm keys, those
+# installs would download the AppImage and fail to install it.
+# All absent from a release that had no Linux artifacts.
+LINUX_ARCHES = ("x86_64", "aarch64")
+# (key suffix, asset extension), in the order `build` takes its url/sig pairs.
+LINUX_FORMATS = (("", "AppImage"), ("-deb", "deb"), ("-rpm", "rpm"))
+
+
+def linux_keys(arch):
+    """Manifest key -> the stable asset name its url must end with."""
+    return {
+        f"linux-{arch}{suffix}": f"Dotlore-linux-{arch}.{ext}"
+        for suffix, ext in LINUX_FORMATS
+    }
 
 
 def read_sig(path):
@@ -49,7 +63,8 @@ def build(version, tag, repo, darwin_sig, win_x64_sig, win_arm64_sig, linux=None
     }
     linux_entries = {
         key: {"signature": read_sig(sig), "url": url}
-        for key, (url, sig) in (linux or {}).items()
+        for arch, pairs in (linux or {}).items()
+        for key, (url, sig) in zip(linux_keys(arch), pairs)
     }
     print(json.dumps({
         "version": version,
@@ -71,8 +86,12 @@ def check(path, expected):
     if manifest.get("version") != expected:
         sys.exit(f"error: latest.json version {manifest.get('version')!r} != tag version {expected!r}")
     platforms = manifest.get("platforms") or {}
-    linux = tuple(key for key in LINUX_PLATFORMS if key in platforms)
-    for key in PLATFORMS + linux:
+    linux = {}
+    for arch in LINUX_ARCHES:
+        keys = linux_keys(arch)
+        if any(key in platforms for key in keys):
+            linux.update(keys)
+    for key in PLATFORMS + tuple(linux):
         platform = platforms.get(key)
         if not platform:
             sys.exit(f"error: latest.json has no {key} entry — the updater would never resolve an update for it.")
@@ -91,6 +110,8 @@ def check(path, expected):
             sys.exit(f"error: latest.json {key} signature does not decode to a minisign signature file.")
         if not platform.get("url", "").startswith("https://"):
             sys.exit(f"error: latest.json {key} has no https url.")
+        if key in linux and not platform["url"].endswith("/" + linux[key]):
+            sys.exit(f"error: latest.json {key} url does not end with /{linux[key]}: {platform['url']}")
 
     # Informational, never fatal. plugins.updater.requireSignedVersion is
     # left unset (defaults false) until this line proves the bundler stamps
@@ -129,14 +150,15 @@ def linux_sig(conf, sig, name):
 
 
 def parse_linux(rest):
-    """`--linux-<arch> <url> <sigfile>` groups, each arch at most once."""
+    """`--linux-<arch>` + three <url> <sigfile> pairs; each arch at most once."""
     linux = {}
     while rest:
-        key = rest[0][2:]
-        if len(rest) < 3 or not rest[0].startswith("--") or key not in LINUX_PLATFORMS or key in linux:
+        flag, values, rest = rest[0], rest[1:7], rest[7:]
+        arch = flag[len("--linux-"):]
+        if (not flag.startswith("--linux-") or arch not in LINUX_ARCHES or arch in linux
+                or len(values) != 6 or any(v.startswith("--") for v in values)):
             sys.exit(__doc__)
-        linux[key] = (rest[1], rest[2])
-        rest = rest[3:]
+        linux[arch] = list(zip(values[::2], values[1::2]))
     return linux
 
 

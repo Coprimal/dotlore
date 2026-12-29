@@ -10,7 +10,7 @@
 #
 # Linux bundles cannot be built on a Mac. To ship them, build on each Linux
 # machine with `pnpm build` (same commit, updater key exported), copy the
-# AppImage, its .sig, the .deb and the .rpm into one folder here, and set
+# AppImage, the .deb, the .rpm and the .sig of each into one folder here, and set
 # DOTLORE_LINUX_ARTIFACTS to it. Unset, the release has no Linux files.
 #
 # Secrets come from the login keychain and ~/.tauri, travel only as an env
@@ -179,6 +179,7 @@ if [ -n "${DOTLORE_LINUX_ARTIFACTS:-}" ]; then
 	known=" "
 	for arch in x86_64 aarch64; do
 		# The bundler's own names; the arch spelling differs per package format.
+		# x86_64 names are from a real build; no aarch64 build has been made.
 		case "$arch" in
 			x86_64) appimage="Dotlore_${ver}_amd64.AppImage" deb="Dotlore_${ver}_amd64.deb" ;;
 			aarch64) appimage="Dotlore_${ver}_aarch64.AppImage" deb="Dotlore_${ver}_arm64.deb" ;;
@@ -186,17 +187,20 @@ if [ -n "${DOTLORE_LINUX_ARTIFACTS:-}" ]; then
 		rpm="Dotlore-${ver}-1.$arch.rpm"
 		known="$known$appimage $deb $rpm "
 		[ -e "$linux_dir/$appimage" ] || [ -e "$linux_dir/$deb" ] || [ -e "$linux_dir/$rpm" ] || continue
-		for f in "$appimage" "$appimage.sig" "$deb" "$rpm"; do
+		for f in "$appimage" "$appimage.sig" "$deb" "$deb.sig" "$rpm" "$rpm.sig"; do
 			[ -s "$linux_dir/$f" ] || fail "missing or empty Linux artifact: $linux_dir/$f"
 		done
-		python3 scripts/latest_json.py linux-sig src-tauri/tauri.conf.json "$linux_dir/$appimage.sig" "$appimage"
 		stable="Dotlore-linux-$arch"
-		cp "$linux_dir/$appimage" "$tmp/$stable.AppImage"
-		cp "$linux_dir/$appimage.sig" "$tmp/$stable.AppImage.sig"
-		cp "$linux_dir/$deb" "$tmp/$stable.deb"
-		cp "$linux_dir/$rpm" "$tmp/$stable.rpm"
-		linux_assets+=("$tmp/$stable.AppImage" "$tmp/$stable.AppImage.sig" "$tmp/$stable.deb" "$tmp/$stable.rpm")
-		linux_manifest+=("--linux-$arch" "https://github.com/$repo/releases/download/$tag/$stable.AppImage" "$tmp/$stable.AppImage.sig")
+		linux_manifest+=("--linux-$arch")
+		# The order latest_json.py expects: AppImage, deb, rpm.
+		for f in "$appimage" "$deb" "$rpm"; do
+			python3 scripts/latest_json.py linux-sig src-tauri/tauri.conf.json "$linux_dir/$f.sig" "$f"
+			name="$stable.${f##*.}"
+			cp "$linux_dir/$f" "$tmp/$name"
+			cp "$linux_dir/$f.sig" "$tmp/$name.sig"
+			linux_assets+=("$tmp/$name" "$tmp/$name.sig")
+			linux_manifest+=("https://github.com/$repo/releases/download/$tag/$name" "$tmp/$name.sig")
+		done
 	done
 	# A package of another version, or a renamed one, must not be skipped in silence.
 	for f in "$linux_dir"/*.AppImage "$linux_dir"/*.deb "$linux_dir"/*.rpm; do

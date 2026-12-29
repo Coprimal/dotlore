@@ -211,10 +211,10 @@ the script. This hook has not yet been exercised in a real release.
 
    The key has to be on that machine: handle it with the same care as on the
    Mac (see [Updater signing](#updater-signing-minisign)).
-2. Copy the AppImage, its `.sig`, the `.deb` and the `.rpm` from
+2. Copy the AppImage, the `.deb`, the `.rpm` and the `.sig` of each from
    `<target>/release/bundle/` into one folder on the Mac, keeping the bundler's
    file names. Repeat on a second machine for the other architecture if wanted:
-   each architecture needs all four files, and the folder may hold no other
+   each architecture needs all six files, and the folder may hold no other
    `.AppImage`, `.deb` or `.rpm`.
 3. Release with the folder's absolute path:
 
@@ -227,14 +227,15 @@ the script. This hook has not yet been exercised in a real release.
    does not set it for you.
 
 The script checks the file names and version, and that each `.sig` was made with
-the key in `tauri.conf.json` for that AppImage. It cannot check which commit
+the key in `tauri.conf.json` for that package. It cannot check which commit
 they were built from.
 
-Each architecture adds four assets (`<arch>` is `x86_64` or `aarch64`):
-`Dotlore-linux-<arch>.AppImage`, its `.sig`, `Dotlore-linux-<arch>.deb` and
-`Dotlore-linux-<arch>.rpm`, plus a `linux-<arch>` key in `latest.json` pointing
-at the AppImage. A release made without the variable has no Linux files, and
-Linux installs see no update for it.
+Each architecture adds six assets (`<arch>` is `x86_64` or `aarch64`):
+`Dotlore-linux-<arch>.AppImage`, `Dotlore-linux-<arch>.deb`,
+`Dotlore-linux-<arch>.rpm` and the `.sig` of each, plus three keys in
+`latest.json`: `linux-<arch>` (the AppImage, also the updater's fallback),
+`linux-<arch>-deb` and `linux-<arch>-rpm`. A release made without the variable
+has no Linux files, and Linux installs see no update for it.
 
 ## Verifying a release
 
@@ -249,8 +250,9 @@ publishing:
 - Exactly one `.dmg`, and its name carries the version.
 - `latest.json` has the version, both `darwin-aarch64` and `darwin-x86_64`
   (plus `darwin-universal`), `windows-x86_64` and `windows-aarch64`, signatures that base64-decode to a minisign
-  signature file, and `https` URLs. `linux-x86_64` and `linux-aarch64` are
-  checked the same way when present.
+  signature file, and `https` URLs. `linux-<arch>`, `linux-<arch>-deb` and
+  `linux-<arch>-rpm` are checked the same way, all three or none per
+  architecture, and each URL must name its own package.
 - After publishing: `isDraft` and `isPrerelease` are both false, and GitHub's
   latest release is the new tag.
 
@@ -259,7 +261,7 @@ A second look, not the gate:
 ```bash
 gh release view <tag> --json isDraft,isPrerelease,assets
 # expect: isDraft false, isPrerelease false, and ELEVEN assets,
-# plus four per Linux architecture shipped.
+# plus six per Linux architecture shipped.
 
 # latest.json must carry a non-empty signature under every darwin and windows key. An empty
 # one is the silent failure mode of updater signing: the release looks complete
