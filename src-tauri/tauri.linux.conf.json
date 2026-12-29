@@ -9,6 +9,8 @@
       "icons/icon.png"
     ],
     "shortDescription": "Sync your AI config between your computers through your own cloud folder",
+    "longDescription": "Dotlore syncs the AI-agent config your projects git-ignore (.claude/, CLAUDE.md, .agents/, docs/, ~/.claude) between your own computers, through a folder your cloud app already keeps in sync. Files stay where they are: nothing is moved, symlinked, or added to your project's git history.",
+    "license": "MIT",
     "linux": {
       "deb": {
         "depends": ["git"]
