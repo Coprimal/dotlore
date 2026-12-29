@@ -205,9 +205,10 @@ Modules added for Windows support in `src-tauri/src/` (`nofollow.rs` and `portab
 Modules added for Linux support in `src-tauri/src/`:
 
 - `login_linux.rs` — start at login on Linux, as an XDG autostart entry written in process. `main.rs` hands it `XDG_CONFIG_HOME` and `APPIMAGE`.
-- `session_linux.rs` — locks the encryption session when the screen locks or the computer suspends, under the same policy, over D-Bus: logind (`PrepareForSleep`, session `Lock` / `LockedHint`) and the `ActiveChanged` signal of the freedesktop, GNOME, Cinnamon, MATE and Xfce ScreenSaver interfaces. It holds a logind delay inhibitor, so the computer does not suspend before the key is dropped. It fails closed: if logind cannot be reached, then under "On screen lock or sleep" it locks at once and warns.
+- `session_linux.rs` — locks the encryption session when the screen locks or the computer suspends, under the same policy, over D-Bus: logind (`PrepareForSleep`, session `Lock` / `LockedHint`) and the `ActiveChanged` signal of the freedesktop, GNOME, Cinnamon, MATE and Xfce ScreenSaver interfaces. It holds a logind delay inhibitor, so the computer does not suspend before the key is dropped. It fails closed: if logind cannot be reached, then under "On screen lock or sleep" it locks at once and warns. Under another policy it only logs, so a computer without logind is not warned at every start.
 - `instance_linux.rs` — a second launch brings back the running copy's window: the running copy listens on `<state folder>/app.sock` (mode 0600, replaced only while holding `app.lock`; anything there that is not a socket is left alone). Keyed by the state folder, so a dev copy with another `DOTLORE_HOME` starts on its own.
-- `tray_linux.rs` — tells whether the desktop shows tray icons (a `StatusNotifierWatcher` on the session bus). Where it does not, a background check that finds an update prompts in a dialog.
+- `tray_linux.rs` — tells whether the desktop shows tray icons (a `StatusNotifierWatcher` on the session bus). Where it does not, a background check that finds an update prompts in a dialog. It also keeps the tray icon's files in `<state folder>/tray-icons` (mode 0700), not in a `/tmp` folder shared with other users.
+- `webview_linux.rs` — ends the window's WebKit web process when the window is destroyed (WebKitGTK would keep one alive per closed window), and reloads the page when that process dies; a second death within 10 s closes the window, and the tray or a second launch builds a new one.
 
 ## Known limits on Windows
 
@@ -263,7 +264,7 @@ Synced files hold API keys: widening permissions, leaving temp copies, or loggin
 
 ## Dependencies
 
-Locked to `anyhow`, `serde`, `serde_json`, `ignore`, `notify` (`tempfile` for tests), plus the RustCrypto crates for sensitive-file encryption (`crypt.rs`): `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`, `zeroize`, `getrandom`. They give an age-style recipient encryption (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, Argon2id password wrap) without the `age` crate's ~58 packages. On Windows only, `windows-sys` for the in-process Win32 calls (no-follow opens, the `Run` key, power and session notifications, the computer name) and `tauri-plugin-single-instance`. On Linux only, `gio` (already part of Tauri's GTK stack, no new package) for D-Bus: screen lock, sleep and the tray watcher. Prefer stdlib; a new crate needs a reason.
+Locked to `anyhow`, `serde`, `serde_json`, `ignore`, `notify` (`tempfile` for tests), plus the RustCrypto crates for sensitive-file encryption (`crypt.rs`): `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`, `zeroize`, `getrandom`. They give an age-style recipient encryption (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, Argon2id password wrap) without the `age` crate's ~58 packages. On Windows only, `windows-sys` for the in-process Win32 calls (no-follow opens, the `Run` key, power and session notifications, the computer name) and `tauri-plugin-single-instance`. On Linux only, `gio` (already part of Tauri's GTK stack, no new package) for D-Bus: screen lock, sleep and the tray watcher. Also `webkit2gtk` (the same: already built by Tauri) to end or reload the window's web process. Prefer stdlib; a new crate needs a reason.
 
 ## Tests
 

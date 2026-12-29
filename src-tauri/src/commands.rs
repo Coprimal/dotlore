@@ -2143,8 +2143,8 @@ fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
 
 /// The existing folders among `~/OneDrive*` (sorted) and the default folders
 /// of the sync clients that keep real local files. Virtual mounts (GNOME's
-/// Google Drive, pCloud) are left out: they have no hard links, which
-/// publishing a bundle needs.
+/// Google Drive, pCloud) are left out: most have neither hard links nor
+/// a no-replace rename, and publishing a bundle needs one of them.
 #[cfg(any(target_os = "linux", test))]
 fn linux_cloud_folders(home_dir: &Path) -> Vec<PathBuf> {
     const CLIENTS: [&str; 10] = [
