@@ -57,7 +57,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::engine::{Engine, RootStatus, WatchGen};
 use crate::project::{EntryList, ProjectFile};
@@ -713,6 +714,11 @@ fn build_matchers(filters: &Filters) -> Vec<Matcher> {
 
 /// Whether an event is worth a cycle (`Some`), and which roots it dirties.
 ///
+/// A read is not a change. inotify reports every open, the daemon's own
+/// included, so counting them would make each cycle wake the next one.
+/// Closing a file that was open for writing does count. FSEvents and the
+/// Windows watcher never report an access, so this drops nothing there.
+///
 /// Every failure mode answers yes, for every root: a watcher error, a rescan,
 /// an event with no paths, a path under no tracked root and outside the
 /// transport dir. Only an event whose paths are *all* ignored by every
@@ -733,6 +739,9 @@ fn dirty_for(
     };
     if ev.need_rescan() || ev.paths.is_empty() {
         return Some(Dirty::All);
+    }
+    if matches!(ev.kind, EventKind::Access(kind) if kind != AccessKind::Close(AccessMode::Write)) {
+        return None;
     }
     let mut slugs = Vec::new();
     let mut counts = false;
@@ -1391,6 +1400,82 @@ mod tests {
                 tracked: None,
             },
         )]))
+    }
+
+    /// Only accesses that cannot have changed the file are dropped; a rescan
+    /// flag still wins.
+    #[test]
+    fn a_read_is_not_a_change_but_a_close_after_write_is() {
+        let m = matcher("/r", "");
+        let dirty = |kind: EventKind| {
+            let ev = notify::Event::new(kind).add_path(PathBuf::from("/r/a.md"));
+            dirty_for(&m, &[], &Ok(ev))
+        };
+        for kind in [
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Read,
+        ] {
+            assert_eq!(dirty(EventKind::Access(kind)), None, "{kind:?}");
+        }
+        let changed = Some(Dirty::Slugs(vec!["/r".to_string()]));
+        for kind in [
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            EventKind::Modify(notify::event::ModifyKind::Any),
+            EventKind::Any,
+        ] {
+            assert_eq!(dirty(kind), changed, "{kind:?}");
+        }
+        let rescan = notify::Event::new(EventKind::Access(AccessKind::Read))
+            .add_path(PathBuf::from("/r/a.md"))
+            .set_flag(notify::event::Flag::Rescan);
+        assert_eq!(dirty_for(&m, &[], &Ok(rescan)), Some(Dirty::All));
+    }
+
+    /// The same under a real inotify watcher: reading a watched tree, as every
+    /// cycle does, must not wake the daemon, and a write must.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_a_watched_file_wakes_nothing_and_writing_it_does() {
+        let td = TempDir::new().unwrap();
+        let root = crate::portable::canonicalize(td.path()).unwrap();
+        let file = root.join("sub/a.md");
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(&file, b"one").unwrap();
+        let filters = Filters::from([(
+            root.clone(),
+            RootFilter {
+                slug: "a".into(),
+                ignore: String::new(),
+                tracked: None,
+            },
+        )]);
+        let (tx, rx) = mpsc::channel();
+        let gens = Gens::default();
+        let (mut watcher, mut live) = (None, Live::default());
+        rebuild(
+            &tx,
+            std::slice::from_ref(&root),
+            &filters,
+            Path::new("/nonexistent-dotlore-base"),
+            &gens,
+            &mut watcher,
+            &mut live,
+        );
+        assert_eq!(live.paths, [root.clone()]);
+
+        assert_eq!(fs::read(&file).unwrap(), b"one");
+        assert_eq!(fs::read_dir(root.join("sub")).unwrap().count(), 1);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "a read woke the daemon"
+        );
+        assert!(gens.lock().unwrap().slugs.is_empty());
+
+        fs::write(&file, b"two").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("a write did not wake the daemon");
+        assert!(gens.lock().unwrap().slugs.contains_key("a"));
     }
 
     /// The watcher skip trusts these generations, so every event the
