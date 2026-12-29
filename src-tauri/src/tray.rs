@@ -274,6 +274,8 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
     // `app.trayIcon` already spawned one so the PNG is embedded; drop it so
     // this builder owns the single icon and the menu. No title — logo only.
     let _ = app.remove_tray_by_id("main");
+    #[cfg(target_os = "linux")]
+    crate::tray_linux::install();
 
     let view = TrayView::from_app(app.handle());
     let menu = build_menu(app.handle(), &view)?;
@@ -364,8 +366,13 @@ fn apply_session(app: &AppHandle, tray: &TrayIcon, view: &Arc<Mutex<TrayView>>) 
 }
 
 /// Whether the status item is up, so a found update has its badge and row
-/// to show in. No side effects.
+/// to show in. No side effects. On Linux the item exists even on a desktop
+/// that draws none, so that is asked too.
 pub fn is_shown(app: &AppHandle) -> bool {
+    #[cfg(target_os = "linux")]
+    if !crate::tray_linux::is_shown() {
+        return false;
+    }
     app.tray_by_id("main").is_some()
 }
 

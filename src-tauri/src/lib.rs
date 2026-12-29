@@ -19,6 +19,8 @@ mod about;
 #[cfg(target_os = "macos")]
 mod alert;
 mod commands;
+#[cfg(target_os = "linux")]
+mod instance_linux;
 #[cfg(target_os = "macos")]
 mod login_item;
 #[cfg(target_os = "linux")]
@@ -26,12 +28,16 @@ mod login_linux;
 #[cfg(windows)]
 mod login_win;
 mod nofollow;
+#[cfg(target_os = "linux")]
+mod session_linux;
 #[cfg(target_os = "macos")]
 mod session_mac;
 #[cfg(windows)]
 mod session_win;
 mod state;
 mod tray;
+#[cfg(target_os = "linux")]
+mod tray_linux;
 mod updater;
 #[cfg(target_os = "macos")]
 mod upload_mac;
@@ -59,6 +65,9 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
     // as long as the process, and `App::run` never returns.
     #[cfg(not(windows))]
     let _instance = single_instance(&home);
+    // Only the copy that holds the lock may take over the socket.
+    #[cfg(target_os = "linux")]
+    let socket_home = _instance.is_some().then(|| home.clone());
 
     let builder = tauri::Builder::default();
     // First, so a second copy hands over to this one's window and exits
@@ -113,12 +122,24 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             session_mac::install(app);
             #[cfg(windows)]
             session_win::install(app);
+            #[cfg(target_os = "linux")]
+            session_linux::install(app);
             #[cfg(target_os = "macos")]
             about::install(app)?;
             // The tray listens for `dotlore://update` before the first check runs.
             tray::build(app)?;
             updater::install(app)?;
             show_window(app.handle());
+            // Last, now that there is an app to show. A copy started before
+            // this only prints that one is already running.
+            #[cfg(target_os = "linux")]
+            if let Some(home) = socket_home {
+                let handle = app.handle().clone();
+                instance_linux::listen(&home, move || {
+                    let task = handle.clone();
+                    let _ = handle.run_on_main_thread(move || second_launch(&task));
+                });
+            }
 
             Ok(())
         })
@@ -225,6 +246,8 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
                 RunEvent::ExitRequested {
                     code: None, api, ..
                 } => api.prevent_exit(),
+                #[cfg(target_os = "linux")]
+                RunEvent::Exit => instance_linux::remove(),
                 _ => {}
             }
         });
@@ -250,7 +273,7 @@ pub(crate) fn show_window(app: &AppHandle) {
 
 /// Another launch of the app: bring the running copy's window back, out of
 /// the taskbar if it was minimized.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn second_launch(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(WINDOW) {
         let _ = window.unminimize();
@@ -333,6 +356,11 @@ fn single_instance(home: &Path) -> Option<File> {
     match file.try_lock() {
         Ok(()) => Some(file),
         Err(TryLockError::WouldBlock) => {
+            #[cfg(target_os = "linux")]
+            if instance_linux::hand_over(home) {
+                eprintln!("dotlore: already running — showing its window");
+                std::process::exit(0);
+            }
             #[cfg(target_os = "macos")]
             const ALREADY_RUNNING: &str = "dotlore: already running — use the menu bar item";
             #[cfg(not(target_os = "macos"))]

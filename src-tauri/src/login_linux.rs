@@ -83,19 +83,9 @@ fn entry_path(xdg_config_home: Option<&OsStr>, home_dir: &Path) -> PathBuf {
 
 /// The program to start. Inside an AppImage `exe` is in a temporary mount
 /// that is gone after exit, so the image itself is what must start.
-///
-/// `$APPIMAGE` alone proves nothing: a program started from another AppImage
-/// (a terminal, an editor) inherits that one's value. So it counts only when
-/// `exe` is where the AppImage runtime mounts or extracts an image.
 fn program(appimage: Option<&OsStr>, exe: &Path) -> PathBuf {
-    let in_image = exe.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy();
-        name.starts_with(".mount_") || name.starts_with("appimage_extracted_")
-    });
-    if let Some(image) = appimage.map(Path::new).filter(|p| p.is_absolute()) {
-        if in_image {
-            return image.to_path_buf();
-        }
+    if let Some(image) = own_image(appimage, exe) {
+        return image.to_path_buf();
     }
     // The kernel adds this suffix once a package upgrade has replaced the
     // running program; the new one is at the plain path.
@@ -103,6 +93,28 @@ fn program(appimage: Option<&OsStr>, exe: &Path) -> PathBuf {
         Some(replaced) if !exe.exists() => PathBuf::from(replaced),
         _ => exe.to_path_buf(),
     }
+}
+
+/// The AppImage `exe` runs from, if any.
+///
+/// `$APPIMAGE` alone proves nothing: a program started from another AppImage
+/// (a terminal, an editor) inherits that one's value. So it counts only when
+/// `exe` is where the AppImage runtime mounts or extracts an image.
+fn own_image<'a>(appimage: Option<&'a OsStr>, exe: &Path) -> Option<&'a Path> {
+    let in_image = exe.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
+        name.starts_with(".mount_") || name.starts_with("appimage_extracted_")
+    });
+    appimage
+        .map(Path::new)
+        .filter(|p| in_image && p.is_absolute())
+}
+
+/// Whether this process runs from an AppImage file, which the updater can
+/// then replace.
+pub(crate) fn runs_from_appimage() -> bool {
+    std::env::current_exe()
+        .is_ok_and(|exe| own_image(environment().appimage.as_deref(), &exe).is_some())
 }
 
 fn entry_enabled(entry: &Path) -> bool {

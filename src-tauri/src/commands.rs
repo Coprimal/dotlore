@@ -1234,6 +1234,8 @@ pub async fn set_lock_policy(state: State<'_, AppState>, policy: LockPolicy) -> 
         // nothing for the rest of the run: lock now and say so.
         #[cfg(windows)]
         crate::session_win::policy_changed();
+        #[cfg(target_os = "linux")]
+        crate::session_linux::policy_changed();
     }
     Ok(())
 }
