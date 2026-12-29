@@ -944,10 +944,11 @@ mod tests {
         assert_eq!(got, Same);
         assert!(kept.contains_key(&pass.join("same.md")));
 
-        // Rewritten in place, same size and inode, mtime put back. Windows:
-        // a clock tick later (~16 ms), as every real rewrite past the racy
-        // window is; within one tick the change time cannot move.
-        #[cfg(windows)]
+        // Rewritten in place, same size and inode, mtime put back. Windows
+        // and Linux: a clock tick later (at most ~16 ms), as every real
+        // rewrite past the racy window is; within one tick the change time
+        // cannot move.
+        #[cfg(not(target_os = "macos"))]
         std::thread::sleep(Duration::from_millis(50));
         fs::write(live.join("same.md"), b"diff").unwrap();
         set_mtime(&live.join("same.md"), mtime);

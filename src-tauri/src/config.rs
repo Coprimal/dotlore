@@ -9,12 +9,14 @@
 //! otherwise cleared child environment.)
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -428,7 +430,8 @@ impl Config {
 
 /// `$DOTLORE_HOME`, else `~/Library/Application Support/dotlore`; on Windows
 /// `%LOCALAPPDATA%\dev.dinhanhthi.dotlore` (Tauri's identifier, where
-/// WebView2 keeps its data too), else `%USERPROFILE%\AppData\Local\…`.
+/// WebView2 keeps its data too), else `%USERPROFILE%\AppData\Local\…`; on
+/// Linux `$XDG_DATA_HOME/dotlore`, else `~/.local/share/dotlore`.
 ///
 /// The only environment read that affects state location; call it from
 /// binaries only. (`git::Git::command` also reads `PATH`, to forward it into
@@ -442,9 +445,14 @@ impl Config {
 pub fn default_home() -> PathBuf {
     match std::env::var_os("DOTLORE_HOME") {
         Some(h) if !h.is_empty() => PathBuf::from(h),
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join("Library/Application Support/dotlore"),
+        #[cfg(target_os = "linux")]
+        _ => linux_data_dir(
+            std::env::var_os("XDG_DATA_HOME"),
+            std::env::var_os("HOME").unwrap_or_default(),
+        ),
         #[cfg(windows)]
         _ => {
             let set = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
@@ -455,6 +463,17 @@ pub fn default_home() -> PathBuf {
                 .join("dev.dinhanhthi.dotlore")
         }
     }
+}
+
+/// Where Linux keeps the state. The XDG spec says to ignore a relative
+/// `XDG_DATA_HOME`, which also covers an empty one.
+#[cfg(target_os = "linux")]
+fn linux_data_dir(xdg_data_home: Option<OsString>, home: OsString) -> PathBuf {
+    xdg_data_home
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(home).join(".local/share"))
+        .join("dotlore")
 }
 
 /// Lowercase `[a-z0-9-]`, with runs of `-` collapsed and the ends trimmed.
@@ -544,7 +563,7 @@ fn random_id() -> Result<String> {
 }
 
 /// Trimmed output of `hostname`, `"mac"` on any failure or empty result.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn hostname() -> String {
     let name = Command::new("hostname")
         .output()
@@ -557,6 +576,25 @@ fn hostname() -> String {
     } else {
         name
     }
+}
+
+/// The kernel's host name, else `/etc/hostname` (no child process),
+/// `"device"` when neither holds one.
+#[cfg(target_os = "linux")]
+fn hostname() -> String {
+    hostname_from(&["/proc/sys/kernel/hostname", "/etc/hostname"].map(Path::new))
+}
+
+/// The first usable name in `files`. `(none)` is what the kernel reports
+/// before anything sets a name.
+#[cfg(target_os = "linux")]
+fn hostname_from(files: &[&Path]) -> String {
+    files
+        .iter()
+        .filter_map(|f| fs::read(f).ok())
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .find(|name| !name.is_empty() && name != "(none)")
+        .unwrap_or_else(|| "device".to_string())
 }
 
 /// The DNS host name from `GetComputerNameExW` (no child process, no
@@ -594,6 +632,38 @@ mod tests {
     use std::thread;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_state_lives_in_the_xdg_data_dir() {
+        let dir = |xdg: Option<&str>| linux_data_dir(xdg.map(Into::into), "/home/ada".into());
+        assert_eq!(dir(Some("/data")), Path::new("/data/dotlore"));
+        let default = Path::new("/home/ada/.local/share/dotlore");
+        assert_eq!(dir(None), default);
+        assert_eq!(dir(Some("")), default);
+        assert_eq!(dir(Some("relative/data")), default);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hostname_is_the_first_usable_name() {
+        let td = TempDir::new().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = td.path().join(name);
+            fs::write(&p, text).unwrap();
+            p
+        };
+        let missing = td.path().join("missing");
+        let unset = file("unset", "(none)\n");
+        let blank = file("blank", " \n");
+        let named = file("named", "ada-laptop\n");
+        assert_eq!(hostname_from(&[&named, &unset]), "ada-laptop");
+        assert_eq!(
+            hostname_from(&[&missing, &unset, &blank, &named]),
+            "ada-laptop"
+        );
+        assert_eq!(hostname_from(&[&missing, &blank]), "device");
+    }
 
     #[test]
     fn load_creates_identity_and_roundtrips() {

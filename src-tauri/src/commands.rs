@@ -44,6 +44,8 @@ use crate::trash::{self, TrashProject};
 
 #[cfg(target_os = "macos")]
 use crate::login_item;
+#[cfg(target_os = "linux")]
+use crate::login_linux as login_item;
 #[cfg(windows)]
 use crate::login_win as login_item;
 use crate::state::{app_notices, load_cfg, AppState, OpenView, RootRow, Session, StatusPayload};
@@ -51,14 +53,14 @@ use crate::tray::one_line;
 use crate::updater;
 
 /// Inside `~`, where iCloud Drive's Documents folder lives.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const ICLOUD: &str = "Library/Mobile Documents/com~apple~CloudDocs";
 /// Inside `~`, where iCloud for Windows keeps iCloud Drive.
 #[cfg(windows)]
 const ICLOUD: &str = "iCloudDrive";
 /// Inside `~`, where File Provider clients such as Google Drive, Dropbox and
 /// OneDrive mount each account.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 const CLOUD_STORAGE: &str = "Library/CloudStorage";
 /// Where Google Drive for desktop mounts its drive by default on Windows.
 #[cfg(windows)]
@@ -797,10 +799,11 @@ fn open_folder(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// The opener plugin, with no child process: on Windows a folder goes to
+/// The opener plugin. No child process on Windows, where a folder goes to
 /// `SHOpenFolderAndSelectItems`, with `ShellExecuteExW` as the fallback.
+/// Linux has no in-process call for this: the plugin runs `xdg-open`.
 /// Only a directory: the shell would open (or run) a file.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn open_folder(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a folder", dir.display()));
@@ -1873,7 +1876,7 @@ pub fn list_cloud_mounts(state: State<'_, AppState>) -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub fn icloud_dir(state: State<'_, AppState>) -> String {
     state.home_dir.join(ICLOUD).to_string_lossy().into_owned()
@@ -1892,37 +1895,28 @@ pub fn icloud_dir(state: State<'_, AppState>) -> String {
     }
 }
 
-/// `login_item` is the LaunchAgent on macOS and the `Run` registry value on
-/// Windows (`login_win`).
-#[cfg(any(target_os = "macos", windows))]
+/// Always `""`: iCloud has no Linux client, so there is nothing to suggest.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub fn icloud_dir() -> String {
+    String::new()
+}
+
+/// `login_item` is the LaunchAgent on macOS, the `Run` registry value on
+/// Windows (`login_win`) and the XDG autostart entry on Linux
+/// (`login_linux`).
 #[tauri::command]
 pub fn login_item_enabled(state: State<'_, AppState>) -> bool {
     login_item::is_enabled(&state.home_dir)
 }
 
 /// Off the main thread: `launchctl` can take a while.
-#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
 pub async fn set_login_item(state: State<'_, AppState>, on: bool) -> Result<(), String> {
     let home_dir = state.home_dir.clone();
     tauri::async_runtime::spawn_blocking(move || login_item::set(&home_dir, on).map_err(front_err))
         .await
         .map_err(front_msg)?
-}
-
-/// No login item outside macOS and Windows: always off, and turning it on
-/// fails.
-#[cfg(not(any(target_os = "macos", windows)))]
-#[tauri::command]
-pub fn login_item_enabled() -> bool {
-    false
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-#[tauri::command]
-pub fn set_login_item(on: bool) -> Result<(), String> {
-    let _ = on;
-    Err("Start at login is not supported on this system yet.".to_string())
 }
 
 /// True once after the tray's Settings row built the window.
@@ -2099,7 +2093,7 @@ fn status_payload(state: &AppState) -> StatusPayload {
 }
 
 /// Every cloud account mount under `~/Library/CloudStorage`, hidden entries skipped.
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(home_dir.join(CLOUD_STORAGE))
         .into_iter()
@@ -2134,6 +2128,47 @@ fn windows_cloud_folders(home_dir: &Path, google_drive: &Path) -> Vec<PathBuf> {
     out.extend(
         [home_dir.join("Dropbox"), google_drive.to_path_buf()]
             .into_iter()
+            .filter(|p| p.is_dir()),
+    );
+    out
+}
+
+/// The cloud folders a Linux computer has: see [`linux_cloud_folders`].
+#[cfg(target_os = "linux")]
+fn cloud_storage_mounts(home_dir: &Path) -> Vec<PathBuf> {
+    linux_cloud_folders(home_dir)
+}
+
+/// The existing folders among `~/OneDrive*` (sorted) and the default folders
+/// of the sync clients that keep real local files. Virtual mounts (GNOME's
+/// Google Drive, pCloud) are left out: they have no hard links, which
+/// publishing a bundle needs.
+#[cfg(any(target_os = "linux", test))]
+fn linux_cloud_folders(home_dir: &Path) -> Vec<PathBuf> {
+    const CLIENTS: [&str; 10] = [
+        "Dropbox",
+        "Google Drive",
+        "Nextcloud",
+        "ownCloud",
+        "MEGA",
+        "Seafile",
+        "SynologyDrive",
+        "kDrive",
+        "Tresorit",
+        "Sync",
+    ];
+    let mut out: Vec<PathBuf> = std::fs::read_dir(home_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| name_of(p).starts_with("OneDrive") && p.is_dir())
+        .collect();
+    out.sort();
+    out.extend(
+        CLIENTS
+            .iter()
+            .map(|name| home_dir.join(name))
             .filter(|p| p.is_dir()),
     );
     out
@@ -3007,8 +3042,10 @@ impl Gate {
         }
         #[cfg(target_os = "macos")]
         const THIS_DEVICE: &str = "this Mac";
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         const THIS_DEVICE: &str = "this PC";
+        #[cfg(target_os = "linux")]
+        const THIS_DEVICE: &str = "this computer";
         front_msg(format!(
             "{} is encrypted with a key {THIS_DEVICE} does not hold",
             rel.display()
@@ -3109,7 +3146,7 @@ mod tests {
     use crate::trash::TrashStatus;
     use tempfile::TempDir;
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     #[test]
     fn cloud_storage_mounts_lists_every_visible_dir_sorted() {
         let home = TempDir::new().unwrap();
@@ -3159,6 +3196,38 @@ mod tests {
             ]
         );
         assert!(windows_cloud_folders(google.path(), &h.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn linux_cloud_folders_lists_existing_onedrive_then_known_clients() {
+        let home = TempDir::new().unwrap();
+        let h = home.path();
+        for name in [
+            "Sync",
+            "Nextcloud",
+            "OneDrive - Contoso",
+            "OneDrive",
+            "Google Drive",
+            "Dropbox",
+            "Documents",
+            "pCloudDrive",
+        ] {
+            fs::create_dir_all(h.join(name)).unwrap();
+        }
+        fs::write(h.join("OneDrive.txt"), b"x").unwrap();
+        fs::write(h.join("MEGA"), b"x").unwrap();
+        assert_eq!(
+            linux_cloud_folders(h),
+            vec![
+                h.join("OneDrive"),
+                h.join("OneDrive - Contoso"),
+                h.join("Dropbox"),
+                h.join("Google Drive"),
+                h.join("Nextcloud"),
+                h.join("Sync"),
+            ]
+        );
+        assert!(linux_cloud_folders(&h.join("missing")).is_empty());
     }
 
     #[test]

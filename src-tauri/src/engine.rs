@@ -553,15 +553,21 @@ impl PendingChange {
         #[cfg(target_os = "macos")]
         const REKEY: &str = "Another Mac changed the encryption password. \
                              Enter the new password on this Mac to keep syncing.";
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         const REKEY: &str = "Another PC changed the encryption password. \
                              Enter the new password on this PC to keep syncing.";
+        #[cfg(target_os = "linux")]
+        const REKEY: &str = "Another computer changed the encryption password. \
+                             Enter the new password on this computer to keep syncing.";
         #[cfg(target_os = "macos")]
         const DOWNGRADE: &str = "Another Mac turned encryption off. \
                                  Confirm on this Mac to keep syncing without encryption.";
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         const DOWNGRADE: &str = "Another PC turned encryption off. \
                                  Confirm on this PC to keep syncing without encryption.";
+        #[cfg(target_os = "linux")]
+        const DOWNGRADE: &str = "Another computer turned encryption off. \
+                                 Confirm on this computer to keep syncing without encryption.";
         match self {
             PendingChange::Rekey => REKEY,
             PendingChange::Downgrade => DOWNGRADE,

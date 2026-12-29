@@ -33,7 +33,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use crate::alert::{self, Style};
 use crate::show_window;
 use crate::tray;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use alert::Style;
 
 const CHECK_ID: &str = "check-for-updates";
@@ -312,7 +312,7 @@ fn download(app: AppHandle, update: Update) {
 /// button later, as `alert::confirm` does. Never a `blocking_*` call —
 /// `prompt_update` runs on the main thread, and a blocking dialog there
 /// deadlocks.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) mod alert {
     use tauri::AppHandle;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};

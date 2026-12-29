@@ -1,4 +1,4 @@
-//! The macOS status item: logo only, its menu, and the actions the menu
+//! The menu-bar item (system tray on Windows and Linux): logo only, its menu, and the actions the menu
 //! dispatches. While the updater holds a found update, the logo has a
 //! download badge and "Check for Updates…" reads "Update to Dotlore
 //! <version>…".
@@ -436,7 +436,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent, slug: &ConflictSlug) {
         ID_CHECK_UPDATES => updater::check_now(app),
         #[cfg(target_os = "macos")]
         ID_ABOUT => about::show(app),
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         ID_ABOUT => show_about(app),
         ID_SETTINGS => {
             if app.get_webview_window(WINDOW).is_none() {
@@ -475,7 +475,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent, slug: &ConflictSlug) {
 
 /// `about.rs` is AppKit's About panel. Elsewhere: a plain message with the
 /// name and version, through the dialog plugin's non-blocking form.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn show_about(app: &AppHandle) {
     use tauri_plugin_dialog::DialogExt;
 
@@ -544,8 +544,10 @@ fn disabled(
 
 #[cfg(target_os = "macos")]
 const GIT_MISSING: &str = "git not found — run: xcode-select --install";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 const GIT_MISSING: &str = "git not found — install Git for Windows from git-scm.com, then retry";
+#[cfg(target_os = "linux")]
+const GIT_MISSING: &str = "git not found — install git with your package manager, then retry";
 
 /// Menu rows: `Some(label)` or `None` for a separator. Warnings first, then
 /// the enabled rows that explain the dot ("Sync stopped in N projects…", "N
@@ -670,10 +672,15 @@ mod tests {
         );
         #[cfg(target_os = "macos")]
         assert_eq!(GIT_MISSING, "git not found — run: xcode-select --install");
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         assert_eq!(
             GIT_MISSING,
             "git not found — install Git for Windows from git-scm.com, then retry"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            GIT_MISSING,
+            "git not found — install git with your package manager, then retry"
         );
     }
 

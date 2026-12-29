@@ -21,6 +21,8 @@ mod alert;
 mod commands;
 #[cfg(target_os = "macos")]
 mod login_item;
+#[cfg(target_os = "linux")]
+mod login_linux;
 #[cfg(windows)]
 mod login_win;
 mod nofollow;
@@ -41,6 +43,8 @@ use anyhow::Result;
 use tauri::{AppHandle, Manager, RunEvent, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use config::Config;
+#[cfg(target_os = "linux")]
+pub use login_linux::set_environment;
 
 use state::AppState;
 
@@ -97,6 +101,10 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             }
             #[cfg(windows)]
             if let Err(e) = login_win::upgrade(&home_dir) {
+                eprintln!("dotlore: {e:#}");
+            }
+            #[cfg(target_os = "linux")]
+            if let Err(e) = login_linux::upgrade(&home_dir) {
                 eprintln!("dotlore: {e:#}");
             }
             app.manage(AppState::new(home, home_dir));

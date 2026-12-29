@@ -2920,9 +2920,13 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::sync::mpsc;
 
+        // `mode_t` is `u16` on macOS, `u32` on Linux.
+        #[cfg(target_os = "macos")]
+        type ModeT = u16;
+        #[cfg(target_os = "linux")]
+        type ModeT = u32;
         extern "C" {
-            // macOS `mode_t` is `u16`.
-            fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+            fn mkfifo(path: *const c_char, mode: ModeT) -> c_int;
         }
 
         let td = TempDir::new().unwrap();
@@ -3415,6 +3419,9 @@ mod tests {
         assert!(cache.entries.contains_key(Path::new("a.md")));
 
         let before = fs::symlink_metadata(&live).unwrap();
+        // Linux stamps files from a clock that moves every few ms.
+        #[cfg(target_os = "linux")]
+        std::thread::sleep(Duration::from_millis(50));
         fs::write(&live, "bbbb").unwrap();
         File::options()
             .write(true)
@@ -3503,10 +3510,10 @@ mod tests {
         assert!(!cached(&root, &staging, &["a.md"], &mut cache).changed);
         assert!(cache.entries.contains_key(Path::new("a.md")));
 
-        // NTFS times move in coarse clock ticks, so a write in the tick
-        // of the copy keeps the key; `warm_cache` skips the racy window
-        // that guards against that outside tests.
-        #[cfg(windows)]
+        // NTFS and Linux times move in coarse clock ticks, so a write in
+        // the tick of the copy keeps the key; `warm_cache` skips the racy
+        // window that guards against that outside tests.
+        #[cfg(not(target_os = "macos"))]
         std::thread::sleep(Duration::from_millis(50));
         fs::write(&dst, "evil").unwrap();
         assert!(cached(&root, &staging, &["a.md"], &mut cache).changed);
