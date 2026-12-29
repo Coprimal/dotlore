@@ -20,7 +20,7 @@ verifies the published artifacts. `scripts/release-local.sh` builds, signs and
 notarizes the macOS app, cross-builds the two Windows NSIS installers
 (`DOTLORE_TARGET=… scripts/build.sh`, updater-signed, not Authenticode-signed),
 checks every artifact, and only then pushes the tag and publishes eleven
-assets: a universal `.dmg`, a version-less `Dotlore-universal.dmg` alias, the
+assets (four more per Linux architecture when `DOTLORE_LINUX_ARTIFACTS` is set): a universal `.dmg`, a version-less `Dotlore-universal.dmg` alias, the
 updater's `Dotlore.app.tar.gz` and its `.sig`, `Dotlore_<version>_x64-setup.exe`
 and `Dotlore_<version>_arm64-setup.exe` with their `.sig` files, the
 version-less aliases `Dotlore-windows-x64-setup.exe` and
@@ -142,7 +142,7 @@ contain anything.
 **3. A clean exit is not a verified release.**
 The script runs for a long time and checks the build before it tags, but Step B8
 is what turns "exited 0" into "verified": the tag points at the release commit,
-`isDraft` and `isPrerelease` both `false`, eleven assets, a non-empty signature
+`isDraft` and `isPrerelease` both `false`, eleven assets (plus any Linux ones), a non-empty signature
 under all five `latest.json` keys (`darwin-aarch64`, `darwin-x86_64`,
 `darwin-universal`, `windows-x86_64`, `windows-aarch64`), and — on the mounted `.dmg` —
 `spctl`, `xcrun stapler validate` and `lipo -archs` all clean.
@@ -270,7 +270,7 @@ what the hook is for.
 | `SKILL.md`                 | The contract the model follows. Loaded by `load-custom-guide.sh`.                                    |
 | `scripts/bump-info.sh`     | Reads commits and tags, names the state, computes the next version. Writes nothing.                  |
 | `scripts/bump.sh`          | Writes the version into `Cargo.toml`, `Cargo.lock` and the website badge, and verifies they agree.   |
-| `scripts/release-local.sh` | `pnpm release`: builds, signs, notarizes, checks, tags, publishes the eleven assets, dispatches Pages, updates the Homebrew cask. |
+| `scripts/release-local.sh` | `pnpm release`: builds, signs, notarizes, checks, tags, publishes the eleven assets (plus any Linux ones), dispatches Pages, updates the Homebrew cask. |
 | `scripts/latest_json.py`   | Writes (`build`) and asserts (`check`) `latest.json`; tested by `scripts/latest_json.test.sh`.       |
 | `scripts/publish-cask.sh` | Writes the Homebrew cask to `Coprimal/homebrew-tap`; called by `release-local.sh`, safe to rerun. |
 | `.github/release-setup.md` | The local release runbook: one-time Keychain setup on this Mac, and recovery.                        |

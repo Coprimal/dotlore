@@ -24,7 +24,7 @@ How to publish a signed, notarized macOS build of Dotlore from your Mac with
    - checks every artifact (see [Verifying a release](#verifying-a-release))
      and generates `latest.json`;
    - pushes the lightweight tag `vX.Y.Z`, creates a **draft** release with the
-     changelog section as notes, uploads eleven assets, then publishes it;
+     changelog section as notes, uploads eleven assets (more with [Linux files](#linux-files-in-a-release)), then publishes it;
    - dispatches `pages.yml` so the website shows the new version.
 3. Installed apps read `latest.json` and offer the update.
 
@@ -33,8 +33,9 @@ alias (the website's Download button), `Dotlore.app.tar.gz`, its `.sig`, the
 versioned `Dotlore_<v>_x64-setup.exe` and `Dotlore_<v>_arm64-setup.exe` with
 their `.sig`, the version-less `Dotlore-windows-x64-setup.exe` and
 `Dotlore-windows-arm64-setup.exe` aliases (the website's Windows buttons), and
-`latest.json`. Nothing is tagged or published unless the build and every check
-pass.
+`latest.json`. Linux files are added to these only when
+[`DOTLORE_LINUX_ARTIFACTS`](#linux-files-in-a-release) is set. Nothing is tagged
+or published unless the build and every check pass.
 
 A full run takes about 25-35 minutes, most of it the universal build and
 Apple's notarization. Run it in its own terminal, or in the background from an
@@ -192,6 +193,49 @@ version it stops at "tag already exists" before the setup checks. Run it after
 pnpm release --expect-version X.Y.Z --dry-run
 ```
 
+## Linux files in a release
+
+The Mac cannot build Linux bundles, so they are built separately and handed to
+the script. This hook has not yet been exercised in a real release.
+
+1. After the version bump is pushed, on a Linux machine at that release commit,
+   export the updater key and build (prerequisites: CONTRIBUTING "Linux
+   builds"):
+
+   ```bash
+   export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/dotlore.key)"
+   export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="…"
+   pnpm install
+   pnpm build
+   ```
+
+   The key has to be on that machine: handle it with the same care as on the
+   Mac (see [Updater signing](#updater-signing-minisign)).
+2. Copy the AppImage, its `.sig`, the `.deb` and the `.rpm` from
+   `<target>/release/bundle/` into one folder on the Mac, keeping the bundler's
+   file names. Repeat on a second machine for the other architecture if wanted:
+   each architecture needs all four files, and the folder may hold no other
+   `.AppImage`, `.deb` or `.rpm`.
+3. Release with the folder's absolute path:
+
+   ```bash
+   DOTLORE_LINUX_ARTIFACTS=/abs/dir pnpm release --expect-version X.Y.Z
+   ```
+
+   Set it again for `--publish-only`, or the release is published without the
+   Linux files. `--dry-run` and `--build-only` check the folder too. `/cf-ship`
+   does not set it for you.
+
+The script checks the file names and version, and that each `.sig` was made with
+the key in `tauri.conf.json` for that AppImage. It cannot check which commit
+they were built from.
+
+Each architecture adds four assets (`<arch>` is `x86_64` or `aarch64`):
+`Dotlore-linux-<arch>.AppImage`, its `.sig`, `Dotlore-linux-<arch>.deb` and
+`Dotlore-linux-<arch>.rpm`, plus a `linux-<arch>` key in `latest.json` pointing
+at the AppImage. A release made without the variable has no Linux files, and
+Linux installs see no update for it.
+
 ## Verifying a release
 
 The script asserts all of this before the tag push, and the release state after
@@ -205,7 +249,8 @@ publishing:
 - Exactly one `.dmg`, and its name carries the version.
 - `latest.json` has the version, both `darwin-aarch64` and `darwin-x86_64`
   (plus `darwin-universal`), `windows-x86_64` and `windows-aarch64`, signatures that base64-decode to a minisign
-  signature file, and `https` URLs.
+  signature file, and `https` URLs. `linux-x86_64` and `linux-aarch64` are
+  checked the same way when present.
 - After publishing: `isDraft` and `isPrerelease` are both false, and GitHub's
   latest release is the new tag.
 
@@ -213,7 +258,8 @@ A second look, not the gate:
 
 ```bash
 gh release view <tag> --json isDraft,isPrerelease,assets
-# expect: isDraft false, isPrerelease false, and ELEVEN assets.
+# expect: isDraft false, isPrerelease false, and ELEVEN assets,
+# plus four per Linux architecture shipped.
 
 # latest.json must carry a non-empty signature under every darwin and windows key. An empty
 # one is the silent failure mode of updater signing: the release looks complete

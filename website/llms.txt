@@ -1,13 +1,13 @@
 # Dotlore
 
-> Dotlore is a free, open-source (MIT) app for macOS and Windows that syncs the AI-agent config your projects git-ignore (`.claude/`, `CLAUDE.md`, `.agents/`, `docs/`, `~/.claude`) between your own computers. It syncs through a folder your cloud app already keeps in sync (iCloud Drive, Google Drive, Dropbox, OneDrive, Box, MEGA, …). It uses a folder path, never a cloud API. Files stay where they are: nothing is moved, symlinked, or added to your project's git history.
+> Dotlore is a free, open-source (MIT) app for macOS, Windows and Linux that syncs the AI-agent config your projects git-ignore (`.claude/`, `CLAUDE.md`, `.agents/`, `docs/`, `~/.claude`) between your own computers. It syncs through a folder your cloud app already keeps in sync (iCloud Drive, Google Drive, Dropbox, OneDrive, Box, MEGA, …). It uses a folder path, never a cloud API. Files stay where they are: nothing is moved, symlinked, or added to your project's git history.
 
-Platforms: macOS (universal: Apple silicon and Intel) and Windows 11 (x64 and ARM64). A Mac and a Windows PC can share one cloud folder.
+Platforms: macOS (universal: Apple silicon and Intel), Windows 11 (x64 and ARM64) and Linux (x86_64; aarch64 is untested; GTK 3 and WebKitGTK 4.1, e.g. Ubuntu 22.04+, Debian 12+, Fedora 39+). A Mac, a Windows PC and a Linux computer can share one cloud folder.
 
 ## How it works
 
 - Each project is a folder with an include-list of entries (files such as `CLAUDE.md`, folders such as `.claude/` or `docs/`). New projects start from the patterns common AI tools use (`AGENTS.md`, `.cursor/`, `.mcp.json`, `.github/copilot-instructions.md`, …). Agent homes such as `~/.claude` can be projects too. The include-list syncs with the project, so every Mac tracks the same entries.
-- Each project has a private staging git repo under `~/Library/Application Support/dotlore/`. A change becomes a commit. Dotlore notices it through a file watcher (2 s quiet period, 5 s cap) and a poll every 30 s.
+- Each project has a private staging git repo under `~/Library/Application Support/dotlore/` (`%LOCALAPPDATA%\dev.dinhanhthi.dotlore` on Windows, `$XDG_DATA_HOME/dotlore`, by default `~/.local/share/dotlore/`, on Linux). A change becomes a commit. Dotlore notices it through a file watcher (2 s quiet period, 5 s cap) and a poll every 30 s.
 - Each Mac publishes immutable git bundles to its own folder: `<cloud>/dotlore/<project>/devices/<device-id>/000001.bundle` (inside `<cloud>/dotlore/e-<id>/` after a wipe). Nothing in the cloud folder is ever rewritten or deleted. The one exception is Settings → "Wipe cloud data", which asks first.
 - Other Macs fetch the bundles and merge them with the system `git`. A Mac that was offline catches up when its cloud folder syncs again.
 
@@ -17,24 +17,27 @@ Platforms: macOS (universal: Apple silicon and Intel) and Windows 11 (x64 and AR
 - A delete syncs like any change. Before a sync deletes or overwrites a file, the old version goes to a local trash.
 - Edit versus delete: the edit always wins.
 - Delete versus restore: the later of the two wins, and a tie within 5 seconds keeps the file. A delete counts from when Dotlore sees it. A file deleted while Dotlore is not running counts from the next launch, so keep the login item on and your Macs' clocks set automatically. Update Dotlore on every Mac before relying on this: an older version can still let an older delete win.
-- Trash: local only, never synced, at `~/Library/Application Support/dotlore/trash/<slug>/<YYYY-MM-DD>/<HHMMSS>/<path>`. Files you delete yourself go there too, as they were at the last sync. Capped at 500 MB by default (Settings → Sync → "Trash size limit"; oldest syncs removed first). The "Trash" sidebar page previews, compares and restores a file, a folder, or a whole sync.
+- Trash: local only, never synced, at `~/Library/Application Support/dotlore/trash/<slug>/<YYYY-MM-DD>/<HHMMSS>/<path>` (on Linux, under `~/.local/share/dotlore/trash/`). Files you delete yourself go there too, as they were at the last sync. Capped at 500 MB by default (Settings → Sync → "Trash size limit"; oldest syncs removed first). The "Trash" sidebar page previews, compares and restores a file, a folder, or a whole sync.
 - History: each project keeps its synced versions on this Mac. Right-click a file → "History…" brings back an earlier version. "More" → "Deleted files…" brings back a deleted file. The history is local: it is lost by "Wipe cloud data", by recovering a project, and when a project is removed and added or linked again.
 - Ignore lists: a global never-list keeps agent state out of every project (sessions, logs, caches, `node_modules/`, `.DS_Store`, `*.log`, …). Each project can add its own `.gitignore`-style list (project menu → "Ignore list…"), which syncs with the project, and a `!` line re-includes a path for that project. Update Dotlore on every Mac before using it: older versions ignore the project list or its `!` lines. Ignoring a tracked file stops syncing it, but the file stays on disk.
 - Sensitive files: names such as `.env`, `*.pem`, `*.key` and `credentials*` need confirmation before they are tracked (edit the patterns in Settings → Sensitive). A `!` line never re-includes them. `.credentials.json`, `auth.json` and `.claude.json` (and its copies under `backups/`) are always left out.
 - Size limits: files over 50 MB are skipped. Tracking a folder over 200 MB asks for confirmation. Both limits are in Settings → "Size limits". Symlinks are never followed and never replaced.
 - Global settings (patterns, ignore defaults, sensitive patterns, size limits) sync as small write-once snapshots under `<cloud>/dotlore/_settings/`, so a new Mac picks them up.
 - After "Wipe cloud data", everything starts over in a new folder `<cloud>/dotlore/e-<id>/` (one per wipe), so a Mac that missed the wipe joins it instead of bringing old data back. Versions 0.9.9 and older never see the new folder: update every Mac first.
-- Cloud folder: any folder a cloud app syncs to every Mac. iCloud Drive and every account under `~/Library/CloudStorage` are listed automatically; pick any other folder with "Other…". The folder must support hard links (FUSE-style drives such as pCloud Drive may refuse to publish). The footer's "Synced to cloud" is iCloud-only; other folders show "Synced".
+- Cloud folder: any folder a cloud app syncs to every Mac. iCloud Drive and every account under `~/Library/CloudStorage` are listed automatically; pick any other folder with "Other…". On Linux, existing folders among `~/OneDrive*`, `~/Dropbox`, `~/Google Drive`, `~/Nextcloud`, `~/ownCloud`, `~/MEGA`, `~/Seafile`, `~/SynologyDrive`, `~/kDrive`, `~/Tresorit` and `~/Sync` (Syncthing) are suggested. The folder must support hard links (FUSE-style drives such as pCloud Drive may refuse to publish). The footer's "Synced to cloud" is iCloud-only; other folders show "Synced".
 
-## macOS and Windows
+## macOS, Windows and Linux
 
-- Builds: macOS universal, signed and notarized (DMG or Homebrew); Windows 11 x64 and ARM64 NSIS installers, not code-signed, so SmartScreen asks on first run ("More info" → "Run anyway").
-- Windows needs Git for Windows; macOS uses the system `git`.
+- Builds: macOS universal, signed and notarized (DMG or Homebrew); Windows 11 x64 and ARM64 NSIS installers, not code-signed, so SmartScreen asks on first run ("More info" → "Run anyway"); Linux x86_64 and aarch64 (untested) as AppImage, `.deb` and `.rpm`, not code-signed.
+- Windows needs Git for Windows; macOS uses the system `git`; Linux uses the distro's `git` package (the deb and rpm depend on it, AppImage users install it themselves).
 - The Windows installer is per-user: it installs into `%LOCALAPPDATA%\Dotlore` with no admin rights. A silent `/S` install also creates a desktop shortcut, which the uninstaller removes. The uninstaller's "Delete the application data" removes `%LOCALAPPDATA%\dev.dinhanhthi.dotlore`, where Dotlore keeps its state on Windows (`~/Library/Application Support/dotlore/` on macOS).
-- Start at login: a per-user LaunchAgent on macOS, the per-user `Run` registry key on Windows.
+- Start at login: a per-user LaunchAgent on macOS, the per-user `Run` registry key on Windows, an XDG autostart entry in `~/.config/autostart` on Linux (with an AppImage, turn it off and on again after moving the file).
 - macOS only: the iCloud upload status ("Synced to cloud"), the download of iCloud placeholder files (`brctl`), and the native About panel.
-- The executable bit is kept for Mac peers but cannot be set on Windows.
-- Names Windows cannot hold (reserved device names such as `CON.md`, a `:` in a name, a trailing dot or space, names that differ only in case) are reported in the Notices panel and never written on Windows. They are never deleted from other computers.
+- The executable bit is kept on macOS and Linux but cannot be set on Windows.
+- Names Windows cannot hold (reserved device names such as `CON.md`, a `:` in a name, a trailing dot or space, names that differ only in case) are reported in the Notices panel and never written on Windows. They are never deleted from other computers. Linux syncs them as usual, and names that differ only in case can both exist there.
+- Linux has no iCloud (no upload status, no placeholder download, iCloud Drive is not offered), and About is a plain message box. The cloud folder must be a real local folder that supports hard links: virtual mounts such as GNOME's Google Drive (gvfs) or pCloud's drive do not work.
+- Linux tray: it needs StatusNotifierItem/AppIndicator support, so stock GNOME without the AppIndicator extension shows no item; Dotlore keeps syncing, and launching it again brings its window back. The tray item has no tooltip.
+- Linux "On screen lock or sleep": detected through logind and the desktop's screen saver; if logind cannot be reached, Dotlore warns and locks at once under that setting.
 
 ## Encrypting sensitive files
 
@@ -50,6 +53,9 @@ Platforms: macOS (universal: Apple silicon and Intel) and Windows 11 (x64 and AR
 - [Download for macOS](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg): universal DMG of the latest release
 - [Download for Windows x64](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-x64-setup.exe): NSIS installer of the latest release
 - [Download for Windows ARM64](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-arm64-setup.exe): NSIS installer of the latest release
+- [Download for Linux x86_64, AppImage](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage): from the first release that includes Linux bundles
+- [Download for Linux x86_64, deb](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.deb): from the first release that includes Linux bundles
+- [Download for Linux x86_64, rpm](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.rpm): from the first release that includes Linux bundles
 - [Homebrew tap](https://github.com/Coprimal/homebrew-tap): `brew install --cask coprimal/tap/dotlore`
 - [Source code](https://github.com/Coprimal/dotlore): GitHub repository, MIT license
 - [README](https://github.com/Coprimal/dotlore/blob/main/README.md): install, features, how it works, sync rules, encrypting sensitive files, development

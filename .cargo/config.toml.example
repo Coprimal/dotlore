@@ -2,5 +2,6 @@
 # machine. Every build of this repo (dev, test, clippy, rust-analyzer,
 # release) goes to the external SSD.
 # Use an absolute path: a relative one resolves from this repo root.
+# Without this file (the usual case on Linux) builds go to src-tauri/target.
 [build]
 target-dir = "/Volumes/Thi2TB/cargo-target/dotlore"

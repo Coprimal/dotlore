@@ -21,9 +21,11 @@ pnpm build
 
 Still shared with the installed app:
 
-- **Start at login** — toggle it only in the installed app, or macOS launches your debug binary at login.
+- **Start at login** — toggle it only in the installed app, or your computer launches your debug binary at login.
 - **Updates** — in a dev run, choose "Later" on any update prompt, or the released app overwrites your dev bundle.
 - **Cloud folder** — a dev run is a separate device. Point it at a different cloud folder, or it leaves a permanent `devices/<id>/` entry.
+
+On Linux the installed app's state is in `~/.local/share/dotlore`, and `pnpm reset:dev` never touches it. It does remove what is keyed by the app identifier and so shared with the installed app: `~/.local/share/dev.dinhanhthi.dotlore`, `~/.cache/dev.dinhanhthi.dotlore` and the start-at-login entry `~/.config/autostart/dev.dinhanhthi.dotlore.desktop` (the `XDG_*` variables move all three). Without `--yes` it only lists what it would remove.
 
 ### Cargo build cache
 
@@ -117,6 +119,18 @@ scripts/windows-tests.sh <aarch64|x86_64> <lib|two_devices|all> [filter]
 
 It cross-builds the test executables on the Mac (`cargo xwin test --no-run`), copies only those into the VMPal Windows VM's `Downloads` (never the Desktop), runs them there, and exits with the guest run's status. Never build, clone or install a toolchain inside a VM. It refuses a VM that is stopped, unreachable, without agent control or busy (a controller or mask in use), and never starts or takes over one.
 
+### Linux builds
+
+Linux bundles are built on Linux, for that machine's own architecture; there is no cross build, and `DOTLORE_TARGET` is refused. Install the packages listed under [Development](README.md#-development) in the README, then:
+
+```sh
+pnpm install
+pnpm build                 # AppImage, .deb and .rpm
+pnpm build --bundles deb   # one format
+```
+
+The bundles land in `<target>/release/bundle/{appimage,deb,rpm}/`; `<target>` is `src-tauri/target` unless `.cargo/config.toml` says otherwise. Export `TAURI_SIGNING_PRIVATE_KEY` and `_PASSWORD` as for a macOS build: without them the bundles are written and the build then fails at signing. The Tauri bundler downloads the AppImage tooling on the first build. When `/dev/fuse` is missing (containers, some servers), `scripts/build.sh` sets `APPIMAGE_EXTRACT_AND_RUN` itself. Tests run natively with `pnpm test`.
+
 ### Idle benchmark
 
 Two dev tools measure Dotlore at rest. Neither ships in the app.
@@ -186,6 +200,12 @@ Modules added for Windows support in `src-tauri/src/` (`nofollow.rs` and `portab
 - `login_win.rs` — start at login on Windows, as the `Dotlore` value under the per-user `Run` key, through `windows-sys` (no `reg.exe`).
 - `session_win.rs` — locks the encryption session when the screen locks or Windows suspends, under the "On screen lock or sleep" policy.
 
+Modules added for Linux support in `src-tauri/src/`:
+
+- `login_linux.rs` — start at login on Linux, as an XDG autostart entry written in process. `main.rs` hands it `XDG_CONFIG_HOME` and `APPIMAGE`.
+- `session_linux.rs` — locks the encryption session on screen lock or sleep, under the same policy, from logind (`PrepareForSleep`, session `Lock` / `LockedHint`) and the desktop's ScreenSaver D-Bus signal. Without logind it warns and locks at once.
+- `lib.rs` — the second-launch handover on Linux: a socket in the state folder brings the running copy's window back.
+
 ## Known limits on Windows
 
 - `tauri-plugin-single-instance` is keyed by the app identifier, not by `DOTLORE_HOME`, so a second dev copy with another `DOTLORE_HOME` hands off to the first instead of starting (dev and test only).
@@ -194,14 +214,24 @@ Modules added for Windows support in `src-tauri/src/` (`nofollow.rs` and `portab
 - The executable bit is kept for Mac peers but cannot be set on a Windows file.
 - iCloud upload status, the `brctl` placeholder download and the native About panel are macOS only.
 
+## Known limits on Linux
+
+- Stock GNOME without the AppIndicator extension shows no tray item. Dotlore keeps syncing, and launching it again brings the window back.
+- The tray item has no tooltip (AppIndicator has none); a click opens the menu.
+- There is no iCloud: upload status and placeholder download are macOS only, and iCloud Drive is not offered.
+- The cloud folder must support hard links. FUSE and other virtual mounts usually do not.
+- File watching uses inotify. A very large tree can exceed `fs.inotify.max_user_watches`: raise it with `sysctl` if a project is not picked up promptly (the daemon also rescans periodically).
+- aarch64 compiles from the same code but is untested.
+- A `%` in the install path may keep some desktops from launching the autostart entry.
+
 ## Invariants
 
 Breaking any of these loses or leaks user data.
 
-- **No shell, ever.** `std::process::Command` with argv arrays. On macOS only `git`, `brctl`, `hostname`, `launchctl` may run; on Windows only `git` (the device name comes from `GetComputerNameExW` and start at login from the registry, both in process). This governs the sync engine. _Exception:_ `tauri-plugin-updater`, reached only from `src-tauri/src/updater.rs`: on macOS it runs `touch`, re-execs the app, and may use an admin AppleScript to move the new bundle; on Windows it runs the downloaded NSIS installer. Nothing in the engine may call it.
-- **Hermetic git.** Every call goes through `Git::command`, which runs `env_clear()` and sets only the hermetic variables (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, author/committer, `GIT_EDITOR=true`, `GIT_TERMINAL_PROMPT=0`) plus `PATH`, on both OSes: `PATH` is the only ambient variable passed through. Never switch to `env_remove`: `GIT_CONFIG_PARAMETERS` and `GIT_TEMPLATE_DIR` both reach code execution, and a denylist cannot keep up.
+- **No shell, ever.** `std::process::Command` with argv arrays. On macOS only `git`, `brctl`, `hostname`, `launchctl` may run; on Windows only `git` (the device name comes from `GetComputerNameExW` and start at login from the registry, both in process); on Linux only `git` may run (the device name is read from `/proc/sys/kernel/hostname` and start at login is a file under `~/.config/autostart`, both in process). This governs the sync engine. _Exceptions:_ `tauri-plugin-updater`, reached only from `src-tauri/src/updater.rs`: on macOS it runs `touch`, re-execs the app, and may use an admin AppleScript to move the new bundle; on Windows it runs the downloaded NSIS installer; on Linux it replaces the AppImage in place and re-execs the app, or for a deb or rpm install runs `dpkg -i` / `rpm -U` through `pkexec`, falling back to `sudo` (with a `zenity` or `kdialog` password prompt first). And on Linux `tauri-plugin-opener` runs `xdg-open` (its fallbacks: `gio open`, `gnome-open`, `kde-open`) to open a folder, reached from `commands::open_folder`, or a link, from the title bar's `openUrl`. Nothing in the engine may call either.
+- **Hermetic git.** Every call goes through `Git::command`, which runs `env_clear()` and sets only the hermetic variables (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, author/committer, `GIT_EDITOR=true`, `GIT_TERMINAL_PROMPT=0`) plus `PATH`, on every OS: `PATH` is the only ambient variable passed through. Never switch to `env_remove`: `GIT_CONFIG_PARAMETERS` and `GIT_TEMPLATE_DIR` both reach code execution, and a denylist cannot keep up.
 - **No console windows.** On Windows every child process gets `CREATE_NO_WINDOW` (`git::no_window`), or each `git` call would flash a console.
-- **No environment reads.** Only `main.rs` calls `config::default_home()`. Everything else takes `home: &Path`. On Windows `USERPROFILE` and `LOCALAPPDATA` are read only there too (`main.rs` and `config::default_home`).
+- **No environment reads.** Only `main.rs` calls `config::default_home()`. Everything else takes `home: &Path`. On Windows `USERPROFILE` and `LOCALAPPDATA` are read only there too (`main.rs` and `config::default_home`). On Linux `XDG_DATA_HOME` is read in `config::default_home`, and `XDG_CONFIG_HOME` and `APPIMAGE` only in `main.rs`, which hands them to `login_linux` through `dotlore::set_environment`.
 - **The cloud is immutable.** Publish under a temp name, install with no-replace, never rewrite or delete. Settings snapshots (`<cloud root>/_settings/<device-id>/<seq>.json`, `settings.rs`) follow the same rule; `_settings` can never be a slug. A project's display name is never rewritten in its manifest: a rename syncs as the `names.<slug>` settings key, merged by gen like every other synced setting (agents keep their folder name). _Exception:_ `Engine::wipe_cloud_data` (`wipe_cloud_data_with`), reached only from the Settings "Wipe cloud data" confirm dialog, is the only code that deletes cloud data. No sync path may call it.
 - **One cloud directory per epoch.** The cloud root is `<provider>/dotlore` (the legacy layout) until the first wipe, then the joined epoch directory `<provider>/dotlore/e-<id>/`, which holds the same `<slug>/` and `_settings/` layout. A wipe writes `e-<new>/epoch.json` first (write-once, `created_at` above every known epoch), then deletes every other entry of `<provider>/dotlore`, so pre-wipe and post-wipe bundles never share a path. A new slug can never match `e-<16 chars>`. Builds <= 0.9.9 list only top-level folders holding `manifest.json`, so they never see `e-<id>/`. A Mac that reads a newer epoch rejoins it (`Engine::ensure_epoch`): it moves each staging repo `repos/<slug>` into `recovery/` (never deleted), deletes only `tmp/`, and never deletes anything in the cloud. An `epoch.json` dated more than `config::EPOCH_MAX_SKEW_SECS` (one day) ahead of this Mac's clock is not an epoch (untrusted, it would outrank every later wipe): it is not joined while it stays that far ahead, its directory holds cloud writes for one grace like an in-flight folder, and a wipe never dates itself after it. A rewritten `created_at` in the joined directory is ignored: the same epoch is never rejoined as a newer one. While a wipe looks in flight (own bundles gone, or an `e-*` folder without a readable `epoch.json`) every cloud write is refused (`CloudRefused`, the root shows `Pending`) for a grace of `config::EPOCH_GRACE_SECS`, persisted in `config.epoch_timers`. A rejoin that changes the key or turns encryption off is not joined on its own: it waits for `Engine::approve_rekey` (the new password) or `Engine::confirm_downgrade`. `config.trusted_recipients` is set only by this Mac's own wipe or enable, a provider switch (`carry_epoch`), an approval, or the one-time seed from the joined epoch. It is never taken from an epoch's `created_by`.
 - **Live files are sacred.** Conflict markers, `.conflict-*` siblings, `.dotloreignore`, `.dotloreignore-project` and `.dotloreproject` stay in staging. `mirror::apply_to_root` fails closed: drifted paths are skipped and reported, never overwritten. Before it deletes or overwrites a live file it copies the old bytes to `<home>/trash/<slug>/<date>/<time>/<path>`, and a failed copy aborts the write. A capture (`Repo::commit_local` and the transaction reconcile) copies the HEAD bytes of each file the user removed into the trash before it commits the deletion, only when the live file is really gone (a metadata check; a symlink on the path means no copy, and an ignore, sensitive or size-limit exclusion keeps its live file, so none either). It fails closed too: a failed copy leaves the deletion uncaptured until the next cycle. The trash is local only: never captured, published, or removed by "Wipe cloud data". User-requested restores, from the trash and from history, are the only live writes that do not go through `mirror::apply_to_root` (sync cycles and conflict resolution both do): they go through `mirror::restore_to_root` (`Engine::restore_from_trash`) or `mirror::restore_state_to_root`, which `restore_to_root` delegates to; both run under the home lock, never follow symlinks or write protected names, a Replace trashes the current live file first, and a Keep both copy takes the live file's permissions. A Keep both copy the include-list does not cover is added as a tracked file entry under the same home lock, followed by a cycle, unless it or its original matches a sensitive pattern or the path or a parent folder has a `Removed` record (never published without the `track_entry` confirmation). Trash delete and empty (`trash.rs`) also take the home lock and never follow symlinks. `trash::prune_to_cap(&HomeLock, home, cap_bytes)` (the trash size cap) never takes the home lock itself, so it runs only where the lock is held: after an apply or a capture wrote trash (`Engine::settle`), when the cap changes (`set_trash_max_mb`, or an imported cap in `sync_settings_locked`), and at daemon startup through `Engine::prune_trash`, which takes the lock first; it never leaves `<home>/trash` and never follows symlinks. `trash::delete_older_than` takes the home lock itself, like `delete` and `empty`. `config::lock` is not re-entrant, so nothing holding it may call them.
@@ -227,7 +257,7 @@ Synced files hold API keys: widening permissions, leaving temp copies, or loggin
 
 ## Dependencies
 
-Locked to `anyhow`, `serde`, `serde_json`, `ignore`, `notify` (`tempfile` for tests), plus the RustCrypto crates for sensitive-file encryption (`crypt.rs`): `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`, `zeroize`, `getrandom`. They give an age-style recipient encryption (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, Argon2id password wrap) without the `age` crate's ~58 packages. On Windows only, `windows-sys` for the in-process Win32 calls (no-follow opens, the `Run` key, power and session notifications, the computer name) and `tauri-plugin-single-instance`. Prefer stdlib; a new crate needs a reason.
+Locked to `anyhow`, `serde`, `serde_json`, `ignore`, `notify` (`tempfile` for tests), plus the RustCrypto crates for sensitive-file encryption (`crypt.rs`): `x25519-dalek`, `chacha20poly1305`, `hkdf`, `sha2`, `argon2`, `zeroize`, `getrandom`. They give an age-style recipient encryption (X25519 + HKDF-SHA256 + ChaCha20-Poly1305, Argon2id password wrap) without the `age` crate's ~58 packages. On Windows only, `windows-sys` for the in-process Win32 calls (no-follow opens, the `Run` key, power and session notifications, the computer name) and `tauri-plugin-single-instance`. On Linux only, `gio` (already part of Tauri's GTK stack, no new package) for the D-Bus signals of screen lock and sleep. Prefer stdlib; a new crate needs a reason.
 
 ## Tests
 
