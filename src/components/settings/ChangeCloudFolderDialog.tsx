@@ -6,6 +6,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { cloudFolderExamples } from "@/lib/os";
 
 type ChangeCloudFolderDialogProps = {
   open: boolean;
@@ -22,8 +23,7 @@ export function ChangeCloudFolderDialog({
         <DialogHeader>
           <DialogTitle>Choose a cloud folder</DialogTitle>
           <DialogDescription>
-            Dotlore syncs through a folder you already sync — iCloud Drive,
-            Google Drive, or any other.
+            {`Dotlore syncs through a folder you already sync — ${cloudFolderExamples()}, or any other.`}
           </DialogDescription>
         </DialogHeader>
         <ProviderChooser

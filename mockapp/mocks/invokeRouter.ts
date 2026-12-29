@@ -1,3 +1,4 @@
+import { isLinux } from "@/lib/os";
 import { defaultSlug } from "@/lib/slug";
 import {
   LOCKED_ERROR,
@@ -21,6 +22,7 @@ import {
   toTrackedFile,
   type FileRecord,
 } from "../fixtures/files";
+import { LINUX_MOUNTS } from "../fixtures/roots";
 import { __emit } from "./event";
 import { MOCK_FILE_PATHS } from "./plugin-dialog";
 import {
@@ -922,8 +924,8 @@ const handlers: Record<
     }
     throw new Error(`cannot untrack ${rel}: not an explicit include entry`);
   },
-  icloud_dir: () => icloudPath(),
-  list_cloud_mounts: () => gdriveMounts(),
+  icloud_dir: () => (isLinux ? "" : icloudPath()),
+  list_cloud_mounts: () => (isLinux ? [...LINUX_MOUNTS] : gdriveMounts()),
   login_item_enabled: () => store.loginItem,
   update_available: () => null,
   prompt_update: () => undefined,

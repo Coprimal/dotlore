@@ -65,7 +65,7 @@ export function shortenPath(path: string): string {
     if (parts.length <= 3) return tilde;
     return `${parts[0]}\\${parts[1]}\\...\\${parts[parts.length - 1]}`;
   }
-  const tilde = path.replace(/^\/Users\/[^/]+/, "~");
+  const tilde = path.replace(/^\/(?:Users|home)\/[^/]+/, "~");
   const parts = tilde.split("/").filter((p) => p.length > 0);
   if (parts.length <= 3) return tilde;
   return `${parts[0]}/${parts[1]}/.../${parts[parts.length - 1]}`;

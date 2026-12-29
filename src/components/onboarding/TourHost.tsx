@@ -1,6 +1,7 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { DEMO_FILES, DEMO_ROOT, DEMO_ROOTS, isDemoMode, setDemoMode } from "@/lib/demo";
+import { isLinux } from "@/lib/os";
 import {
   emptyRootsState,
   RootsContext,
@@ -12,7 +13,7 @@ import { TourOverlay } from "./TourOverlay";
 import type { TourStep } from "./tour-steps";
 
 /** A made-up cloud folder, so the footer and the cloud folder button show their usual state. */
-const DEMO_PROVIDER_DIR = "~/Library/Mobile Documents/com~apple~CloudDocs";
+const DEMO_PROVIDER_DIR = isLinux ? "~/Dropbox" : "~/Library/Mobile Documents/com~apple~CloudDocs";
 
 /** The file the tour opens. Never the Secret demo file. */
 const DEMO_SELECTED_REL = "CLAUDE.md";

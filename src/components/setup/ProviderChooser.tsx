@@ -10,7 +10,7 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { mountDir, mountLabel } from "@/lib/cloud-mounts";
+import { linuxService, mountDir, mountLabel } from "@/lib/cloud-mounts";
 import { errorMessage } from "@/lib/errors";
 import {
   BLOCKED,
@@ -19,7 +19,7 @@ import {
   reportError,
   setProvider,
 } from "@/lib/ipc";
-import { isWindows } from "@/lib/os";
+import { isMac } from "@/lib/os";
 import { middleEllipsis, pathSegments } from "@/lib/path";
 import { pickLocalPath } from "@/lib/pick";
 import { useRoots } from "@/lib/roots";
@@ -39,7 +39,7 @@ function mountName(path: string): string {
 function choiceLabel(choice: string): string {
   if (choice === ICLOUD) return "iCloud Drive";
   if (choice === OTHER) return "Other…";
-  return mountLabel(mountName(choice));
+  return linuxService(choice) ?? mountLabel(mountName(choice));
 }
 
 type ProviderChooserProps = {
@@ -54,8 +54,8 @@ export function ProviderChooser({ onApplied, onCancel }: ProviderChooserProps) {
   const [choice, setChoice] = useState<string | null>(null);
   const [mounts, setMounts] = useState<string[]>([]);
   // macOS always has iCloud Drive; Windows only when iCloud for Windows made
-  // `~\iCloudDrive` (`icloud_dir` returns "" otherwise).
-  const [hasIcloud, setHasIcloud] = useState(!isWindows);
+  // `~\iCloudDrive` (`icloud_dir` returns "" otherwise, and always on Linux).
+  const [hasIcloud, setHasIcloud] = useState(isMac);
   // The folder the next apply commits to. Resolved while choosing, so the
   // button can say what it will do and stay disabled until it can do it.
   const [dir, setDir] = useState<string | null>(null);
@@ -68,7 +68,7 @@ export function ProviderChooser({ onApplied, onCancel }: ProviderChooserProps) {
       .catch((err) => {
         reportError(errorMessage(err, "Could not list cloud folders"));
       });
-    if (isWindows) {
+    if (!isMac) {
       void icloudDir()
         .then((dir) => setHasIcloud(dir !== ""))
         .catch(() => {
@@ -111,7 +111,7 @@ export function ProviderChooser({ onApplied, onCancel }: ProviderChooserProps) {
     setDir(null);
     if (next === ICLOUD) {
       void withLock(async () => {
-        // "" is no iCloud Drive (Windows only; never on macOS).
+        // "" is no iCloud Drive (never on macOS).
         const d = await icloudDir();
         setDir(d === "" ? null : d);
       });

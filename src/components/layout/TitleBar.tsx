@@ -2,7 +2,7 @@ import { useEffect, useState, type MouseEvent } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-import { isWindows } from "@/lib/os";
+import { isMac } from "@/lib/os";
 import { cn } from "@/lib/utils";
 
 import { TitleBarActions } from "./TitleBarActions";
@@ -49,9 +49,9 @@ export function TitleBar({ className }: { className?: string }) {
         data-tauri-drag-region
         onMouseDown={handleMouseDown}
         className={
-          isWindows
-            ? "flex h-full min-w-0 flex-1 items-center gap-2 pl-3"
-            : "flex h-full min-w-0 flex-1 items-center gap-2 pl-24"
+          isMac
+            ? "flex h-full min-w-0 flex-1 items-center gap-2 pl-24"
+            : "flex h-full min-w-0 flex-1 items-center gap-2 pl-3"
         }
       >
         <img
