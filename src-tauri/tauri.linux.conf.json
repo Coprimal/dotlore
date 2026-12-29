@@ -8,7 +8,7 @@
       "icons/128x128@2x.png",
       "icons/icon.png"
     ],
-    "shortDescription": "Sync your project notes and agent settings through your own cloud folder",
+    "shortDescription": "Sync your AI config between your computers through your own cloud folder",
     "linux": {
       "deb": {
         "depends": ["git"]
