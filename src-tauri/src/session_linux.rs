@@ -12,10 +12,11 @@
 //! missing or hangs never delays the window.
 //!
 //! The policy fails closed, as in `session_win.rs`: without logind, sleep
-//! goes unseen, so one warning says so, whatever the policy, and the session
-//! locks at once under `on_screen_lock`. Choosing `on_screen_lock` later in
-//! the same run locks and warns again ([`policy_changed`]). A missing session
-//! bus is only logged: logind still reports the lock.
+//! goes unseen, so under `on_screen_lock` the session locks at once and a
+//! warning says so. Unlike there, any other policy only logs it: a machine
+//! without logind would warn at every start. Choosing `on_screen_lock` later
+//! in the same run locks and warns then ([`policy_changed`]). A missing
+//! session bus is only logged: logind still reports the lock.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,13 +32,14 @@ use gio::{BusType, DBusCallFlags, DBusConnection, DBusSignalFlags, UnixFDList};
 use tauri::{App, AppHandle, Manager};
 
 use crate::config::LockPolicy;
+use crate::daemon::Cmd;
 use crate::state::AppState;
 use crate::updater::alert::{self, Style};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 
-/// Set by any permanent failure of the observer, whatever the policy. The
-/// first one locks and warns; later ones only log.
+/// Set by any permanent failure of the observer, whatever the policy. Only
+/// the first one may lock and warn; later ones only log.
 static FAILED: AtomicBool = AtomicBool::new(false);
 
 /// GIO's shared connections are weak: without these the subscriptions would
@@ -362,18 +364,11 @@ fn lock_session() {
     }
 }
 
-/// Whether the observer is gone for good in this run.
-pub(crate) fn failed() -> bool {
-    FAILED.load(Ordering::SeqCst)
-}
-
-/// What happens after the observer died.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Trigger {
-    /// The observer failed for the first time.
-    Failure,
-    /// The user chose a policy while it was already dead.
-    PolicyChange,
+/// Whether the user needs to know that the observer is gone for good.
+pub(crate) fn warns() -> bool {
+    let state = APP.get().and_then(|app| app.try_state::<AppState>());
+    let failed = FAILED.load(Ordering::SeqCst);
+    failed && state.is_some_and(|s| respond(s.session.policy(), false).warn)
 }
 
 /// What a dead observer calls for.
@@ -381,21 +376,21 @@ enum Trigger {
 struct Response {
     /// Drop the key now.
     lock: bool,
-    /// Show the warning.
+    /// Show the warning, and keep it in the notices.
     warn: bool,
     /// The warning says the key was dropped just now.
     says_locked: bool,
 }
 
-/// The failure itself warns whatever the policy, since the user may pick
-/// `on_screen_lock` later; picking it later warns again. Only
-/// `on_screen_lock` locks, and the warning says so only when a key was
-/// held (at startup nothing is unlocked yet).
-fn respond(trigger: Trigger, policy: LockPolicy, unlocked: bool) -> Response {
+/// The same when the observer fails and when the user picks a policy after
+/// that. Only `on_screen_lock` needs the observer, so only it locks and
+/// warns, and the warning says it locked only when a key was held (at
+/// startup nothing is unlocked yet).
+fn respond(policy: LockPolicy, unlocked: bool) -> Response {
     let on_lock = policy == LockPolicy::OnScreenLock;
     Response {
         lock: on_lock,
-        warn: on_lock || trigger == Trigger::Failure,
+        warn: on_lock,
         says_locked: on_lock && unlocked,
     }
 }
@@ -403,14 +398,14 @@ fn respond(trigger: Trigger, policy: LockPolicy, unlocked: bool) -> Response {
 /// Act on [`respond`]. `APP` and `AppState` both exist by the time anything
 /// here can fail: `lib.rs` manages `AppState` before [`install`], which sets
 /// `APP` before it asks for a bus.
-fn apply(trigger: Trigger) {
+fn apply() {
     let Some(app) = APP.get() else {
         return;
     };
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let r = respond(trigger, state.session.policy(), state.session.unlocked());
+    let r = respond(state.session.policy(), state.session.unlocked());
     if r.lock {
         state.lock(app);
     }
@@ -427,19 +422,23 @@ fn apply(trigger: Trigger) {
 /// The user just chose a policy. Call after `Session::set_policy`, so a
 /// failure racing with it sees the new policy in [`fail_closed`] or here.
 pub(crate) fn policy_changed() {
-    if failed() {
-        apply(Trigger::PolicyChange);
+    if FAILED.load(Ordering::SeqCst) {
+        apply();
+        // The notice comes and goes with the policy, and a cycle reports it.
+        if let Some(state) = APP.get().and_then(|app| app.try_state::<AppState>()) {
+            let _ = state.send(Cmd::SyncNow);
+        }
     }
 }
 
-/// The observer is gone for good: warn once and lock now under the policy,
-/// rather than leave the key in memory on the next screen lock.
+/// The observer is gone for good: under `on_screen_lock` warn once and lock
+/// now, rather than leave the key in memory on the next screen lock.
 fn fail_closed(what: &str) {
     eprintln!("dotlore: session: {what}");
     if FAILED.swap(true, Ordering::SeqCst) {
         return;
     }
-    apply(Trigger::Failure);
+    apply();
 }
 
 /// A private `dbus-daemon` for tests, stopped on drop.
@@ -857,33 +856,29 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_observer_warns_whatever_the_policy_and_locks_only_on_screen_lock() {
+    fn a_dead_observer_locks_and_warns_only_on_screen_lock() {
         use LockPolicy::{IdleMinutes, OnScreenLock, UntilQuit};
-        use Trigger::{Failure, PolicyChange};
         let idle = IdleMinutes { minutes: 5 };
-        // (trigger, policy, unlocked, lock, warn, says_locked)
+        // (policy, unlocked, lock, warn, says_locked)
         let cases = [
-            (Failure, OnScreenLock, true, true, true, true),
+            (OnScreenLock, true, true, true, true),
             // At startup: nothing to drop, so the warning does not say it locked.
-            (Failure, OnScreenLock, false, true, true, false),
-            (Failure, UntilQuit, true, false, true, false),
-            (Failure, UntilQuit, false, false, true, false),
-            (Failure, idle, true, false, true, false),
-            (PolicyChange, OnScreenLock, true, true, true, true),
-            (PolicyChange, OnScreenLock, false, true, true, false),
-            (PolicyChange, UntilQuit, true, false, false, false),
-            (PolicyChange, idle, true, false, false, false),
+            (OnScreenLock, false, true, true, false),
+            (UntilQuit, true, false, false, false),
+            (UntilQuit, false, false, false, false),
+            (idle, true, false, false, false),
+            (idle, false, false, false, false),
         ];
-        for (trigger, policy, unlocked, lock, warn, says_locked) in cases {
+        for (policy, unlocked, lock, warn, says_locked) in cases {
             let want = Response {
                 lock,
                 warn,
                 says_locked,
             };
             assert_eq!(
-                respond(trigger, policy, unlocked),
+                respond(policy, unlocked),
                 want,
-                "{trigger:?} {policy:?} unlocked: {unlocked}"
+                "{policy:?} unlocked: {unlocked}"
             );
         }
     }

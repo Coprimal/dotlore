@@ -41,6 +41,8 @@ mod tray_linux;
 mod updater;
 #[cfg(target_os = "macos")]
 mod upload_mac;
+#[cfg(target_os = "linux")]
+mod webview_linux;
 
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -68,6 +70,17 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
     // Only the copy that holds the lock may take over the socket.
     #[cfg(target_os = "linux")]
     let socket_home = _instance.is_some().then(|| home.clone());
+
+    let context = tauri::generate_context!();
+    // Tauri would first build this icon itself, with its file in a folder
+    // every user of the machine shares, and not start when that one belongs
+    // to somebody else. `tray::build` makes its own.
+    #[cfg(target_os = "linux")]
+    let context = {
+        let mut context = context;
+        context.config_mut().app.tray_icon = None;
+        context
+    };
 
     let builder = tauri::Builder::default();
     // First, so a second copy hands over to this one's window and exits
@@ -231,7 +244,7 @@ pub fn run(home: PathBuf, home_dir: PathBuf) {
             commands::take_open_unlock,
             commands::take_open_view,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running Dotlore")
         .run(|app, event| {
             // Only the macOS arm below needs the handle.
@@ -298,6 +311,8 @@ fn watch_window(app: &AppHandle, window: &WebviewWindow) {
     if let Some(icon) = app.default_window_icon() {
         let _ = window.set_icon(icon.clone());
     }
+    #[cfg(target_os = "linux")]
+    webview_linux::watch(app, window);
     let handle = app.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::Destroyed = event {

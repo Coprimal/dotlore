@@ -287,9 +287,18 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
     let slug: ConflictSlug = Arc::new(Mutex::new(view.conflict_slug.clone()));
     let shared = Arc::new(Mutex::new(view));
     let menu_slug = slug.clone();
+    let builder = TrayIconBuilder::with_id("main");
+    #[cfg(target_os = "linux")]
+    let builder = match crate::tray_linux::icon_dir(&app.state::<AppState>().home) {
+        Ok(dir) => builder.temp_dir_path(dir),
+        Err(e) => {
+            eprintln!("dotlore: tray icon folder: {e}");
+            builder
+        }
+    };
     // Not a template: AppKit would tint it one colour and drop the dot's and
     // the badge's.
-    let tray = TrayIconBuilder::with_id("main")
+    let tray = builder
         .icon(icon)
         .icon_as_template(false)
         .tooltip(tip)

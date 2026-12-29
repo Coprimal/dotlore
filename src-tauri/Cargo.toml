@@ -66,6 +66,9 @@ objc2-foundation = { version = "0.3.0", default-features = false, features = [
 # D-Bus: screen lock, sleep and the tray's watcher (session_linux.rs,
 # tray_linux.rs). The version tauri's own GTK already builds.
 gio = "0.18"
+# The window's web process (webview_linux.rs). Also the version, and the
+# WebKitGTK floor, that tauri already builds with.
+webkit2gtk = { version = "2", features = ["v2_40"] }
 
 [target.'cfg(windows)'.dependencies]
 # A second launch hands over to the running copy's window (lib.rs).

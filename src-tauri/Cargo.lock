@@ -1004,6 +1004,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tempfile",
+ "webkit2gtk",
  "windows-sys 0.59.0",
  "x25519-dalek",
  "zeroize",
