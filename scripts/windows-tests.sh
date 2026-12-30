@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 #
 # Cross-build the Windows test executables on this Mac with cargo-xwin and run
-# them in Windows VM 2 through the VMPal CLI. Nothing is built in the VM: only
+# them in the Windows VM through the VMPal CLI. Nothing is built in the VM: only
 # the test exes are copied in (Downloads, never Desktop).
 #
 #   scripts/windows-tests.sh <aarch64|x86_64> <lib|two_devices|all> [filter]
 #
 # Exits with the guest test run's status (`all`: non-zero if either fails).
-# Refuses to run when Windows VM 2 is not running or busy; it never starts or
+# Refuses to run when the Windows VM is not running or busy; it never starts or
 # takes over a VM.
+#
+# The VM is DOTLORE_WIN_VM (a VMPal VM id or exact name) when set, else the one
+# VMPal VM (not a Remote computer) whose system is Windows.
 set -euo pipefail
 
-VM_ID="0BD5AC68-96DB-4DA1-96AA-900EE148BA1C"
-VM_NAME="Windows VM 2"
 VMPAL_BIN="/Applications/VMPal.app/Contents/Helpers/VMPalMachine.app/Contents/MacOS/VMPalMachine"
 GUEST_TIMEOUT="60m"
 
@@ -36,6 +37,35 @@ command -v jq >/dev/null || { echo "jq is required (brew install jq)" >&2; exit 
 [ -x "$VMPAL_BIN" ] || { echo "VMPal CLI not found at $VMPAL_BIN" >&2; exit 1; }
 
 vmpal() { "$VMPAL_BIN" --cli "$@"; }
+
+# --- resolve the Windows VM: never a Remote computer (kind "computer") -------
+list_json="$(vmpal list --json)" || { echo "vmpal list failed: $list_json" >&2; exit 1; }
+if [ -n "${DOTLORE_WIN_VM:-}" ]; then
+  matches="$(jq -c --arg v "$DOTLORE_WIN_VM" '[.vms[] | select(.id == $v or .name == $v)]' <<<"$list_json")"
+  case "$(jq 'length' <<<"$matches")" in
+  0)
+    echo "DOTLORE_WIN_VM=$DOTLORE_WIN_VM matches no VMPal VM id or name" >&2
+    exit 1
+    ;;
+  1) ;;
+  *)
+    echo "DOTLORE_WIN_VM=$DOTLORE_WIN_VM matches more than one VMPal entry; use the VM's id" >&2
+    exit 1
+    ;;
+  esac
+  if [ "$(jq -r '.[0].kind // ""' <<<"$matches")" = "computer" ]; then
+    echo "DOTLORE_WIN_VM=$DOTLORE_WIN_VM is a Remote computer, not a VM; refusing to run tests there" >&2
+    exit 1
+  fi
+else
+  matches="$(jq -c '[.vms[] | select(.kind != "computer" and ((.system // "") | startswith("Windows")))]' <<<"$list_json")"
+  if [ "$(jq 'length' <<<"$matches")" -ne 1 ]; then
+    echo "expected exactly one Windows VM in VMPal, found $(jq 'length' <<<"$matches"); set DOTLORE_WIN_VM to its id or name" >&2
+    exit 1
+  fi
+fi
+VM_ID="$(jq -r '.[0].id' <<<"$matches")"
+VM_NAME="$(jq -r '.[0].name' <<<"$matches")"
 
 # --- VM preflight: never start or take over the VM -------------------------
 status_rc=0

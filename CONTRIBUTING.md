@@ -117,7 +117,7 @@ The installer is per-user (`installMode: currentUser`): it installs into `%LOCAL
 scripts/windows-tests.sh <aarch64|x86_64> <lib|two_devices|all> [filter]
 ```
 
-It cross-builds the test executables on the Mac (`cargo xwin test --no-run`), copies only those into the VMPal Windows VM's `Downloads` (never the Desktop), runs them there, and exits with the guest run's status. Never build, clone or install a toolchain inside a VM. It refuses a VM that is stopped, unreachable, without agent control or busy (a controller or mask in use), and never starts or takes over one.
+It cross-builds the test executables on the Mac (`cargo xwin test --no-run`), copies only those into the VMPal Windows VM's `Downloads` (never the Desktop), runs them there, and exits with the guest run's status. Never build, clone or install a toolchain inside a VM. It refuses a VM that is stopped, unreachable, without agent control or busy (a controller or mask in use), and never starts or takes over one. With more than one Windows VM in VMPal, set `DOTLORE_WIN_VM` to the id or exact name of the one to use.
 
 ### Linux builds
 
