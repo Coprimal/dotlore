@@ -6084,6 +6084,34 @@ mod case_names {
         );
     }
 
+    /// The same when the name is not Secret here and the peer seals the
+    /// twin that stays in the commit that removes the other one.
+    #[test]
+    fn unrepresentable_edit_beside_a_newly_sealed_twin_is_not_copied() {
+        let mut s = sealed_pair();
+        let spec = format!("refs/heads/main:{NPMRC}");
+        let sealed = s.a.git(SLUG).run(&["show", &spec]).unwrap().stdout;
+        peer_commit(&s.a, &[("sub/Plan.md", Some(b"plan\n".to_vec()))]);
+        push_new(&s.a, &s.b, &s.e);
+        synced(&mut s.b);
+        peer_commit(&s.a, &[("sub/plan.md", Some(b"twin\n".to_vec()))]);
+        push_new(&s.a, &s.b, &s.e);
+        synced(&mut s.b);
+        write(&s.b, "sub/Plan.md", b"edited here\n");
+        synced(&mut s.b);
+        peer_commit(
+            &s.a,
+            &[("sub/plan.md", None), ("sub/Plan.md", Some(sealed))],
+        );
+        push_new(&s.a, &s.b, &s.e);
+        for _ in 0..2 {
+            synced(&mut s.b);
+        }
+        assert_eq!(read(&s.b, "sub/Plan.md"), fake_secret("npmrc-v1"));
+        let names = docs_in_sub(&s.b);
+        assert!(!names.iter().any(|n| n.contains("restored")), "{names:?}");
+    }
+
     /// A peer renames a sealed file by letter case only (and edits it) while
     /// B is locked, both ways round. The file stays, nothing is published
     /// while locked, and unlock lands the new bytes under the new name.

@@ -2736,8 +2736,9 @@ impl Transaction {
 
     /// Write `live`, the live file of `rel` whose name `pre` could not hold,
     /// to a `.restored` file beside it when `pre`'s history has no such
-    /// version. Not where the name in any letter case is Secret or sealed: the
-    /// copy could miss that class, so the trash copy alone keeps the edit.
+    /// version. Not where the name in any letter case is Secret, or sealed in
+    /// `pre` or the target: the copy could miss that class, so the trash copy
+    /// alone keeps the edit.
     fn keep_collided_edit(&self, repo: &Repo, rel: &Path, live: &FileState) -> Result<()> {
         let Some(pre) = self.j.pre.as_deref() else {
             return Ok(());
@@ -2749,18 +2750,18 @@ impl Transaction {
         {
             return Ok(());
         }
-        for (_, twin) in repo.ls_tree(pre)? {
-            if twin.to_string_lossy().to_lowercase() != name {
-                continue;
-            }
-            let secret = self.codec().is_some_and(|c| c.is_secret(&twin));
-            let blob = blob_at(&repo.git, pre, &twin)?;
-            if secret
-                || blob.is_some_and(|b| {
-                    blob_bytes(&repo.git, &b).map_or(true, |b| crypt::is_envelope(&b))
-                })
-            {
-                return Ok(());
+        for rev in [Some(pre), self.j.target.as_deref()].into_iter().flatten() {
+            for (_, twin) in repo.ls_tree(rev)? {
+                if twin.to_string_lossy().to_lowercase() != name {
+                    continue;
+                }
+                let sealed = match blob_at(&repo.git, rev, &twin)? {
+                    Some(b) => blob_bytes(&repo.git, &b).map_or(true, |b| crypt::is_envelope(&b)),
+                    None => false,
+                };
+                if sealed || self.codec().is_some_and(|c| c.is_secret(&twin)) {
+                    return Ok(());
+                }
             }
         }
         if !repo.was_committed(pre, rel, &live.bytes)? {
