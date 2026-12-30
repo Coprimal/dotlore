@@ -272,7 +272,6 @@ what the hook is for.
 | `scripts/bump.sh`          | Writes the version into `Cargo.toml`, `Cargo.lock` and the website badge, and verifies they agree.   |
 | `scripts/release-local.sh` | `pnpm release`: builds, signs, notarizes, checks, tags, publishes the 23 assets, dispatches Pages, updates the Homebrew cask. |
 | `scripts/linux-vm.sh`      | Builds the Linux bundles in the VMPal build VMs and signs them on this Mac; also runs the tests there. |
-| `linux-links.patch`        | The Linux download links for the README and website, applied after the first Linux release, then deleted. |
 | `scripts/latest_json.py`   | Writes (`build`) and asserts (`check`) `latest.json`; tested by `scripts/latest_json.test.sh`.       |
 | `scripts/publish-cask.sh` | Writes the Homebrew cask to `Coprimal/homebrew-tap`; called by `release-local.sh`, safe to rerun. |
 | `.github/release-setup.md` | The local release runbook: one-time Keychain setup on this Mac, and recovery.                        |

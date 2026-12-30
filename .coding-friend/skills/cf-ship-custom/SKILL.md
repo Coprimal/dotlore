@@ -232,20 +232,6 @@ lipo -archs "<mounted>/Dotlore.app/Contents/MacOS/dotlore"       # expect: x86_6
 - The shipped app has **one** binary, `Contents/MacOS/dotlore`.
 - **The Homebrew cask** is at this version: `gh api repos/Coprimal/homebrew-tap/contents/Casks/dotlore.rb --jq .content | base64 -D | grep -qF 'version "<version>"'` succeeds. If it fails and B7 did not already rerun it, run `GH_REPO=Coprimal/dotlore scripts/publish-cask.sh <version>` once and check again. A cask that still fails does not fail B8 (the release is out): report it in B9 as `Homebrew: not updated: <reason>`.
 
-### Step B8.4: Show the Linux download links (first Linux release only)
-
-Skip this when `.coding-friend/skills/cf-ship-custom/linux-links.patch` does not exist. The README and the website leave Linux downloads out until a release has them. Now that B8 passed, and never before (the links would be dead):
-
-```bash
-p=.coding-friend/skills/cf-ship-custom/linux-links.patch
-git apply --3way --index "$p" && git rm -q -f "$p"
-git commit -m "docs: add the Linux download links"
-git push
-curl -fsIL -o /dev/null https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage && echo ok
-```
-
-The push deploys the website, since its version badge names the published release. If the patch no longer applies, make the same edits by hand and delete it.
-
 ### Step B8.5: Sweep this Mac's stale builds
 
 Only after B8 passed. The script refuses unless `v<version>` is published, not a prerelease, and GitHub's latest release. It runs `cargo sweep --time 7` on the SSD target dir (Cargo builds unused for 7 days: old dev, test and release builds), and prints "skipped" when the SSD is not mounted. The bundles in the target dir, the `xwin-cache`, `dist/` and the installed app stay. Report the before → after it printed.
