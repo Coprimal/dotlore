@@ -94,13 +94,15 @@ if [ "$(uname -s)" = "Linux" ]; then
 	# Repacking voids the signature: a signed image is signed again.
 	repair_appimage() {
 		local image="$1" work
+		# Only `signer sign` below needs the key.
+		local no_key=(env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
 		work="$(mktemp -d "$bundle_dir/appimage/repack.XXXXXX")"
-		(cd "$work" && "$image" --appimage-extract >/dev/null)
+		(cd "$work" && "${no_key[@]}" "$image" --appimage-extract >/dev/null)
 		rm -f "$work"/squashfs-root/usr/lib/libwayland-*
 		sed -i '1a unset LD_LIBRARY_PATH PYTHONHOME PYTHONPATH PERLLIB QT_PLUGIN_PATH GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_SYSTEM_PATH_1_0 GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_IM_MODULE_FILE GTK_THEME GDK_BACKEND GDK_PIXBUF_MODULE_FILE GIO_EXTRA_MODULES APPDIR APPIMAGE' \
 			"$work/squashfs-root/usr/bin/xdg-open"
 		chmod -R a+rX "$work/squashfs-root"
-		OUTPUT="$work/out.AppImage" ARCH="$(uname -m)" \
+		OUTPUT="$work/out.AppImage" ARCH="$(uname -m)" "${no_key[@]}" \
 			"${XDG_CACHE_HOME:-$HOME/.cache}/tauri/linuxdeploy-plugin-appimage.AppImage" \
 			--appdir "$work/squashfs-root"
 		mv "$work/out.AppImage" "$image"

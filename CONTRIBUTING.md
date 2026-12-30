@@ -117,7 +117,7 @@ The installer is per-user (`installMode: currentUser`): it installs into `%LOCAL
 scripts/windows-tests.sh <aarch64|x86_64> <lib|two_devices|all> [filter]
 ```
 
-It cross-builds the test executables on the Mac (`cargo xwin test --no-run`), copies only those into the VMPal Windows VM's `Downloads` (never the Desktop), runs them there, and exits with the guest run's status. Never build, clone or install a toolchain inside a VM. It refuses a VM that is stopped, unreachable, without agent control or busy (a controller or mask in use), and never starts or takes over one. With more than one Windows VM in VMPal, set `DOTLORE_WIN_VM` to the id or exact name of the one to use.
+It cross-builds the test executables on the Mac (`cargo xwin test --no-run`), copies only those into the VMPal Windows VM's `Downloads` (never the Desktop), runs them there, and exits with the guest run's status. Never build, clone or install a toolchain inside a VM. It refuses a VM that is stopped, unreachable, without agent control or busy (a controller or mask in use), and never starts or takes over one. With more than one Windows VM in VMPal, set `DOTLORE_WIN_VM` to the id or exact name of the one to use. That VM needs Git for Windows and the Visual C++ runtime (`VCRUNTIME140.dll`) installed: without the runtime Windows shows an error dialog and the run hangs behind it.
 
 ### Linux builds
 
@@ -227,7 +227,7 @@ Modules added for Linux support in `src-tauri/src/`:
 - File watching uses inotify, and the watcher never follows symlinks. A project folder or cloud `dotlore` folder that is itself a symlink is polled every 30 s instead. A very large tree can exceed `fs.inotify.max_user_watches`, and a folder may hold a directory you cannot read (a container's data folder); that project then falls back to polling every 30 s, and watching it is tried again every 10 minutes (for the quota, raise the sysctl).
 - A screen locker that tells neither logind nor a ScreenSaver interface, such as plain `i3lock`, is not detected.
 - A `%` in the install path may keep some desktops from launching the autostart entry, and after moving an AppImage file "Start at login" has to be turned off and on again.
-- Tried on one real desktop: Ubuntu 26.04, GNOME on Wayland, arm64 (AppImage and deb: window, tray, sync, screen lock). x86_64 has only run under Xvfb with private D-Bus buses. A real suspend and installing an update are untested; there is no Linux release yet.
+- Tried on one real desktop: Ubuntu 26.04, GNOME on Wayland, arm64: the window, tray and opening folders from the AppImage and the deb, screen lock from the AppImage, sync from the deb. x86_64 has only run under Xvfb with private D-Bus buses, and its AppImage has not been built since the repacking step was added. A real suspend and installing an update are untested; there is no Linux release yet.
 
 ## Invariants
 
