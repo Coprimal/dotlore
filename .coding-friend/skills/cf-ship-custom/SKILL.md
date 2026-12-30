@@ -156,14 +156,31 @@ Proceed with the standard cf-ship workflow (commit → push), using `bump to <ve
 
 Commit messages are one line only, `<type>(<scope>): <summary>`, no body. No AI/agent co-author trailer of any kind. That is this repo's `CLAUDE.md` rule, verbatim: *"One line, conventional: `<type>(<scope>): <summary>`. No body. Never an AI/Claude (or other agent) co-author trailer."*
 
+### Step B6.5: Build the Linux bundles
+
+Every release ships macOS, Windows **and Linux**. Only after the bump commit is pushed, with a clean tree:
+
+```bash
+bash scripts/linux-vm.sh release
+```
+
+Run it with `run_in_background: true` and wait for its exit notification (a rebuild for both architectures takes long, x86_64 most of all: it runs through Rosetta). It builds `HEAD` in the two Linux build VMs, one after the other, signs the six packages on this Mac and prints `DOTLORE_LINUX_ARTIFACTS=<folder>` as its last line. It takes and releases the Linux VM lock and stops the VMs itself.
+
+- **Exit 75**: another session holds the Linux VMs. Wait about 20 minutes and run it again; never take the lock over.
+- **Any other failure**: nothing is public. Fix the cause and rerun (one architecture alone with `release aarch64` or `release x86_64`). Do not go on without Linux unless the user says so.
+
+The folder belongs to one commit: if a fix is committed after this step, run it again, or Step B7 refuses the folder.
+
 ### Step B7: Release from this Mac
 
 Only after the bump commit is pushed. **The release runs locally on this Mac with `scripts/release-local.sh`**; only the website deploy (`pages.yml`) runs on GitHub, and the script dispatches it. The script creates and pushes the tag itself — **never tag by hand.**
 
 ```bash
 git remote get-url origin          # confirm it is the canonical repo, not a fork
-pnpm release --expect-version <version>
+DOTLORE_LINUX_ARTIFACTS=<folder from Step B6.5> pnpm release --expect-version <version>
 ```
+
+**Keep `DOTLORE_LINUX_ARTIFACTS` on every rerun of this command, `--publish-only` included**: without it the release is published with no Linux files.
 
 **Run the release with the Bash tool's `run_in_background: true`** and wait for its exit notification. The macOS part takes ~25-35 minutes, almost all of it the universal Rust build and Apple's notarization round-trip, and the two Windows cross-builds come on top, which is beyond the 10-minute foreground cap. Never poll it, never start a second run while one is going. `codesign` or `security` can raise a one-time Keychain "Always Allow" prompt on this Mac; a run blocked on it never exits, so if nothing has arrived well past the usual run time, check for that prompt before assuming a hang.
 
@@ -172,7 +189,7 @@ What it does, in order — and it tags only after the build and every check pass
 1. Preflight: `gh auth`, the `origin` repo, `src-tauri/Cargo.toml` version == `<version>`, a non-empty `## v<version>` section in `CHANGELOG.md`; on `main`, clean tree, `HEAD` == `origin/main`, the tag absent locally and on origin; both Apple and both Windows Rust targets (`aarch64-pc-windows-msvc`, `x86_64-pc-windows-msvc`), `cargo xwin` and `makensis`, the Developer ID identity, the App Store Connect key and the Keychain items; push rights on the Homebrew tap `Coprimal/homebrew-tap` and `scripts/publish-cask.sh` executable.
 2. `scripts/build.sh` with Developer ID signing, notarization and updater signing, then `DOTLORE_TARGET=x86_64-pc-windows-msvc` and `DOTLORE_TARGET=aarch64-pc-windows-msvc` `scripts/build.sh` for the two NSIS setup.exe files (updater-signed, not Authenticode-signed). Then it checks the built app: version, universal `lipo -archs`, signing authority, stapled ticket, Gatekeeper `Notarized Developer ID`, the tarball and its `.sig`, exactly one versioned `.dmg`, exactly one `Dotlore_<version>_x64-setup.exe` and one `Dotlore_<version>_arm64-setup.exe`, each with a non-empty `.sig`, and a `latest.json` generated and validated by `scripts/latest_json.py` (`build`, then `check`). makensis always prints `warning 5202: -OUTPUTCHARSET is disabled for non Win32 platforms.` on a Mac: that line is expected and is not a failure.
 3. Re-checks that `HEAD`, the tree and `origin/main` did not move, then creates the tag `v<version>` on the release SHA and pushes it.
-4. Creates a **draft** release with the `CHANGELOG.md` section as notes, uploads the eleven assets (plus six per Linux architecture when `DOTLORE_LINUX_ARTIFACTS` is set), publishes it, and checks it is GitHub's latest stable release.
+4. Creates a **draft** release with the `CHANGELOG.md` section as notes, uploads the 23 assets (eleven, plus six per Linux architecture), publishes it, and checks it is GitHub's latest stable release.
 5. Dispatches the website deploy: `gh workflow run pages.yml --ref main`. A failed dispatch only warns and prints that command; run it yourself then.
 6. `scripts/publish-cask.sh <version>` writes `Casks/dotlore.rb` to the tap `Coprimal/homebrew-tap` (`brew install --cask coprimal/tap/dotlore`) through the GitHub API, with the sha256 GitHub reports for the release DMG; it does nothing when the tap already has it. Nothing changes in this repo.
 
@@ -199,7 +216,7 @@ tag_sha="$(git ls-remote --tags origin "refs/tags/v<version>" | awk '{print $1}'
 
 gh release view v<version> --json isDraft,isPrerelease,assets
 
-# latest.json must carry a non-empty signature under ALL FIVE platform keys. An empty
+# latest.json must carry a non-empty signature under ALL ELEVEN platform keys. An empty
 # one is the silent failure mode of updater signing: the release looks complete
 # and every client refuses the update.
 gh release download v<version> -p latest.json -O - | python3 -m json.tool
@@ -210,10 +227,24 @@ xcrun stapler validate "<mounted>/Dotlore.app"                   # expect: The v
 lipo -archs "<mounted>/Dotlore.app/Contents/MacOS/dotlore"       # expect: x86_64 arm64
 ```
 
-- **`isDraft: false`** and **`isPrerelease: false`**, and **eleven assets**: `Dotlore_<version>_universal.dmg`, `Dotlore-universal.dmg`, `Dotlore.app.tar.gz`, `Dotlore.app.tar.gz.sig`, `Dotlore_<version>_x64-setup.exe`, `Dotlore_<version>_x64-setup.exe.sig`, `Dotlore-windows-x64-setup.exe`, `Dotlore_<version>_arm64-setup.exe`, `Dotlore_<version>_arm64-setup.exe.sig`, `Dotlore-windows-arm64-setup.exe` and `latest.json` (with `DOTLORE_LINUX_ARTIFACTS`, also `Dotlore-linux-<arch>.AppImage`, `.deb`, `.rpm` and the `.sig` of each per architecture). `isDraft` must be `false` because `/releases/latest` does not serve drafts, which would strand the stable channel on the previous version. `isPrerelease` must be `false` because that is the whole channel mechanism here: the app reads `/releases/latest/download/latest.json`, and GitHub's "latest" excludes prereleases — a stable release published as a prerelease would never reach a single client.
-- **`latest.json` carries a non-empty `signature` under all five platform keys: `darwin-aarch64`, `darwin-x86_64`, `darwin-universal`, `windows-x86_64` and `windows-aarch64`.** The updater looks up `{target}-{arch}`, so a missing or empty signature for any one is the silent failure above. The two `windows-*` URLs point at the versioned `Dotlore_<version>_x64-setup.exe` and `Dotlore_<version>_arm64-setup.exe`. A release with Linux files also has `linux-<arch>`, `linux-<arch>-deb` and `linux-<arch>-rpm` for each architecture shipped (`x86_64`, `aarch64`).
+- **`isDraft: false`** and **`isPrerelease: false`**, and **23 assets**: `Dotlore_<version>_universal.dmg`, `Dotlore-universal.dmg`, `Dotlore.app.tar.gz`, `Dotlore.app.tar.gz.sig`, `Dotlore_<version>_x64-setup.exe`, `Dotlore_<version>_x64-setup.exe.sig`, `Dotlore-windows-x64-setup.exe`, `Dotlore_<version>_arm64-setup.exe`, `Dotlore_<version>_arm64-setup.exe.sig`, `Dotlore-windows-arm64-setup.exe`, `latest.json`, and `Dotlore-linux-<arch>.AppImage`, `.deb`, `.rpm` with the `.sig` of each for `x86_64` and `aarch64`. `isDraft` must be `false` because `/releases/latest` does not serve drafts, which would strand the stable channel on the previous version. `isPrerelease` must be `false` because that is the whole channel mechanism here: the app reads `/releases/latest/download/latest.json`, and GitHub's "latest" excludes prereleases — a stable release published as a prerelease would never reach a single client.
+- **`latest.json` carries a non-empty `signature` under all eleven platform keys: `darwin-aarch64`, `darwin-x86_64`, `darwin-universal`, `windows-x86_64`, `windows-aarch64`, and `linux-<arch>`, `linux-<arch>-deb`, `linux-<arch>-rpm` for `x86_64` and `aarch64`.** The updater looks up `{target}-{arch}`, so a missing or empty signature for any one is the silent failure above. The two `windows-*` URLs point at the versioned `Dotlore_<version>_x64-setup.exe` and `Dotlore_<version>_arm64-setup.exe`. `linux-<arch>` is the AppImage, the other two the `.deb` and `.rpm`.
 - The shipped app has **one** binary, `Contents/MacOS/dotlore`.
 - **The Homebrew cask** is at this version: `gh api repos/Coprimal/homebrew-tap/contents/Casks/dotlore.rb --jq .content | base64 -D | grep -qF 'version "<version>"'` succeeds. If it fails and B7 did not already rerun it, run `GH_REPO=Coprimal/dotlore scripts/publish-cask.sh <version>` once and check again. A cask that still fails does not fail B8 (the release is out): report it in B9 as `Homebrew: not updated: <reason>`.
+
+### Step B8.4: Show the Linux download links (first Linux release only)
+
+Skip this when `.coding-friend/skills/cf-ship-custom/linux-links.patch` does not exist. The README and the website leave Linux downloads out until a release has them. Now that B8 passed, and never before (the links would be dead):
+
+```bash
+p=.coding-friend/skills/cf-ship-custom/linux-links.patch
+git apply --3way --index "$p" && git rm -q -f "$p"
+git commit -m "docs: add the Linux download links"
+git push
+curl -fsIL -o /dev/null https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage && echo ok
+```
+
+The push deploys the website, since its version badge names the published release. If the patch no longer applies, make the same edits by hand and delete it.
 
 ### Step B8.5: Sweep this Mac's stale builds
 
@@ -229,6 +260,7 @@ pnpm release --expect-version <version> --clean-local
 Released:
   Dotlore v<version> → built, signed and notarized on this Mac → tag v<version> pushed by scripts/release-local.sh → release <url>
 
+  Platforms: macOS universal, Windows x64 + ARM64, Linux x86_64 + aarch64 (AppImage, deb, rpm)
   Channel: stable — every install is offered this version
   Homebrew: brew install --cask coprimal/tap/dotlore (Coprimal/homebrew-tap, v<version>)   (or: not updated: <reason>)
   This Mac: Cargo target dir <before> → <after> (cargo sweep --time 7)   (or: SSD not mounted, skipped)

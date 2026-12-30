@@ -195,40 +195,39 @@ pnpm release --expect-version X.Y.Z --dry-run
 
 ## Linux files in a release
 
-The Mac cannot build Linux bundles, so they are built separately and handed to
-the script. This hook has not yet been exercised in a real release.
+The Mac cannot build Linux bundles, so `scripts/linux-vm.sh` builds them in the
+two VMPal Linux build VMs (Ubuntu 22.04, arm64 and amd64) and signs them on this
+Mac. The updater key never enters a VM: the build there makes no updater
+artifacts, and `tauri signer sign` runs here with the key and the keychain
+password that `release-local.sh` uses.
 
-1. After the version bump is pushed, on a Linux machine at that release commit,
-   export the updater key and build (prerequisites: CONTRIBUTING "Linux
-   builds"):
+1. After the version bump is committed (the tree must be clean):
 
    ```bash
-   export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/dotlore.key)"
-   export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="…"
-   pnpm install
-   pnpm build
+   bash scripts/linux-vm.sh release            # both architectures
+   bash scripts/linux-vm.sh release x86_64     # one, for example to redo it
    ```
 
-   The key has to be on that machine: handle it with the same care as on the
-   Mac (see [Updater signing](#updater-signing-minisign)).
-2. Copy the AppImage, the `.deb`, the `.rpm` and the `.sig` of each from
-   `<target>/release/bundle/` into one folder on the Mac, keeping the bundler's
-   file names. Repeat on a second machine for the other architecture if wanted:
-   each architecture needs all six files, and the folder may hold no other
-   `.AppImage`, `.deb` or `.rpm`.
-3. Release with the folder's absolute path:
+   It takes `~/.vmpal-locks/linux.lock` (exit 75: another session uses a Linux
+   VM, try again later), starts each VM in turn, copies the tracked files in,
+   builds, copies the AppImage, the `.deb` and the `.rpm` back to
+   `/Volumes/Thi2TB/vmpal-build/Dotlore/v<version>/`, signs them and stops the
+   VM. The first run in a VM also installs Rust and the Tauri CLI there; the
+   amd64 VM runs through Rosetta and is several times slower than the arm64 one.
+2. Release with the folder it prints:
 
    ```bash
-   DOTLORE_LINUX_ARTIFACTS=/abs/dir pnpm release --expect-version X.Y.Z
+   DOTLORE_LINUX_ARTIFACTS=/Volumes/Thi2TB/vmpal-build/Dotlore/vX.Y.Z pnpm release --expect-version X.Y.Z
    ```
 
    Set it again for `--publish-only`, or the release is published without the
    Linux files. `--dry-run` and `--build-only` check the folder too. `/cf-ship`
-   does not set it for you.
+   does both steps.
 
-The script checks the file names and version, and that each `.sig` was made with
-the key in `tauri.conf.json` for that package. It cannot check which commit
-they were built from.
+The script checks the file names and version, that the folder's `commit` file
+names `HEAD`, and that each `.sig` was made with the key in `tauri.conf.json`
+for that package. Each architecture needs all six files, and the folder may hold
+no other `.AppImage`, `.deb` or `.rpm`.
 
 Each architecture adds six assets (`<arch>` is `x86_64` or `aarch64`):
 `Dotlore-linux-<arch>.AppImage`, `Dotlore-linux-<arch>.deb`,

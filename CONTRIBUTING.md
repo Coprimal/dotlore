@@ -121,6 +121,8 @@ It cross-builds the test executables on the Mac (`cargo xwin test --no-run`), co
 
 ### Linux builds
 
+The maintainer builds and tests Linux from the Mac, in two VMPal build VMs: `bash scripts/linux-vm.sh test <aarch64|x86_64> [cargo test args]` runs the working tree's tests, and `bash scripts/linux-vm.sh release` makes the signed packages of a release (see [release-setup.md](.github/release-setup.md#linux-files-in-a-release)). On a Linux machine:
+
 Linux bundles are built on Linux, for that machine's own architecture; there is no cross build, and `DOTLORE_TARGET` is refused. Install the packages listed under [Development](README.md#-development) in the README, then:
 
 ```sh
@@ -227,7 +229,7 @@ Modules added for Linux support in `src-tauri/src/`:
 - File watching uses inotify, and the watcher never follows symlinks. A project folder or cloud `dotlore` folder that is itself a symlink is polled every 30 s instead. A very large tree can exceed `fs.inotify.max_user_watches`, and a folder may hold a directory you cannot read (a container's data folder); that project then falls back to polling every 30 s, and watching it is tried again every 10 minutes (for the quota, raise the sysctl).
 - A screen locker that tells neither logind nor a ScreenSaver interface, such as plain `i3lock`, is not detected.
 - A `%` in the install path may keep some desktops from launching the autostart entry, and after moving an AppImage file "Start at login" has to be turned off and on again.
-- Tried on one real desktop: Ubuntu 26.04, GNOME on Wayland, arm64: the window, tray and opening folders from the AppImage and the deb, screen lock from the AppImage, sync from the deb. x86_64 has only run under Xvfb with private D-Bus buses, and its AppImage has not been built since the repacking step was added. A real suspend and installing an update are untested; there is no Linux release yet.
+- Tried on one real desktop: Ubuntu 26.04, GNOME on Wayland, arm64: the window, tray and opening folders from the AppImage and the deb, screen lock from the AppImage, sync from the deb. On x86_64 the Rust tests pass (Ubuntu 22.04 through Rosetta), but no x86_64 package has run on a real desktop. A real suspend is untested.
 
 ## Invariants
 

@@ -15,18 +15,20 @@ contract the model follows.
 
 `/cf-ship` reads the commits since the last published tag, picks a version,
 writes the changelog, bumps two version files plus the website badge, commits
-and pushes, then runs `pnpm release --expect-version <version>` on this Mac and
+and pushes, builds the Linux bundles in the Linux build VMs
+(`scripts/linux-vm.sh release`), then runs `pnpm release --expect-version <version>` on this Mac and
 verifies the published artifacts. `scripts/release-local.sh` builds, signs and
 notarizes the macOS app, cross-builds the two Windows NSIS installers
 (`DOTLORE_TARGET=… scripts/build.sh`, updater-signed, not Authenticode-signed),
-checks every artifact, and only then pushes the tag and publishes eleven
-assets (six more per Linux architecture when `DOTLORE_LINUX_ARTIFACTS` is set): a universal `.dmg`, a version-less `Dotlore-universal.dmg` alias, the
+checks every artifact, and only then pushes the tag and publishes 23
+assets (six per Linux architecture: AppImage, deb and rpm, each with its `.sig`): a universal `.dmg`, a version-less `Dotlore-universal.dmg` alias, the
 updater's `Dotlore.app.tar.gz` and its `.sig`, `Dotlore_<version>_x64-setup.exe`
 and `Dotlore_<version>_arm64-setup.exe` with their `.sig` files, the
 version-less aliases `Dotlore-windows-x64-setup.exe` and
 `Dotlore-windows-arm64-setup.exe`, and the `latest.json` the in-app updater
-reads (five platform keys: `darwin-aarch64`, `darwin-x86_64`,
-`darwin-universal`, `windows-x86_64`, `windows-aarch64`, written and checked by
+reads (eleven platform keys: `darwin-aarch64`, `darwin-x86_64`,
+`darwin-universal`, `windows-x86_64`, `windows-aarch64`, and `linux-<arch>`,
+`linux-<arch>-deb`, `linux-<arch>-rpm` for both architectures, written and checked by
 `scripts/latest_json.py`). Last, `scripts/publish-cask.sh` writes the Homebrew cask
 `Casks/dotlore.rb` to the tap `Coprimal/homebrew-tap` (`brew install --cask coprimal/tap/dotlore`). After the checks, `pnpm release --expect-version <version> --clean-local` (only once the release is published and latest) sweeps this Mac's Cargo builds unused for 7 days. The macOS part takes **25-35 minutes**, almost all of it the universal Rust
 build and Apple's notarization round-trip, and the two Windows cross-builds come
@@ -142,9 +144,8 @@ contain anything.
 **3. A clean exit is not a verified release.**
 The script runs for a long time and checks the build before it tags, but Step B8
 is what turns "exited 0" into "verified": the tag points at the release commit,
-`isDraft` and `isPrerelease` both `false`, eleven assets (plus any Linux ones), a non-empty signature
-under all five `latest.json` keys (`darwin-aarch64`, `darwin-x86_64`,
-`darwin-universal`, `windows-x86_64`, `windows-aarch64`), and — on the mounted `.dmg` —
+`isDraft` and `isPrerelease` both `false`, 23 assets, a non-empty signature
+under all eleven `latest.json` keys, and — on the mounted `.dmg` —
 `spctl`, `xcrun stapler validate` and `lipo -archs` all clean.
 
 ## When it goes wrong
@@ -192,9 +193,6 @@ script needs on this Mac are documented in `.github/release-setup.md`.
   `scripts/release-local.sh` dispatches `pages.yml` after publishing — never
   before the app. If the dispatch fails the script warns and prints
   `gh workflow run pages.yml --ref main`; run it by hand.
-- **Build the Linux bundles.** They are optional per release: built on Linux and
-  handed over through `DOTLORE_LINUX_ARTIFACTS`, which `/cf-ship` does not set
-  (see `.github/release-setup.md`).
 - **Authenticode-sign the Windows installers.** SmartScreen asks on first run
   ("More info" → "Run anyway").
 - **Handle entitlements or a provisioning profile.** Dotlore declares none, so
@@ -272,7 +270,9 @@ what the hook is for.
 | `SKILL.md`                 | The contract the model follows. Loaded by `load-custom-guide.sh`.                                    |
 | `scripts/bump-info.sh`     | Reads commits and tags, names the state, computes the next version. Writes nothing.                  |
 | `scripts/bump.sh`          | Writes the version into `Cargo.toml`, `Cargo.lock` and the website badge, and verifies they agree.   |
-| `scripts/release-local.sh` | `pnpm release`: builds, signs, notarizes, checks, tags, publishes the eleven assets (plus any Linux ones), dispatches Pages, updates the Homebrew cask. |
+| `scripts/release-local.sh` | `pnpm release`: builds, signs, notarizes, checks, tags, publishes the 23 assets, dispatches Pages, updates the Homebrew cask. |
+| `scripts/linux-vm.sh`      | Builds the Linux bundles in the VMPal build VMs and signs them on this Mac; also runs the tests there. |
+| `linux-links.patch`        | The Linux download links for the README and website, applied after the first Linux release, then deleted. |
 | `scripts/latest_json.py`   | Writes (`build`) and asserts (`check`) `latest.json`; tested by `scripts/latest_json.test.sh`.       |
 | `scripts/publish-cask.sh` | Writes the Homebrew cask to `Coprimal/homebrew-tap`; called by `release-local.sh`, safe to rerun. |
 | `.github/release-setup.md` | The local release runbook: one-time Keychain setup on this Mac, and recovery.                        |

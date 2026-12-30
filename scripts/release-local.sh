@@ -8,10 +8,10 @@
 # Nothing is tagged or published unless the build and every check pass.
 # After the release, --clean-local sweeps this Mac's stale Cargo builds.
 #
-# Linux bundles cannot be built on a Mac. To ship them, build on each Linux
-# machine with `pnpm build` (same commit, updater key exported), copy the
-# AppImage, the .deb, the .rpm and the .sig of each into one folder here, and set
-# DOTLORE_LINUX_ARTIFACTS to it. Unset, the release has no Linux files.
+# Linux bundles cannot be built on a Mac. To ship them, run
+# `scripts/linux-vm.sh release` first (it builds this commit in the Linux build
+# VMs and signs here), and set DOTLORE_LINUX_ARTIFACTS to the folder it prints.
+# Unset, the release has no Linux files.
 #
 # Secrets come from the login keychain and ~/.tauri, travel only as an env
 # prefix on the scripts/build.sh call, and are never printed.
@@ -176,10 +176,14 @@ if [ -n "${DOTLORE_LINUX_ARTIFACTS:-}" ]; then
 	linux_dir="$DOTLORE_LINUX_ARTIFACTS"
 	case "$linux_dir" in /*) ;; *) fail "DOTLORE_LINUX_ARTIFACTS must be an absolute path" ;; esac
 	[ -d "$linux_dir" ] || fail "DOTLORE_LINUX_ARTIFACTS is not a directory: $linux_dir"
+	# scripts/linux-vm.sh records the commit it built: bundles of an older one
+	# with the same version must not ship.
+	if [ -f "$linux_dir/commit" ] && [ "$(<"$linux_dir/commit")" != "$(git rev-parse HEAD)" ]; then
+		fail "the bundles in $linux_dir are not from HEAD. Run: scripts/linux-vm.sh release"
+	fi
 	known=" "
 	for arch in x86_64 aarch64; do
 		# The bundler's own names; the arch spelling differs per package format.
-		# x86_64 names are from a real build; no aarch64 build has been made.
 		case "$arch" in
 			x86_64) appimage="Dotlore_${ver}_amd64.AppImage" deb="Dotlore_${ver}_amd64.deb" ;;
 			aarch64) appimage="Dotlore_${ver}_aarch64.AppImage" deb="Dotlore_${ver}_arm64.deb" ;;
