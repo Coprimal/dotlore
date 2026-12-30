@@ -209,6 +209,17 @@ fi
 for arch in "${arches[@]}"; do
 	prepare_vm "$arch"
 	echo "==> building the $arch bundles"
+	# Rosetta runs no file with the AppImage mark (bytes 8-10 of the ELF header).
+	# The bundler clears it in linuxdeploy, but not in this plugin of it, which
+	# it downloads only when it is missing.
+	[ "$arch" != x86_64 ] || as_builder 'mkdir -p /build/Dotlore/cache/tauri && cd /build/Dotlore/cache/tauri
+		plugin=linuxdeploy-plugin-appimage.AppImage
+		if [ ! -s "$plugin" ]; then
+			curl --proto "=https" -fsSLo "$plugin.part" https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
+			mv "$plugin.part" "$plugin"
+		fi
+		chmod +x "$plugin"
+		printf "\0\0\0" | dd of="$plugin" bs=1 seek=8 conv=notrunc status=none'
 	as_builder 'cd /build/Dotlore/src
 		bash scripts/build.sh --config "{\"build\":{\"beforeBuildCommand\":\"\"},\"bundle\":{\"createUpdaterArtifacts\":false}}"'
 	names="$(as_builder 'cd /build/Dotlore/target/release/bundle && ls appimage/*.AppImage deb/*.deb rpm/*.rpm' | tr -d '\r')"

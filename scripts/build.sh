@@ -97,7 +97,13 @@ if [ "$(uname -s)" = "Linux" ]; then
 		# Only `signer sign` below needs the key.
 		local no_key=(env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
 		work="$(mktemp -d "$bundle_dir/appimage/repack.XXXXXX")"
-		(cd "$work" && "${no_key[@]}" "$image" --appimage-extract >/dev/null)
+		# A copy without the AppImage mark (bytes 8-10 of the ELF header) unpacks
+		# itself just the same, also where the kernel hands x86_64 programs to an
+		# emulator that knows them by their header.
+		cp "$image" "$work/in.AppImage"
+		printf '\0\0\0' | dd of="$work/in.AppImage" bs=1 seek=8 conv=notrunc status=none
+		(cd "$work" && "${no_key[@]}" ./in.AppImage --appimage-extract >/dev/null)
+		rm "$work/in.AppImage"
 		rm -f "$work"/squashfs-root/usr/lib/libwayland-*
 		sed -i '1a unset LD_LIBRARY_PATH PYTHONHOME PYTHONPATH PERLLIB QT_PLUGIN_PATH GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_SYSTEM_PATH_1_0 GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_IM_MODULE_FILE GTK_THEME GDK_BACKEND GDK_PIXBUF_MODULE_FILE GIO_EXTRA_MODULES APPDIR APPIMAGE' \
 			"$work/squashfs-root/usr/bin/xdg-open"
