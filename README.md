@@ -6,6 +6,9 @@
     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg">Download for macOS</a> ·
     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-x64-setup.exe">Windows x64</a> ·
     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-arm64-setup.exe">Windows ARM64</a> ·
+    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage">Linux AppImage</a> ·
+    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.deb">Linux .deb</a> ·
+    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.rpm">Linux .rpm</a> ·
     <a href="https://dotlore.coprimal.dev">Website</a> ·
     <a href="https://www.youtube.com/watch?v=WACPvu10plc">Intro video</a> ·
     <a href="https://github.com/Coprimal/dotlore">GitHub</a> ·
@@ -15,7 +18,7 @@
 </div>
 
 > [!NOTE]
-> Runs on **macOS** (universal: Apple silicon and Intel), **Windows 11** (x64 and ARM64) and **Linux** (x86_64; aarch64 is untested). See [macOS, Windows and Linux](#-macos-windows-and-linux) for what differs.
+> Runs on **macOS** (universal: Apple silicon and Intel), **Windows 11** (x64 and ARM64) and **Linux** (x86_64 and aarch64). See [macOS, Windows and Linux](#-macos-windows-and-linux) for what differs.
 
 <img src="assets/screenshot.png" width="100%" alt="Screenshot" />
 
@@ -35,7 +38,7 @@ brew install --cask coprimal/tap/dotlore
 - It installs for your user only, in `%LOCALAPPDATA%\Dotlore`, with no admin rights. A silent install (`/S`) also creates a desktop shortcut, which the uninstaller removes.
 - The uninstaller's "Delete the application data" option also removes Dotlore's state in `%LOCALAPPDATA%\dev.dinhanhthi.dotlore`.
 
-**Linux:** for desktops with GTK 3 and WebKitGTK 4.1 (Ubuntu 22.04+, Debian 12+, Fedora 39+). Pick one package of the release; the links work from the first release that includes Linux bundles.
+**Linux:** for desktops with GTK 3 and WebKitGTK 4.1 (Ubuntu 22.04+, Debian 12+, Fedora 39+). Pick one package of the release.
 
 - [AppImage](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage): install `git` yourself, then `chmod +x Dotlore-linux-x86_64.AppImage` and run it.
 - [deb](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.deb): `sudo apt install ./Dotlore-linux-x86_64.deb` (installs `git` too).
@@ -43,7 +46,7 @@ brew install --cask coprimal/tap/dotlore
 
 Good to know:
 
-- These are x86_64 packages. The aarch64 ones are named `Dotlore-linux-aarch64.*`, in releases that include them; aarch64 is untested.
+- These are x86_64 packages. The aarch64 ones are named `Dotlore-linux-aarch64.*`.
 - The packages are not code-signed.
 - Updates: the AppImage is updated in place from the in-app prompt. A deb or rpm install downloads the new package from the same prompt and installs it after asking for an administrator password (`pkexec`, or `sudo`). Any other copy, such as an unpacked AppImage, never updates itself, and "Check for Updates…" says so.
 - Tray: stock GNOME shows no tray item without the AppIndicator extension. Dotlore keeps syncing in the background, announces an update in a dialog, and launching it again brings its window back.
@@ -57,13 +60,13 @@ Syncing works the same on all three, and a Mac, a Windows PC and a Linux compute
 
 | | macOS | Windows | Linux |
 | --- | --- | --- | --- |
-| Builds | Universal (Apple silicon + Intel), signed and notarized | Windows 11 x64 and ARM64, not code-signed (SmartScreen: "More info" → "Run anyway") | x86_64 and aarch64 (untested) AppImage, deb and rpm, not code-signed |
+| Builds | Universal (Apple silicon + Intel), signed and notarized | Windows 11 x64 and ARM64, not code-signed (SmartScreen: "More info" → "Run anyway") | x86_64 and aarch64 AppImage, deb and rpm, not code-signed |
 | `git` | The system `git` (Xcode Command Line Tools or Homebrew) | [Git for Windows](https://git-scm.com/download/win), required | The distro's `git` package (deb and rpm depend on it; AppImage users install it) |
 | State folder | `~/Library/Application Support/dotlore/` | `%LOCALAPPDATA%\dev.dinhanhthi.dotlore` | `$XDG_DATA_HOME/dotlore`, by default `~/.local/share/dotlore/` |
 | Start at login | Per-user LaunchAgent | Per-user `Run` registry key | XDG autostart entry in `~/.config/autostart` (with an AppImage, turn it off and on again after moving the file) |
 | iCloud upload status ("Synced to cloud") and iCloud placeholder download | Yes | No (macOS only) | No, and iCloud Drive is not offered |
 | About panel | Native macOS panel | A plain message box (the native panel is macOS only) | A plain message box |
-| Executable bit | Kept and synced | Cannot be set on Windows; kept unchanged for your Macs | Kept and synced |
+| Executable bit | Kept and synced | Cannot be set on Windows; kept unchanged for your other computers | Kept and synced |
 | Names Windows cannot hold (`CON.md`, a `:` in a name, a trailing dot or space) | Synced as usual | Reported in the Notices panel and never written; never deleted from your other computers | Synced as usual |
 | Names that differ only in letter case (`Notes.md` beside `notes.md`) | Reported in the Notices panel and never written; never deleted from your other computers. One that was there before its twin stays, but its edits wait until one of the two is renamed or deleted on the other computer | Same as on a Mac | Synced as usual |
 
@@ -72,7 +75,7 @@ Syncing works the same on all three, and a Mac, a Windows PC and a Linux compute
 - **Files stay put** — never moved, never symlinked, never added to git history.
 - **Project folders** — each project is a folder with an include-list of entries to sync.
 - **Cloud folder, not a cloud API** — sync through any folder your cloud app keeps in sync: iCloud Drive, Google Drive, Dropbox, OneDrive, Box, MEGA, …
-- **Immutable bundles** — each Mac publishes its own git bundle; nothing in the cloud is rewritten.
+- **Immutable bundles** — each computer publishes its own git bundle; nothing in the cloud is rewritten.
 - **Conflicts without markers** — the newer commit wins; the other version is kept as a sibling file.
 - **Desktop + menu bar** — a three-column window and a compact status item.
 - **Sensitive page** — a sidebar page with all sensitive files of every project in one tree, [encrypted in the cloud](#-encrypting-sensitive-files) by default.
@@ -86,7 +89,7 @@ Each project gets a private staging git repo under `~/Library/Application Suppor
 <cloud>/dotlore/<slug>/devices/<device-id>/000001.bundle
 ```
 
-Other Macs fetch and merge those bundles with the system `git`. On overlapping edits the newer commit wins, and the other version is kept as `<stem>.conflict-<device>-<blob>.<ext>`, so nothing is lost.
+Other computers fetch and merge those bundles with the system `git`. On overlapping edits the newer commit wins, and the other version is kept as `<stem>.conflict-<device>-<blob>.<ext>`, so nothing is lost.
 
 ### 📏 Sync rules
 
@@ -103,17 +106,17 @@ Other Macs fetch and merge those bundles with the system `git`. On overlapping e
 Files that match your sensitive patterns can be encrypted in the cloud folder with one password:
 
 ```
-This Mac                cloud folder                             Other Mac
+This computer           cloud folder                             Other computer
 plain file ──encrypt──► encrypted copy ──unlock with password──► plain file
 ```
 
-1. **On by default, one password.** Dotlore asks once per cloud folder — during the first-run setup, or right after updating if you already sync sensitive files — and "Encrypt sensitive files" is the recommended answer. The other answer ("Keep unencrypted" in that prompt, "Don't encrypt" in Settings → Encryption) keeps the cloud copy readable, as before. Change it any time there; changing it rebuilds the cloud copy of every project. Files on your Macs are not touched.
-2. **Locked before it leaves your Mac.** A file that matches your sensitive patterns is encrypted before it goes into the cloud folder. Any of your Macs can encrypt without the password; only the password can decrypt.
+1. **On by default, one password.** Dotlore asks once per cloud folder — during the first-run setup, or right after updating if you already sync sensitive files — and "Encrypt sensitive files" is the recommended answer. The other answer ("Keep unencrypted" in that prompt, "Don't encrypt" in Settings → Encryption) keeps the cloud copy readable, as before. Change it any time there; changing it rebuilds the cloud copy of every project. Files on your computers are not touched.
+2. **Locked before it leaves your computer.** A file that matches your sensitive patterns is encrypted before it goes into the cloud folder. Any of your computers can encrypt without the password; only the password can decrypt.
 3. **Your files on disk stay readable.** Only the cloud copy is encrypted, so AI tools and editors read the files as before.
-4. **Unlock to receive.** To bring a sensitive change from another Mac into your files, or to view one in Dotlore, unlock Dotlore with the password. While it is locked, only those files wait ("Waiting for unlock"); everything else keeps syncing. You choose when it locks again in Settings → Encryption: "Until app quits", "On screen lock or sleep" or "After N minutes idle" ("Lock now" locks at once).
+4. **Unlock to receive.** To bring a sensitive change from another computer into your files, or to view one in Dotlore, unlock Dotlore with the password. While it is locked, only those files wait ("Waiting for unlock"); everything else keeps syncing. You choose when it locks again in Settings → Encryption: "Until app quits", "On screen lock or sleep" or "After N minutes idle" ("Lock now" locks at once).
 
 > [!IMPORTANT]
-> **5. Forget the password = wipe and sync again.** There is no password recovery, and Dotlore cannot decrypt the cloud copy without the password. The only fix is to wipe the cloud copy and sync again from your Macs with a new password. Files on your Macs are not touched by a wipe; any copy that differs between Macs comes back as a conflict file.
+> **5. Forget the password = wipe and sync again.** There is no password recovery, and Dotlore cannot decrypt the cloud copy without the password. The only fix is to wipe the cloud copy and sync again from your computers with a new password. Files on your computers are not touched by a wipe; any copy that differs between computers comes back as a conflict file.
 
 ### ⚠️ Limits
 
@@ -124,8 +127,8 @@ plain file ──encrypt──► encrypted copy ──unlock with password─�
 - After "Change password…", the old password keeps working on the cloud copy until the next wipe.
 - No password recovery (see above).
 - The password-locked key is stored in your cloud folder, so a weak password can be guessed offline: use a long, unique password.
-- Encryption covers the cloud copy only: everything Dotlore keeps on your Macs (your files, older local history, and trash copies except those deleted while Dotlore was locked) is readable by anyone who can use that Mac.
-- Anyone who can write to your cloud folder could try to change the key or turn encryption off. Your other Macs do not follow such a change on their own. Each one pauses sync until you approve the change there: enter the new password for a new key, or confirm that encryption is off. This also happens after you wipe with encryption on, since every encrypted wipe makes a new key. A Mac that joins the cloud folder for the first time trusts the key it finds.
+- Encryption covers the cloud copy only: everything Dotlore keeps on your computers (your files, older local history, and trash copies except those deleted while Dotlore was locked) is readable by anyone who can use that computer.
+- Anyone who can write to your cloud folder could try to change the key or turn encryption off. Your other computers do not follow such a change on their own. Each one pauses sync until you approve the change there: enter the new password for a new key, or confirm that encryption is off. This also happens after you wipe with encryption on, since every encrypted wipe makes a new key. A computer that joins the cloud folder for the first time trusts the key it finds.
 - Encryption does not detect older data being put back by someone who can write to the cloud folder.
 
 ## 🚀 Development
