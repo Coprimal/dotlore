@@ -6,9 +6,6 @@
     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg">Download for macOS</a> ·
     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-x64-setup.exe">Windows x64</a> ·
     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-arm64-setup.exe">Windows ARM64</a> ·
-    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage">Linux AppImage</a> ·
-    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.deb">Linux .deb</a> ·
-    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.rpm">Linux .rpm</a> ·
     <a href="https://dotlore.coprimal.dev">Website</a> ·
     <a href="https://www.youtube.com/watch?v=WACPvu10plc">Intro video</a> ·
     <a href="https://github.com/Coprimal/dotlore">GitHub</a> ·
