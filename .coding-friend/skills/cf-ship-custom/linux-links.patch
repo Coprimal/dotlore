@@ -1,0 +1,342 @@
+diff --git a/README.md b/README.md
+index 761cf94e..cafea77a 100644
+--- a/README.md
++++ b/README.md
+@@ -6,6 +6,9 @@
+     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg">Download for macOS</a> ·
+     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-x64-setup.exe">Windows x64</a> ·
+     <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-arm64-setup.exe">Windows ARM64</a> ·
++    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage">Linux AppImage</a> ·
++    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.deb">Linux .deb</a> ·
++    <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.rpm">Linux .rpm</a> ·
+     <a href="https://dotlore.coprimal.dev">Website</a> ·
+     <a href="https://www.youtube.com/watch?v=WACPvu10plc">Intro video</a> ·
+     <a href="https://github.com/Coprimal/dotlore">GitHub</a> ·
+@@ -15,7 +18,7 @@
+ </div>
+ 
+ > [!NOTE]
+-> Runs on **macOS** (universal: Apple silicon and Intel), **Windows 11** (x64 and ARM64) and **Linux** (x86_64; aarch64 is untested). See [macOS, Windows and Linux](#-macos-windows-and-linux) for what differs.
++> Runs on **macOS** (universal: Apple silicon and Intel), **Windows 11** (x64 and ARM64) and **Linux** (x86_64 and aarch64). See [macOS, Windows and Linux](#-macos-windows-and-linux) for what differs.
+ 
+ <img src="assets/screenshot.png" width="100%" alt="Screenshot" />
+ 
+@@ -35,7 +38,7 @@ brew install --cask coprimal/tap/dotlore
+ - It installs for your user only, in `%LOCALAPPDATA%\Dotlore`, with no admin rights. A silent install (`/S`) also creates a desktop shortcut, which the uninstaller removes.
+ - The uninstaller's "Delete the application data" option also removes Dotlore's state in `%LOCALAPPDATA%\dev.dinhanhthi.dotlore`.
+ 
+-**Linux:** for desktops with GTK 3 and WebKitGTK 4.1 (Ubuntu 22.04+, Debian 12+, Fedora 39+). Pick one package of the release; the links work from the first release that includes Linux bundles.
++**Linux:** for desktops with GTK 3 and WebKitGTK 4.1 (Ubuntu 22.04+, Debian 12+, Fedora 39+). Pick one package of the release.
+ 
+ - [AppImage](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage): install `git` yourself, then `chmod +x Dotlore-linux-x86_64.AppImage` and run it.
+ - [deb](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.deb): `sudo apt install ./Dotlore-linux-x86_64.deb` (installs `git` too).
+@@ -43,7 +46,7 @@ brew install --cask coprimal/tap/dotlore
+ 
+ Good to know:
+ 
+-- These are x86_64 packages. The aarch64 ones are named `Dotlore-linux-aarch64.*`, in releases that include them; aarch64 is untested.
++- These are x86_64 packages. The aarch64 ones are named `Dotlore-linux-aarch64.*`.
+ - The packages are not code-signed.
+ - Updates: the AppImage is updated in place from the in-app prompt. A deb or rpm install downloads the new package from the same prompt and installs it after asking for an administrator password (`pkexec`, or `sudo`). Any other copy, such as an unpacked AppImage, never updates itself, and "Check for Updates…" says so.
+ - Tray: stock GNOME shows no tray item without the AppIndicator extension. Dotlore keeps syncing in the background, announces an update in a dialog, and launching it again brings its window back.
+@@ -57,7 +60,7 @@ Syncing works the same on all three, and a Mac, a Windows PC and a Linux compute
+ 
+ | | macOS | Windows | Linux |
+ | --- | --- | --- | --- |
+-| Builds | Universal (Apple silicon + Intel), signed and notarized | Windows 11 x64 and ARM64, not code-signed (SmartScreen: "More info" → "Run anyway") | x86_64 and aarch64 (untested) AppImage, deb and rpm, not code-signed |
++| Builds | Universal (Apple silicon + Intel), signed and notarized | Windows 11 x64 and ARM64, not code-signed (SmartScreen: "More info" → "Run anyway") | x86_64 and aarch64 AppImage, deb and rpm, not code-signed |
+ | `git` | The system `git` (Xcode Command Line Tools or Homebrew) | [Git for Windows](https://git-scm.com/download/win), required | The distro's `git` package (deb and rpm depend on it; AppImage users install it) |
+ | State folder | `~/Library/Application Support/dotlore/` | `%LOCALAPPDATA%\dev.dinhanhthi.dotlore` | `$XDG_DATA_HOME/dotlore`, by default `~/.local/share/dotlore/` |
+ | Start at login | Per-user LaunchAgent | Per-user `Run` registry key | XDG autostart entry in `~/.config/autostart` (with an AppImage, turn it off and on again after moving the file) |
+diff --git a/website/index.html b/website/index.html
+index f1415b94..4b3c21c7 100644
+--- a/website/index.html
++++ b/website/index.html
+@@ -55,7 +55,7 @@
+         "image": "https://dotlore.coprimal.dev/og-image.jpg",
+         "description": "Keep AI files and custom patterns out of git, and sync them across your machines through iCloud, Google Drive, Dropbox, OneDrive, or any folder your cloud app syncs.",
+         "applicationCategory": "DeveloperApplication",
+-        "operatingSystem": "macOS, Windows",
++        "operatingSystem": "macOS, Windows, Linux",
+         "license": "https://opensource.org/licenses/MIT",
+         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+       }
+@@ -161,7 +161,7 @@
+       <section class="hero">
+         <div class="hero-glow" aria-hidden="true"></div>
+         <div class="wrap">
+-          <p class="eyebrow">Free · Open source · macOS &amp; Windows</p>
++          <p class="eyebrow">Free · Open source · macOS, Windows &amp; Linux</p>
+           <h1>Your AI lore,<br /><span class="grad">on every machine.</span></h1>
+           <p class="lead">
+             The AI files your repo ignores, synced between your computers through
+@@ -195,11 +195,24 @@
+               title="Download for Windows ARM64"
+               ><svg aria-hidden="true"><use href="#i-windows" /></svg>ARM64</a
+             >
++            <a
++              class="btn btn-outline"
++              href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage"
++              target="_blank"
++              rel="noopener noreferrer"
++              aria-label="Download for Linux x86_64 (AppImage)"
++              title="Download for Linux x86_64 (AppImage)"
++              >Linux AppImage</a
++            >
+           </div>
+           <p class="hero-note">
+             Windows needs
+             <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer">Git for Windows</a>
+             · <a href="#platforms">SmartScreen tip</a>
++            · Linux also as
++            <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.deb">.deb</a>
++            or
++            <a href="https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.rpm">.rpm</a>
+           </p>
+           <div class="brew">
+             <code>brew install --cask coprimal/tap/dotlore</code>
+@@ -448,7 +461,7 @@ docs/</pre>
+       <!-- ───────────── Platforms ───────────── -->
+       <section class="band reveal" id="platforms">
+         <div class="wrap">
+-          <h2>Mac and Windows, <span class="muted">one folder.</span></h2>
++          <h2>Mac, Windows and Linux, <span class="muted">one folder.</span></h2>
+           <div class="platforms">
+             <div class="plat">
+               <div class="laptop"><div class="screen"><svg><use href="#i-apple" /></svg></div><div class="base"></div></div>
+@@ -469,6 +482,9 @@ docs/</pre>
+           <p class="sub small">
+             The Windows installer is not code-signed: in SmartScreen, choose "More
+             info" → "Run anyway".
++            Linux (x86_64 and aarch64) comes as an AppImage, a
++            <code>.deb</code> or an <code>.rpm</code>, not code-signed, and
++            needs <code>git</code>.
+           </p>
+         </div>
+       </section>
+@@ -536,7 +552,8 @@ docs/</pre>
+                 <ul>
+                   <li>
+                     Chosen entries go into a private git repo at
+-                    <code>~/Library/Application Support/dotlore/</code>; a save
++                    <code>~/Library/Application Support/dotlore/</code>
++                    (<code>~/.local/share/dotlore/</code> on Linux); a save
+                     becomes a commit.
+                   </li>
+                   <li>
+@@ -617,7 +634,8 @@ docs/</pre>
+                   </li>
+                   <li>
+                     It lives at
+-                    <code>~/Library/Application Support/dotlore/trash/&lt;slug&gt;/&lt;YYYY-MM-DD&gt;/&lt;HHMMSS&gt;/&lt;path&gt;</code>.
++                    <code>~/Library/Application Support/dotlore/trash/&lt;slug&gt;/&lt;YYYY-MM-DD&gt;/&lt;HHMMSS&gt;/&lt;path&gt;</code>
++                    (under <code>~/.local/share/dotlore/trash/</code> on Linux).
+                     Open "Trash" in the sidebar to preview, compare, and restore a
+                     file, a folder, or a whole sync.
+                   </li>
+@@ -856,7 +874,10 @@ docs/</pre>
+                     every account under <code>~/Library/CloudStorage</code>
+                     (Google Drive, Dropbox, OneDrive, Box, Proton Drive, …) are
+                     listed automatically. Pick any other folder with "Other…",
+-                    e.g. a MEGA sync folder or a legacy <code>~/Dropbox</code>.
++                    e.g. a MEGA sync folder or a legacy <code>~/Dropbox</code>. On
++                    Linux, the sync folders found in your home (Dropbox,
++                    OneDrive, Nextcloud, Syncthing's <code>~/Sync</code>, …) are
++                    suggested instead.
+                   </li>
+                   <li>
+                     The folder must support hard links: FUSE-style drives such as
+@@ -872,7 +893,7 @@ docs/</pre>
+ 
+             <details id="macos-and-windows" name="rules">
+               <summary>
+-                macOS and Windows differences
++                macOS, Windows and Linux differences
+                 <svg class="chevron" aria-hidden="true"><use href="#i-chevron" /></svg>
+               </summary>
+               <div class="accordion-body">
+@@ -880,13 +901,17 @@ docs/</pre>
+                   <li>
+                     Builds: macOS universal (Apple silicon and Intel), signed and
+                     notarized; Windows 11 x64 and ARM64, not code-signed
+-                    (SmartScreen: "More info" → "Run anyway").
++                    (SmartScreen: "More info" → "Run anyway"); Linux x86_64
++                    and aarch64 as AppImage, <code>.deb</code> and
++                    <code>.rpm</code>, not code-signed.
+                   </li>
+                   <li>
+                     Windows needs
+                     <a href="https://git-scm.com/download/win" target="_blank" rel="noopener noreferrer"
+                       >Git for Windows</a
+-                    >. On macOS, the system <code>git</code> is used.
++                    >. On macOS, the system <code>git</code> is used. On Linux, the
++                    distro's <code>git</code> package: the deb and rpm depend on
++                    it, AppImage users install it themselves.
+                   </li>
+                   <li>
+                     The Windows installer is per-user: it installs into
+@@ -898,7 +923,8 @@ docs/</pre>
+                   </li>
+                   <li>
+                     Start at login: a per-user LaunchAgent on macOS, the per-user
+-                    <code>Run</code> registry key on Windows.
++                    <code>Run</code> registry key on Windows, an XDG autostart entry
++                    in <code>~/.config/autostart</code> on Linux.
+                   </li>
+                   <li>
+                     macOS only: the iCloud upload status ("Synced to cloud"), the
+@@ -906,15 +932,39 @@ docs/</pre>
+                     panel.
+                   </li>
+                   <li>
+-                    The executable bit is kept for your Macs, but cannot be set on
+-                    Windows.
++                    The executable bit is kept on macOS and Linux, but cannot be
++                    set on Windows.
+                   </li>
+                   <li>
+                     Names Windows cannot hold (reserved device names such as
+                     <code>CON.md</code>, a <code>:</code> in a name, a trailing dot
+-                    or space, names that differ only in case) are reported in the
+-                    Notices panel and never written on Windows. They are never
+-                    deleted from your other computers.
++                    or space) are reported in the Notices panel and never written
++                    on Windows, nor are names that differ only in letter case on
++                    Windows and macOS. They are never deleted from your other
++                    computers.
++                  </li>
++                  <li>
++                    Linux has no iCloud, and iCloud Drive is not offered.
++                    Virtual mounts such as GNOME's Google Drive (gvfs) or
++                    pCloud's drive are not suggested, and often lack both hard
++                    links and a no-replace rename; publishing needs one of the
++                    two.
++                  </li>
++                  <li>
++                    Linux updates: the AppImage updates in place; a
++                    <code>.deb</code> or <code>.rpm</code> install asks for an
++                    administrator password. Other copies do not update
++                    themselves.
++                  </li>
++                  <li>
++                    Linux "On screen lock or sleep" uses logind and the
++                    desktop's screen saver. A locker that tells neither, such as
++                    plain <code>i3lock</code>, is not detected.
++                  </li>
++                  <li>
++                    Linux: stock GNOME shows no tray item without the
++                    AppIndicator extension. Dotlore keeps syncing, and launching
++                    it again brings its window back.
+                   </li>
+                 </ul>
+               </div>
+@@ -943,8 +993,8 @@ docs/</pre>
+               href="https://github.com/Coprimal/dotlore/releases/latest"
+               target="_blank"
+               rel="noopener noreferrer"
+-              aria-label="All downloads, including Windows"
+-              title="All downloads, including Windows"
++              aria-label="All downloads, including Windows and Linux"
++              title="All downloads, including Windows and Linux"
+               ><svg aria-hidden="true"><use href="#i-windows" /></svg>All downloads</a
+             >
+           </div>
+diff --git a/website/llms.txt b/website/llms.txt
+index f079c7a9..38aa0176 100644
+--- a/website/llms.txt
++++ b/website/llms.txt
+@@ -1,13 +1,13 @@
+ # Dotlore
+ 
+-> Dotlore is a free, open-source (MIT) app for macOS and Windows that syncs the AI-agent config your projects git-ignore (`.claude/`, `CLAUDE.md`, `.agents/`, `docs/`, `~/.claude`) between your own computers. It syncs through a folder your cloud app already keeps in sync (iCloud Drive, Google Drive, Dropbox, OneDrive, Box, MEGA, …). It uses a folder path, never a cloud API. Files stay where they are: nothing is moved, symlinked, or added to your project's git history.
++> Dotlore is a free, open-source (MIT) app for macOS, Windows and Linux that syncs the AI-agent config your projects git-ignore (`.claude/`, `CLAUDE.md`, `.agents/`, `docs/`, `~/.claude`) between your own computers. It syncs through a folder your cloud app already keeps in sync (iCloud Drive, Google Drive, Dropbox, OneDrive, Box, MEGA, …). It uses a folder path, never a cloud API. Files stay where they are: nothing is moved, symlinked, or added to your project's git history.
+ 
+-Platforms: macOS (universal: Apple silicon and Intel) and Windows 11 (x64 and ARM64). A Mac and a Windows PC can share one cloud folder.
++Platforms: macOS (universal: Apple silicon and Intel), Windows 11 (x64 and ARM64) and Linux (x86_64 and aarch64; GTK 3 and WebKitGTK 4.1, e.g. Ubuntu 22.04+, Debian 12+, Fedora 39+). A Mac, a Windows PC and a Linux computer can share one cloud folder.
+ 
+ ## How it works
+ 
+ - Each project is a folder with an include-list of entries (files such as `CLAUDE.md`, folders such as `.claude/` or `docs/`). New projects start from the patterns common AI tools use (`AGENTS.md`, `.cursor/`, `.mcp.json`, `.github/copilot-instructions.md`, …). Agent homes such as `~/.claude` can be projects too. The include-list syncs with the project, so every Mac tracks the same entries.
+-- Each project has a private staging git repo under `~/Library/Application Support/dotlore/`. A change becomes a commit. Dotlore notices it through a file watcher (2 s quiet period, 5 s cap) and a poll every 30 s.
++- Each project has a private staging git repo under `~/Library/Application Support/dotlore/` (`%LOCALAPPDATA%\dev.dinhanhthi.dotlore` on Windows, `$XDG_DATA_HOME/dotlore`, by default `~/.local/share/dotlore/`, on Linux). A change becomes a commit. Dotlore notices it through a file watcher (2 s quiet period, 5 s cap) and a poll every 30 s.
+ - Each Mac publishes immutable git bundles to its own folder: `<cloud>/dotlore/<project>/devices/<device-id>/000001.bundle` (inside `<cloud>/dotlore/e-<id>/` after a wipe). Nothing in the cloud folder is ever rewritten or deleted. The one exception is Settings → "Wipe cloud data", which asks first.
+ - Other Macs fetch the bundles and merge them with the system `git`. A Mac that was offline catches up when its cloud folder syncs again.
+ 
+@@ -17,24 +17,28 @@ Platforms: macOS (universal: Apple silicon and Intel) and Windows 11 (x64 and AR
+ - A delete syncs like any change. Before a sync deletes or overwrites a file, the old version goes to a local trash.
+ - Edit versus delete: the edit always wins.
+ - Delete versus restore: the later of the two wins, and a tie within 5 seconds keeps the file. A delete counts from when Dotlore sees it. A file deleted while Dotlore is not running counts from the next launch, so keep the login item on and your Macs' clocks set automatically. Update Dotlore on every Mac before relying on this: an older version can still let an older delete win.
+-- Trash: local only, never synced, at `~/Library/Application Support/dotlore/trash/<slug>/<YYYY-MM-DD>/<HHMMSS>/<path>`. Files you delete yourself go there too, as they were at the last sync. Capped at 500 MB by default (Settings → Sync → "Trash size limit"; oldest syncs removed first). The "Trash" sidebar page previews, compares and restores a file, a folder, or a whole sync.
++- Trash: local only, never synced, at `~/Library/Application Support/dotlore/trash/<slug>/<YYYY-MM-DD>/<HHMMSS>/<path>` (on Linux, under `~/.local/share/dotlore/trash/`). Files you delete yourself go there too, as they were at the last sync. Capped at 500 MB by default (Settings → Sync → "Trash size limit"; oldest syncs removed first). The "Trash" sidebar page previews, compares and restores a file, a folder, or a whole sync.
+ - History: each project keeps its synced versions on this Mac. Right-click a file → "History…" brings back an earlier version. "More" → "Deleted files…" brings back a deleted file. The history is local: it is lost by "Wipe cloud data", by recovering a project, and when a project is removed and added or linked again.
+ - Ignore lists: a global never-list keeps agent state out of every project (sessions, logs, caches, `node_modules/`, `.DS_Store`, `*.log`, …). Each project can add its own `.gitignore`-style list (project menu → "Ignore list…"), which syncs with the project, and a `!` line re-includes a path for that project. Update Dotlore on every Mac before using it: older versions ignore the project list or its `!` lines. Ignoring a tracked file stops syncing it, but the file stays on disk.
+ - Sensitive files: names such as `.env`, `*.pem`, `*.key` and `credentials*` need confirmation before they are tracked (edit the patterns in Settings → Sensitive). A `!` line never re-includes them. `.credentials.json`, `auth.json` and `.claude.json` (and its copies under `backups/`) are always left out.
+ - Size limits: files over 50 MB are skipped. Tracking a folder over 200 MB asks for confirmation. Both limits are in Settings → "Size limits". Symlinks are never followed and never replaced.
+ - Global settings (patterns, ignore defaults, sensitive patterns, size limits) sync as small write-once snapshots under `<cloud>/dotlore/_settings/`, so a new Mac picks them up.
+ - After "Wipe cloud data", everything starts over in a new folder `<cloud>/dotlore/e-<id>/` (one per wipe), so a Mac that missed the wipe joins it instead of bringing old data back. Versions 0.9.9 and older never see the new folder: update every Mac first.
+-- Cloud folder: any folder a cloud app syncs to every Mac. iCloud Drive and every account under `~/Library/CloudStorage` are listed automatically; pick any other folder with "Other…". The folder must support hard links (FUSE-style drives such as pCloud Drive may refuse to publish). The footer's "Synced to cloud" is iCloud-only; other folders show "Synced".
++- Cloud folder: any folder a cloud app syncs to every Mac. iCloud Drive and every account under `~/Library/CloudStorage` are listed automatically; pick any other folder with "Other…". On Linux, existing folders among `~/OneDrive*`, `~/Dropbox`, `~/Google Drive`, `~/Nextcloud`, `~/ownCloud`, `~/MEGA`, `~/Seafile`, `~/SynologyDrive`, `~/kDrive`, `~/Tresorit` and `~/Sync` (Syncthing) are suggested. The folder must support hard links (FUSE-style drives such as pCloud Drive may refuse to publish). The footer's "Synced to cloud" is iCloud-only; other folders show "Synced".
+ 
+-## macOS and Windows
++## macOS, Windows and Linux
+ 
+-- Builds: macOS universal, signed and notarized (DMG or Homebrew); Windows 11 x64 and ARM64 NSIS installers, not code-signed, so SmartScreen asks on first run ("More info" → "Run anyway").
+-- Windows needs Git for Windows; macOS uses the system `git`.
++- Builds: macOS universal, signed and notarized (DMG or Homebrew); Windows 11 x64 and ARM64 NSIS installers, not code-signed, so SmartScreen asks on first run ("More info" → "Run anyway"); Linux x86_64 and aarch64 as AppImage, `.deb` and `.rpm`, not code-signed.
++- Windows needs Git for Windows; macOS uses the system `git`; Linux uses the distro's `git` package (the deb and rpm depend on it, AppImage users install it themselves).
+ - The Windows installer is per-user: it installs into `%LOCALAPPDATA%\Dotlore` with no admin rights. A silent `/S` install also creates a desktop shortcut, which the uninstaller removes. The uninstaller's "Delete the application data" removes `%LOCALAPPDATA%\dev.dinhanhthi.dotlore`, where Dotlore keeps its state on Windows (`~/Library/Application Support/dotlore/` on macOS).
+-- Start at login: a per-user LaunchAgent on macOS, the per-user `Run` registry key on Windows.
++- Start at login: a per-user LaunchAgent on macOS, the per-user `Run` registry key on Windows, an XDG autostart entry in `~/.config/autostart` on Linux (with an AppImage, turn it off and on again after moving the file).
+ - macOS only: the iCloud upload status ("Synced to cloud"), the download of iCloud placeholder files (`brctl`), and the native About panel.
+-- The executable bit is kept for Mac peers but cannot be set on Windows.
+-- Names Windows cannot hold (reserved device names such as `CON.md`, a `:` in a name, a trailing dot or space, names that differ only in case) are reported in the Notices panel and never written on Windows. They are never deleted from other computers.
++- The executable bit is kept on macOS and Linux but cannot be set on Windows.
++- Names Windows cannot hold (reserved device names such as `CON.md`, a `:` in a name, a trailing dot or space) are reported in the Notices panel and never written on Windows, nor are names that differ only in letter case on Windows and macOS. They are never deleted from other computers. Linux syncs them as usual, and names that differ only in case can both exist there.
++- Linux has no iCloud (no upload status, no placeholder download, iCloud Drive is not offered), and About is a plain message box. Virtual mounts such as GNOME's Google Drive (gvfs) or pCloud's drive are not suggested, and often lack both hard links and a no-replace rename; publishing needs one of the two.
++- Linux tray: it needs StatusNotifierItem/AppIndicator support, so stock GNOME without the AppIndicator extension shows no item; Dotlore keeps syncing, announces an update in a dialog, and launching it again brings its window back. The tray item has no tooltip.
++- Linux "On screen lock or sleep": detected through logind and the desktop's screen saver; if logind cannot be reached, Dotlore warns and locks at once under that setting. A locker that tells neither, such as plain `i3lock`, is not detected.
++- Linux updates: the AppImage updates in place; a deb or rpm install downloads the new package and installs it after an administrator prompt (`pkexec`, or `sudo`). Any other copy does not update itself.
+ 
+ ## Encrypting sensitive files
+ 
+@@ -50,6 +54,9 @@ Platforms: macOS (universal: Apple silicon and Intel) and Windows 11 (x64 and AR
+ - [Download for macOS](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-universal.dmg): universal DMG of the latest release
+ - [Download for Windows x64](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-x64-setup.exe): NSIS installer of the latest release
+ - [Download for Windows ARM64](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-windows-arm64-setup.exe): NSIS installer of the latest release
++- [Download for Linux x86_64, AppImage](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.AppImage)
++- [Download for Linux x86_64, deb](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.deb)
++- [Download for Linux x86_64, rpm](https://github.com/Coprimal/dotlore/releases/latest/download/Dotlore-linux-x86_64.rpm)
+ - [Homebrew tap](https://github.com/Coprimal/homebrew-tap): `brew install --cask coprimal/tap/dotlore`
+ - [Source code](https://github.com/Coprimal/dotlore): GitHub repository, MIT license
+ - [README](https://github.com/Coprimal/dotlore/blob/main/README.md): install, features, how it works, sync rules, encrypting sensitive files, development
+diff --git a/website/privacy.html b/website/privacy.html
+index ba827eb7..6ed4ad4c 100644
+--- a/website/privacy.html
++++ b/website/privacy.html
+@@ -106,11 +106,12 @@
+         </section>
+ 
+         <section>
+-          <h2>What stays on your Mac</h2>
++          <h2>What stays on your computer</h2>
+           <ul class="what">
+             <li>
+               Settings and a private staging repo per project, in
+-              <code>~/Library/Application Support/dotlore/</code>.
++              <code>~/Library/Application Support/dotlore/</code> (on Linux,
++              <code>~/.local/share/dotlore/</code>).
+             </li>
+             <li>
+               With encryption on, the same folder keeps a copy of the
+@@ -182,7 +183,10 @@
+             </li>
+             <li>
+               To remove the local data, quit Dotlore and delete
+-              <code>~/Library/Application Support/dotlore/</code>.
++              <code>~/Library/Application Support/dotlore/</code>. On Linux,
++              delete <code>~/.local/share/dotlore/</code>, and the window's own
++              data in <code>~/.local/share/dev.dinhanhthi.dotlore/</code> and
++              <code>~/.cache/dev.dinhanhthi.dotlore/</code>.
+             </li>
+           </ul>
+         </section>
