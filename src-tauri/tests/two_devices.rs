@@ -6790,8 +6790,8 @@ mod windows_names {
         assert_eq!(head(&b, SLUG), mine, "a quiet cycle made a commit");
 
         // A deletes `Docs/x.md`, so `docs/y.md` can exist now: A's bytes
-        // land over the Windows user's file (kept in the trash), nothing
-        // freezes and no deletion is published.
+        // land over the Windows user's file (kept in the trash and beside
+        // it), nothing freezes and no deletion is published.
         peer_commit(&a, &[("Docs/x.md", None)]);
         sync_cloud(&[&a, &b]);
         synced(&mut b);
@@ -6810,8 +6810,17 @@ mod windows_names {
                 .any(|e| *e == Entry::File(b"made on windows\n".to_vec())),
             "the Windows user's docs/y.md is not in the trash"
         );
+        // The next cycle publishes the kept copy and nothing else.
+        assert_eq!(read(&b, "docs/y.restored.md"), b"made on windows\n");
+        let mut want: Vec<String> = blobs(&b.git(SLUG), &merged).into_keys().collect();
         synced(&mut b);
-        assert_eq!(head(&b, SLUG), merged, "a quiet cycle made a commit");
+        let kept = head(&b, SLUG);
+        want.push("docs/y.restored.md".to_string());
+        want.sort();
+        let got: Vec<String> = blobs(&b.git(SLUG), &kept).into_keys().collect();
+        assert_eq!(got, want);
+        synced(&mut b);
+        assert_eq!(head(&b, SLUG), kept, "a quiet cycle made a commit");
     }
 
     /// A live edit during the apply of a bundle with names Windows cannot
