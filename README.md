@@ -64,7 +64,8 @@ Syncing works the same on all three, and a Mac, a Windows PC and a Linux compute
 | iCloud upload status ("Synced to cloud") and iCloud placeholder download | Yes | No (macOS only) | No, and iCloud Drive is not offered |
 | About panel | Native macOS panel | A plain message box (the native panel is macOS only) | A plain message box |
 | Executable bit | Kept and synced | Cannot be set on Windows; kept unchanged for your Macs | Kept and synced |
-| Names Windows cannot hold (`CON.md`, a `:` in a name, a trailing dot or space, names that differ only in case) | Synced as usual | Reported in the Notices panel and never written; never deleted from your other computers | Synced as usual (names that differ only in case can both exist on Linux) |
+| Names Windows cannot hold (`CON.md`, a `:` in a name, a trailing dot or space) | Synced as usual | Reported in the Notices panel and never written; never deleted from your other computers | Synced as usual |
+| Names that differ only in letter case (`Notes.md` beside `notes.md`) | Reported in the Notices panel and never written; never deleted from your other computers. One that was there before its twin stays, but its edits wait until one of the two is renamed or deleted on the other computer | Same as on a Mac | Synced as usual |
 
 ## ✨ Features
 

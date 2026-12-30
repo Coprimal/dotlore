@@ -85,13 +85,13 @@ impl std::fmt::Display for PlaintextRefused {
 
 impl std::error::Error for PlaintextRefused {}
 
-/// Windows: [`Repo::merge_remote`] could not merge `device`'s head here at
+/// Windows and macOS: [`Repo::merge_remote`] could not merge `device`'s head here at
 /// all: git stopped before recording a merge (no `MERGE_HEAD`) and left the
 /// index at `HEAD`, e.g. on a conflicted name it cannot write on NTFS
 /// (`docs/a:b\c.md`). Nothing of that head was merged; the engine holds
 /// that peer's bundle and tries it again in the next cycle. Find it with
 /// `downcast_ref::<MergeAborted>()`.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeAborted {
     pub device: String,
@@ -99,7 +99,7 @@ pub struct MergeAborted {
     pub detail: String,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl std::fmt::Display for MergeAborted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -110,7 +110,7 @@ impl std::fmt::Display for MergeAborted {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl std::error::Error for MergeAborted {}
 
 /// The held ledger, `<staging>/.git/dotlore-held.json`: local, never in a
@@ -627,9 +627,11 @@ impl Repo {
         allow_empty_first: bool,
         _report: &mirror::MirrorReport,
     ) -> Result<bool> {
-        // Windows: a live file at a name this computer cannot hold is never
+        // Windows and macOS: a live file at a name this computer cannot hold is never
         // staged ([`Repo::cannot_exist`] reports it).
         let unheld = excluded_here(&self.git, &[])?;
+        #[cfg(target_os = "macos")]
+        skip_unheld(&self.git, &unheld)?;
         unstage_overwritten_links(&self.git, &self.staging, &[])?;
         stage_worktree(&self.git, &self.staging, &unheld)?;
         // A held file the user edited is committed with the incoming
@@ -1155,12 +1157,12 @@ impl Repo {
             let retry = ["--allow-unrelated-histories", "--end-of-options", &r];
             out = merge_into(g, &scratch, &[&merge[..], &retry].concat(), &unheld, &r)?;
         }
-        // Windows: the merge beside the worktree stopped before recording
+        // Windows and macOS: the merge beside the worktree stopped before recording
         // anything (a conflicted name NTFS cannot take, such as
         // `docs/a:b\c.md`: "unable to create file", verified against git
         // 2.56.1) and git put the index back at `HEAD`. Nothing is left to
         // resolve: that head is held, not an error in every cycle.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if !out.status.success()
             && !unheld.is_empty()
             && g.rev("MERGE_HEAD").is_none()
@@ -1192,7 +1194,7 @@ impl Repo {
         // The merged include-list: `.dotloreproject` may have just merged.
         let entries = project::read(&tx.worktree)?.tracked();
         crate::conflict::settle_presence(g, "HEAD", &r, &entries)?;
-        // Windows: the resolution may have added names (siblings) this
+        // Windows and macOS: the resolution may have added names (siblings) this
         // computer cannot hold; the patterns keep them out from here on.
         if !unheld.is_empty() {
             refresh_sparse(g, &[&r])?;
@@ -1289,11 +1291,12 @@ impl Repo {
 
     /// [`Repo::changes_since`] as a transaction applies it.
     ///
-    /// Windows: each commit stands for what this computer holds of it, its
+    /// Windows and macOS: each commit stands for what this computer holds of it, its
     /// tree minus the names that tree alone cannot hold ([`tree_excluded`]).
     /// So a change at a name the target cannot hold is left out (it stays in
     /// the trees, skip-worktree, and publishes as is), a deletion at a name
-    /// `pre` could not hold was never live, and a name only the target can
+    /// `pre` could not hold is not this computer's to follow (the live file
+    /// there may be its twin's, and stays), and a name only the target can
     /// hold is an addition even when its blob did not change (its collider is
     /// gone). Deletions come first: on a case-insensitive volume the two
     /// spellings of a case-only rename are one file, and the addition must
@@ -1305,14 +1308,14 @@ impl Repo {
         entries: &EntryList,
     ) -> Result<Vec<(Status, PathBuf)>> {
         let changes = self.changes_since(pre, target, entries)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         return self.fit_changes(changes, pre, target, entries);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         Ok(changes)
     }
 
-    /// The Windows part of [`Repo::tx_changes`].
-    #[cfg(windows)]
+    /// The Windows and macOS part of [`Repo::tx_changes`].
+    #[cfg(any(windows, target_os = "macos"))]
     fn fit_changes(
         &self,
         mut changes: Vec<(Status, PathBuf)>,
@@ -1355,7 +1358,7 @@ impl Repo {
         Ok(changes)
     }
 
-    /// Windows: why the newest head of peer `device` (under
+    /// Windows and macOS: why the newest head of peer `device` (under
     /// `provider_key`) cannot be merged here at all, as (git rel, why)
     /// pairs sorted by rel; empty when it can. Read from that head's tree
     /// alone (`ls-tree`, raw names), before any transaction or journal is
@@ -1368,7 +1371,7 @@ impl Repo {
     ///   worktree, and a conflict on it cannot be settled in the index.
     ///
     /// Nothing is stored: the caller asks again for each new head.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn held_bundle(
         &self,
         provider_key: &str,
@@ -1389,14 +1392,20 @@ impl Repo {
                 continue;
             };
             let name = &record[tab + 1..];
-            let symlink = record.starts_with(b"120000 ");
-            if let Some(issue) = crate::portable::git_refuses(name, symlink) {
-                out.insert(String::from_utf8_lossy(name).into_owned(), issue);
+            #[cfg(windows)]
+            {
+                let symlink = record.starts_with(b"120000 ");
+                if let Some(issue) = crate::portable::git_refuses(name, symlink) {
+                    out.insert(String::from_utf8_lossy(name).into_owned(), issue);
+                }
             }
             names.push(name);
         }
         let main = tree_names(&self.git, "refs/heads/main")?;
-        let all = Excluded::of(names.iter().copied().chain(main.iter().map(Vec::as_slice)));
+        let all = Excluded::here(
+            &self.git.repo,
+            names.iter().copied().chain(main.iter().map(Vec::as_slice)),
+        );
         if let Some(issue) = all.issue(project::PROJECT_FILE.as_bytes()) {
             let twin = |n: &&[u8]| {
                 let first = n.split(|b| *b == b'/').next().unwrap_or_default();
@@ -1414,16 +1423,16 @@ impl Repo {
         Ok(out.into_iter().collect())
     }
 
-    /// Windows: what this computer cannot hold of `main` and of the live
+    /// Windows and macOS: what this computer cannot hold of `main` and of the live
     /// root, as (git rel, why) pairs sorted by rel: every name in `main`'s
     /// tree it never writes, and every live file the mirror copied to a
     /// name the staging worktree keeps out, which is never staged.
     /// Staging-private names are left out.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn cannot_exist(&self) -> Result<Vec<(String, crate::portable::NameIssue)>> {
         let mut out = BTreeMap::new();
         let names = tree_names(&self.git, "refs/heads/main")?;
-        let unheld = Excluded::of(names.iter().map(Vec::as_slice));
+        let unheld = Excluded::here(&self.git.repo, names.iter().map(Vec::as_slice));
         for name in &names {
             if let Some(issue) = unheld.issue(name) {
                 out.insert(String::from_utf8_lossy(name).into_owned(), issue);
@@ -1545,6 +1554,29 @@ impl Repo {
             out.push((mode.to_string(), rel));
         }
         Ok(out)
+    }
+
+    /// Whether `live` is a version of `rel` that the history of `rev` holds.
+    fn was_committed(&self, rev: &str, rel: &Path, live: &[u8]) -> Result<bool> {
+        // `-m`: a merge's own result is a version too.
+        let mut args = vec!["log", "--format=", "--raw", "--no-abbrev", "--no-renames"];
+        let spec = literal_path(rel)?;
+        args.extend(["-m", "--full-history", "--end-of-options", rev, "--", &spec]);
+        let out = self.git.ok(&args)?;
+        // ":<mode> <mode> <old oid> <new oid> <status>\t<path>"
+        let oids: HashSet<&str> = out
+            .lines()
+            .filter_map(|l| l.split(' ').nth(3))
+            .filter(|oid| !oid.bytes().all(|b| b == b'0'))
+            .collect();
+        let hash = self.git.run_input(&["hash-object", "--stdin"], live)?;
+        if !hash.status.success() {
+            bail!(
+                "git hash-object failed: {}",
+                String::from_utf8_lossy(&hash.stderr).trim()
+            );
+        }
+        Ok(oids.contains(String::from_utf8_lossy(&hash.stdout).trim()))
     }
 
     // --- path history -----------------------------------------------------
@@ -1699,7 +1731,7 @@ impl Repo {
         Ok(tx)
     }
 
-    /// `git worktree add --detach <worktree> <at>`. On Windows nothing is
+    /// `git worktree add --detach <worktree> <at>`. On Windows and macOS nothing is
     /// checked out until the new worktree's own sparse patterns exclude what
     /// this computer cannot hold; `read-tree -mu HEAD` then populates it. A
     /// crash in between leaves an empty worktree, which every later writer
@@ -1708,10 +1740,10 @@ impl Repo {
         let path = worktree
             .to_str()
             .ok_or_else(|| anyhow!("non-utf8 worktree path"))?;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         self.git
             .ok(&["worktree", "add", "-q", "--detach", path, at])?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             self.git.ok(&[
                 "worktree",
@@ -1922,7 +1954,7 @@ impl Repo {
     /// `rel` (named for device `from`, or [`UNKNOWN_ID8`]) and return the
     /// sibling's rel. The bytes are copied as is: an envelope stays sealed.
     ///
-    /// Windows: a sibling name this computer cannot hold is never written.
+    /// Windows and macOS: a sibling name this computer cannot hold is never written.
     /// It goes into the index only (`100644`, the mode a fresh file gets),
     /// skip-worktree: there is nothing to `add`. Nothing is written when a
     /// symlink is on the sibling's staging path: it would redirect the write
@@ -1932,7 +1964,7 @@ impl Repo {
             .filter(|f| f.len() == 8 && f.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or(UNKNOWN_ID8);
         let name = crate::conflict::sibling_name(rel, id8, &oid[..7]);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let git_name = crate::portable::git_rel(&name);
             let main = ["refs/heads/main"];
@@ -2113,6 +2145,21 @@ impl Repo {
             Some(b) => Some(b.clone()),
             None => None,
         };
+        // Windows and macOS: the peer renamed the file by letter case only.
+        // Both spellings are one file here, which takes the new name (its
+        // class goes by the name); the other spelling's entry settles the
+        // bytes.
+        #[cfg(any(windows, target_os = "macos"))]
+        if e.incoming.is_none() {
+            if let Some(twin) = self.respelled_in_main(rel)? {
+                let new = self.live_path(&twin)?;
+                if current.is_some() && live_state(&self.root, &new)? == Some(current) {
+                    fs::rename(&live, &new)
+                        .with_context(|| format!("renaming {}", live.display()))?;
+                }
+                return Ok(Settled::Applied);
+            }
+        }
         let live_hash = current.as_ref().map(|s| mirror::sha_hex(&s.bytes));
         let main_blob = blob_at(&self.git, "refs/heads/main", rel)?;
         let in_main = main_blob == e.incoming;
@@ -2126,7 +2173,7 @@ impl Repo {
             return Ok(Settled::Applied);
         }
 
-        // Windows: a name this computer cannot hold is never checked out,
+        // Windows and macOS: a name this computer cannot hold is never checked out,
         // written or captured; it waits like a locked one.
         let unheld = refresh_sparse(&self.git, &["refs/heads/main"])?;
         if let Some(issue) = unheld.issue(crate::portable::git_rel(rel).as_bytes()) {
@@ -2189,6 +2236,25 @@ impl Repo {
         self.capture_held(codec, rel, current.as_ref())?;
         stage.push(rel.to_path_buf());
         Ok(Settled::Kept)
+    }
+
+    /// The name `main` holds that is the same file as `rel` on this volume,
+    /// spelled in another letter case.
+    #[cfg(any(windows, target_os = "macos"))]
+    fn respelled_in_main(&self, rel: &Path) -> Result<Option<PathBuf>> {
+        let name = crate::portable::git_rel(rel);
+        for twin in tree_names(&self.git, "refs/heads/main")? {
+            let Some(twin_rel) = usable_entry(&twin) else {
+                continue;
+            };
+            if twin != name.as_bytes()
+                && String::from_utf8_lossy(&twin).to_lowercase() == name.to_lowercase()
+                && !Excluded::here(&self.git.repo, [name.as_bytes(), &twin]).is_empty()
+            {
+                return Ok(Some(twin_rel));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the live file (hash `live`) is still what it was when the
@@ -2439,7 +2505,7 @@ impl Transaction {
             hold.extend(self.held_targets());
             self.hold(repo, hold)?;
             let mut expectations = expected.snap;
-            // Windows: what `pre` could not hold was never written here.
+            // Windows and macOS: what `pre` could not hold was never written here.
             let unheld_before = tree_excluded(&repo.git, self.j.pre.as_deref())?;
             let trash = trash_dir(&repo.home, &repo.slug, SystemTime::now());
             for (status, rel) in self.changes() {
@@ -2505,11 +2571,15 @@ impl Transaction {
                     continue;
                 }
                 // A name `pre` could not hold that the target can (its
-                // collider is gone): whatever the live root holds there now
-                // never came from `pre`, so it is replaced (kept in the
-                // trash), never read as a drift that reconcile would meet
-                // again on every attempt.
+                // collider is gone): no capture read the live file since the
+                // collision began, so it is replaced (kept in the trash),
+                // never read as a drift that reconcile would meet again on
+                // every attempt. An edit made here meanwhile also goes on in
+                // a `.restored` file beside it.
                 let expected = if is_unheld(&unheld_before, &rel) {
+                    if let Some(live) = current.as_ref().filter(|_| current != desired) {
+                        self.keep_collided_edit(repo, &rel, live)?;
+                    }
                     current.clone()
                 } else {
                     expected
@@ -2635,6 +2705,8 @@ impl Transaction {
                     self.git.ok(&["reset", "--hard", &target])?;
                     narrow_sparse(&self.git)
                 })?;
+                #[cfg(target_os = "macos")]
+                self.refit(repo, &target)?;
                 self.j.phase = Phase::Applying;
                 if let Some((_, rel)) = self.j.intent.take() {
                     sweep_tmp_litter(repo, &rel);
@@ -2661,6 +2733,68 @@ impl Transaction {
     }
 
     // --- internals --------------------------------------------------------
+
+    /// Write `live`, the live file of `rel` whose name `pre` could not hold,
+    /// to a `.restored` file beside it when `pre`'s history has no such
+    /// version. Not where the name in any letter case is Secret or sealed: the
+    /// copy could miss that class, so the trash copy alone keeps the edit.
+    fn keep_collided_edit(&self, repo: &Repo, rel: &Path, live: &FileState) -> Result<()> {
+        let Some(pre) = self.j.pre.as_deref() else {
+            return Ok(());
+        };
+        let name = rel.to_string_lossy().to_lowercase();
+        if self
+            .codec()
+            .is_some_and(|c| c.is_secret(rel) || c.is_secret(Path::new(&name)))
+        {
+            return Ok(());
+        }
+        for (_, twin) in repo.ls_tree(pre)? {
+            if twin.to_string_lossy().to_lowercase() != name {
+                continue;
+            }
+            let secret = self.codec().is_some_and(|c| c.is_secret(&twin));
+            let blob = blob_at(&repo.git, pre, &twin)?;
+            if secret
+                || blob.is_some_and(|b| {
+                    blob_bytes(&repo.git, &b).map_or(true, |b| crypt::is_envelope(&b))
+                })
+            {
+                return Ok(());
+            }
+        }
+        if !repo.was_committed(pre, rel, &live.bytes)? {
+            mirror::write_restored_sibling(&repo.root, rel, live, true)?;
+        }
+        Ok(())
+    }
+
+    /// macOS: bring a journal an older Dotlore left to the shape
+    /// [`Repo::tx_changes`] gives a new one, which this leaves as it is. The
+    /// old one lists names this Mac cannot hold, and may have added a
+    /// case-only rename's new spelling before the deletion of the old one:
+    /// both are one file, already done.
+    #[cfg(target_os = "macos")]
+    fn refit(&mut self, repo: &Repo, target: &str) -> Result<()> {
+        let entries = project::read(&self.worktree)?.tracked();
+        let changes = repo.fit_changes(self.changes(), self.j.pre.as_deref(), target, &entries)?;
+        let fold = |p: &Path| p.to_string_lossy().to_lowercase();
+        let written: HashSet<String> = changes
+            .iter()
+            .filter(|(s, p)| *s != Status::Deleted && self.j.applied.contains(p))
+            .map(|(_, p)| fold(p))
+            .collect();
+        for (status, rel) in &changes {
+            if *status == Status::Deleted
+                && !self.j.applied.contains(rel)
+                && written.contains(&fold(rel))
+            {
+                self.j.applied.push(rel.clone());
+            }
+        }
+        self.j.changes = changes.into_iter().map(|(s, p)| (s.into(), p)).collect();
+        Ok(())
+    }
 
     /// Unapplied target entries that are envelopes the codec cannot open
     /// (locked, or sealed to another key): held, never an error. Reads only
@@ -2839,7 +2973,7 @@ impl Transaction {
             let p = rel
                 .to_str()
                 .ok_or_else(|| anyhow!("non-utf8 path {}", rel.display()))?;
-            // Windows: `checkout` writes a name the sparse patterns keep out
+            // Windows and macOS: `checkout` writes a name the sparse patterns keep out
             // when its blob differs from the index, and `rm` refuses one
             // (exit 1). It stays at the baseline, skipped.
             if is_unheld(&unheld, &rel) {
@@ -2857,7 +2991,7 @@ impl Transaction {
         let base = g
             .rev("HEAD")
             .ok_or_else(|| anyhow!("reconcile baseline has no commit"))?;
-        // Windows: from here the patterns keep out what `B` alone or the
+        // Windows and macOS: from here the patterns keep out what `B` alone or the
         // target alone cannot hold, never a name only because the other
         // tree spells it in another letter case. Kept out for that too, a
         // case-only rename's new spelling kept the live file at `B`'s
@@ -2892,7 +3026,7 @@ impl Transaction {
         // sibling, see `Repo::stage_and_commit`), so capturing it here would
         // publish a revert of the change being held.
         for rel in held.keys() {
-            // Windows: never checked out where the patterns keep it out.
+            // Windows and macOS: never checked out where the patterns keep it out.
             if is_unheld(&unheld, rel) {
                 continue;
             }
@@ -3012,7 +3146,7 @@ impl Transaction {
         repo.add_worktree(&self.worktree, &at)
     }
 
-    /// The empty work tree a Windows merge writes into instead of the
+    /// The empty work tree a Windows or macOS merge writes into instead of the
     /// transaction worktree ([`merge_into`]): beside it, named after it.
     fn scratch(&self) -> PathBuf {
         let mut name = self
@@ -3521,7 +3655,7 @@ fn raw_change(meta: &[u8]) -> RawChange {
     regular.then(|| Some((oid.to_string(), *mode == "100755")))
 }
 
-/// Windows: rewrite the sparse-checkout file of `g`'s worktree for the names
+/// Windows and macOS: rewrite the sparse-checkout file of `g`'s worktree for the names
 /// in its index and in the trees of `revs`, so every name this computer
 /// cannot hold ([`excluded`]) stays skip-worktree and is never written.
 ///
@@ -3538,10 +3672,30 @@ fn refresh_sparse(g: &Git, revs: &[&str]) -> Result<Excluded> {
     Ok(unheld)
 }
 
-/// Windows: write `unheld` as the sparse-checkout file of `g`'s worktree.
-/// Does nothing elsewhere.
-fn write_sparse(g: &Git, unheld: &Excluded) -> Result<()> {
-    #[cfg(windows)]
+/// Windows and macOS: write `unheld` as the sparse-checkout file of `g`'s
+/// worktree, and return whether the staging repo uses sparse patterns.
+///
+/// On Windows it always does (`Repo::windows_setup`). On macOS it starts to
+/// at the first name this Mac cannot hold; until then nothing is written, so
+/// a repo without such a name keeps its config and its plain checkouts. The
+/// settings are the ones `windows_setup` explains, and stay on. Does nothing
+/// elsewhere.
+fn write_sparse(g: &Git, unheld: &Excluded) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    if g.run(&["config", "--get", "core.sparseCheckout"])?.stdout != b"true\n" {
+        if unheld.is_empty() {
+            return Ok(false);
+        }
+        for (k, v) in [
+            ("core.sparseCheckoutCone", "false"),
+            ("sparse.expectFilesOutsideOfPatterns", "true"),
+            // Last: it is what the check above reads.
+            ("core.sparseCheckout", "true"),
+        ] {
+            g.ok(&["config", k, v])?;
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let at = g
             .repo
@@ -3552,12 +3706,47 @@ fn write_sparse(g: &Git, unheld: &Excluded) -> Result<()> {
         fs::write(&at, unheld.sparse_checkout())
             .with_context(|| format!("writing {}", at.display()))?;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (g, unheld);
+    Ok(cfg!(any(windows, target_os = "macos")))
+}
+
+/// macOS: mark every index entry `unheld` keeps out as skip-worktree. A
+/// Dotlore from before the exclusion checked such names out, one file for
+/// both spellings, and `git add -u` would commit that file over the entry it
+/// was not written for.
+#[cfg(target_os = "macos")]
+fn skip_unheld(g: &Git, unheld: &Excluded) -> Result<()> {
+    if unheld.is_empty() {
+        return Ok(());
+    }
+    write_sparse(g, unheld)?;
+    let mut names = Vec::new();
+    // "<tag> SP <name>", `S` for an entry already skipped.
+    for entry in listing(g, &["ls-files", "-t", "-z"])?.split(|b| *b == 0) {
+        let Some(name) = entry.get(2..).filter(|_| entry[0] != b'S') else {
+            continue;
+        };
+        if unheld.issue(name).is_some() {
+            names.extend_from_slice(name);
+            names.push(0);
+        }
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let args = ["update-index", "--skip-worktree", "-z", "--stdin"];
+    let out = g.run_input(&args, &names)?;
+    if !out.status.success() {
+        bail!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
     Ok(())
 }
 
-/// Windows: once a write left `g`'s index at one tree, fit the worktree's
+/// Windows and macOS: once a write left `g`'s index at one tree, fit the worktree's
 /// sparse patterns to that tree alone ([`refresh_sparse`] with no rev) and
 /// apply them (`sparse-checkout reapply`), so a name only the union of the
 /// trees kept out (a case-only rename's other spelling, a collider that is
@@ -3572,9 +3761,9 @@ fn narrow_sparse(g: &Git) -> Result<Excluded> {
 /// [`narrow_sparse`], also keeping out what `also` does.
 fn narrow_sparse_with(g: &Git, also: &Excluded) -> Result<Excluded> {
     let unheld = excluded_here(g, &[])?.union(also);
-    write_sparse(g, &unheld)?;
-    #[cfg(windows)]
-    g.ok(&["sparse-checkout", "reapply"])?;
+    if write_sparse(g, &unheld)? {
+        g.ok(&["sparse-checkout", "reapply"])?;
+    }
     Ok(unheld)
 }
 
@@ -3620,7 +3809,7 @@ fn keeping_gitfile<T>(g: &Git, write: impl FnOnce() -> Result<T>) -> Result<T> {
 /// Run `args`, a `git merge` that may stop on a conflict, in the
 /// transaction worktree of `g`, keeping its gitfile ([`keeping_gitfile`]).
 ///
-/// Windows, when `unheld` (the [`refresh_sparse`] set for the merge) is not
+/// Windows and macOS, when `unheld` (the [`refresh_sparse`] set for the merge) is not
 /// empty: merge-ort writes a conflicted path to the worktree whatever the
 /// sparse patterns say (verified against git 2.56.1: `docs/a:b.md` became
 /// a file `docs/a` with a stream `b.md`, and `GIT~1/hooks/post-commit`
@@ -3638,16 +3827,16 @@ fn merge_into(
     unheld: &Excluded,
     their: &str,
 ) -> Result<Output> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if !unheld.is_empty() {
         return keeping_gitfile(g, || merge_beside(g, scratch, args, their));
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (scratch, unheld, their);
     keeping_gitfile(g, || g.run(args))
 }
 
-/// The Windows part of [`merge_into`].
+/// The Windows and macOS part of [`merge_into`].
 ///
 /// git reads a `\` in a name as part of a file name, NTFS as a folder:
 /// writing a conflicted `docs\u.md` into the empty `scratch` fails ("No
@@ -3656,13 +3845,19 @@ fn merge_into(
 /// So the folders the names of the index and of `their` reach through a
 /// `\` are made in `scratch` first; whatever git then writes there is
 /// removed with it.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn merge_beside(g: &Git, scratch: &Path, args: &[&str], their: &str) -> Result<Output> {
     let _ = fs::remove_dir_all(scratch);
     fs::create_dir(scratch).with_context(|| format!("creating {}", scratch.display()))?;
+    #[cfg(not(windows))]
+    let _ = their;
+    #[cfg(windows)]
     let mut names = listing(g, &["ls-files", "-z"])?;
+    #[cfg(windows)]
     names.push(0);
+    #[cfg(windows)]
     names.extend(tree_names(g, their)?.join(&0u8));
+    #[cfg(windows)]
     for name in names.split(|b| *b == 0) {
         let Some(cut) = name.iter().rposition(|b| *b == b'\\') else {
             continue;
@@ -3702,7 +3897,7 @@ fn merge_beside(g: &Git, scratch: &Path, args: &[&str], their: &str) -> Result<O
 /// name kept out only because the merged-in tree spells it in another
 /// letter case: that file was written, and left behind it would answer to
 /// the new spelling with the old bytes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn sync_beside(g: &Git) -> Result<()> {
     let never_written = tree_excluded(g, Some("HEAD"))?;
     let dropped = listing(
@@ -3737,17 +3932,17 @@ fn sync_beside(g: &Git) -> Result<()> {
     Ok(())
 }
 
-/// Windows: the names in `g`'s index and in the trees of `revs` (those that
+/// Windows and macOS: the names in `g`'s index and in the trees of `revs` (those that
 /// resolve) that this computer cannot hold, as git's raw names. The one
 /// place the engine decides which tree names stay out of a worktree.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn excluded(g: &Git, revs: &[&str]) -> Result<Excluded> {
     excluded_with(g, revs, b"")
 }
 
 /// [`excluded`] with one more raw name, `extra` (none when empty): a name
 /// about to be added, which may collide with the others.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn excluded_with(g: &Git, revs: &[&str], extra: &[u8]) -> Result<Excluded> {
     let mut names = listing(g, &["ls-files", "-z"])?;
     names.push(0);
@@ -3761,40 +3956,41 @@ pub(crate) fn excluded_with(g: &Git, revs: &[&str], extra: &[u8]) -> Result<Excl
             )?);
         }
     }
-    Ok(Excluded::of(
+    Ok(Excluded::here(
+        &g.repo,
         names.split(|b| *b == 0).filter(|n| !n.is_empty()),
     ))
 }
 
-/// [`excluded`] on Windows; none elsewhere, where no git runs.
+/// [`excluded`] on Windows and macOS; none elsewhere, where no git runs.
 pub(crate) fn excluded_here(g: &Git, revs: &[&str]) -> Result<Excluded> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         excluded(g, revs)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (g, revs);
         Ok(Excluded::default())
     }
 }
 
-/// Windows: the names `rev`'s tree alone cannot hold here (no index):
+/// Windows and macOS: the names `rev`'s tree alone cannot hold here (no index):
 /// what a commit holds on this computer is its tree minus these. None for
 /// `None`, and none (no git) elsewhere.
 fn tree_excluded(g: &Git, rev: Option<&str>) -> Result<Excluded> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(rev) = rev {
         let names = tree_names(g, rev)?;
-        return Ok(Excluded::of(names.iter().map(Vec::as_slice)));
+        return Ok(Excluded::here(&g.repo, names.iter().map(Vec::as_slice)));
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (g, rev);
     Ok(Excluded::default())
 }
 
 /// The raw names of `rev`'s tree; none when `rev` does not resolve.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn tree_names(g: &Git, rev: &str) -> Result<Vec<Vec<u8>>> {
     let Some(commit) = g.rev(rev) else {
         return Ok(Vec::new());
@@ -3808,7 +4004,7 @@ fn tree_names(g: &Git, rev: &str) -> Result<Vec<Vec<u8>>> {
 }
 
 /// The stdout of a git listing that must succeed.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn listing(g: &Git, args: &[&str]) -> Result<Vec<u8>> {
     let out = g.run(args)?;
     if !out.status.success() {
@@ -3835,7 +4031,7 @@ fn is_unheld(unheld: &Excluded, rel: &Path) -> bool {
 /// and must not be able to drop a file out of the synced set. `git add -u`
 /// then picks up tracked files the mirror deleted.
 ///
-/// A file at a name `unheld` keeps out of the worktree (Windows: a live file
+/// A file at a name `unheld` keeps out of the worktree (Windows and macOS: a live file
 /// the mirror copied to a name this computer cannot hold) is never staged:
 /// git refuses a path outside the sparse definition (exit 1), which would
 /// stop every cycle. git compares those patterns without regard to ASCII
@@ -3850,6 +4046,8 @@ fn stage_worktree(git: &Git, worktree: &Path, unheld: &Excluded) -> Result<()> {
             unheld.issue_folded(rel.as_bytes()).is_none()
         });
     }
+    #[cfg(target_os = "macos")]
+    let respelled = drop_respelled(git, worktree, &mut files, unheld)?;
     files.sort();
     for chunk in files.chunks(ADD_CHUNK) {
         let mut args = vec!["add", "-f", "--"];
@@ -3857,8 +4055,78 @@ fn stage_worktree(git: &Git, worktree: &Path, unheld: &Excluded) -> Result<()> {
         args.extend(specs.iter().map(String::as_str));
         git.ok(&args)?;
     }
+    // Not `add`: it reads the folder, which has the other spelling, to match
+    // a pathspec.
+    #[cfg(target_os = "macos")]
+    for chunk in respelled.chunks(ADD_CHUNK) {
+        let mut args = vec!["update-index", "--add", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        git.ok(&args)?;
+    }
     git.ok(&["add", "-u"])?;
     Ok(())
+}
+
+/// macOS: take out of `files` the ones the index or `unheld` names in another
+/// spelling of the same file. git folds only ASCII letters and composes
+/// accents (`core.precomposeUnicode`); the volume folds every letter and
+/// both forms of an accent. Added, such a file would become its own twin, or
+/// be refused as a path outside the sparse definition. The volume is asked
+/// (same inode), so no folding rule is copied here. `git add -u` takes the
+/// tracked ones under their tracked name; returned are the new files of a
+/// respelled folder, under the folder's tracked name.
+#[cfg(target_os = "macos")]
+fn drop_respelled(
+    git: &Git,
+    worktree: &Path,
+    files: &mut Vec<String>,
+    unheld: &Excluded,
+) -> Result<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut respelled = Vec::new();
+    if files.iter().all(|f| f.is_ascii()) {
+        return Ok(respelled);
+    }
+    let id = |rel: &str| {
+        let md = fs::symlink_metadata(worktree.join(rel)).ok()?;
+        Some((md.dev(), md.ino()))
+    };
+    /// `rel`, then each folder it is in, the innermost first.
+    fn upward(rel: &str) -> impl Iterator<Item = &str> {
+        std::iter::successors(Some(rel), |p| p.rsplit_once('/').map(|(folder, _)| folder))
+    }
+    let index = listing(git, &["ls-files", "-z"])?;
+    let index: HashSet<&str> = index
+        .split(|b| *b == 0)
+        .filter_map(|n| std::str::from_utf8(n).ok())
+        .filter(|n| !n.is_ascii())
+        .collect();
+    let names: HashSet<&str> = index.iter().flat_map(|n| upward(n)).collect();
+    let tracked: BTreeMap<(u64, u64), &str> =
+        names.iter().filter_map(|n| Some((id(n)?, *n))).collect();
+    let excluded: HashSet<(u64, u64)> = unheld
+        .iter()
+        .filter_map(|(p, _)| id(std::str::from_utf8(p).ok()?))
+        .collect();
+    files.retain(|f| {
+        if f.is_ascii() || index.contains(f.as_str()) {
+            return true;
+        }
+        let ids: Vec<(&str, (u64, u64))> = upward(f).filter_map(|p| Some((p, id(p)?))).collect();
+        if ids.iter().any(|(_, i)| excluded.contains(i)) {
+            return false;
+        }
+        match ids.iter().find_map(|(p, i)| Some((*p, *tracked.get(i)?))) {
+            Some((p, name)) if p != name => {
+                if p != f {
+                    respelled.push(format!("{name}{}", &f[p.len()..]));
+                }
+                false
+            }
+            _ => true,
+        }
+    });
+    Ok(respelled)
 }
 
 /// Under `core.symlinks=false` git checks a mode-120000 entry out as a plain
@@ -4007,7 +4275,7 @@ fn drop_same_plaintext_siblings(
         let out = g.run(&["cat-file", "blob", &format!(":0:{p}")])?;
         Ok((out.status.success() && crypt::is_envelope(&out.stdout)).then_some(out.stdout))
     };
-    // Windows: `checkout` writes a name the sparse patterns keep out and
+    // Windows and macOS: `checkout` writes a name the sparse patterns keep out and
     // `rm` refuses one (exit 1); such a pair keeps the resolver's winner and
     // sibling.
     let unheld = excluded_here(g, &[their])?;
@@ -4242,8 +4510,8 @@ fn write_staged(path: &Path, bytes: &[u8], executable: Option<bool>) -> Result<(
 enum SiblingWrite {
     /// Written into the staging worktree at this rel: `add` it.
     Written(PathBuf),
-    /// Windows: put in the index only, at a name this computer cannot hold.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// Windows and macOS: put in the index only, at a name this computer cannot hold.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     IndexOnly,
     /// Not written: a symlink is on its staging path.
     Refused,

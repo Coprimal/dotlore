@@ -744,14 +744,25 @@ fn mirror_root(
     fs::create_dir_all(staging)?;
     // A held path whose live file was absent when it was held and still is
     // (a new Mac that lacks the file) keeps its staged blob: removing it
-    // would publish a deletion of the incoming version.
+    // would publish a deletion of the incoming version. So does one whose
+    // live file is still there in another letter case: a peer renamed it that
+    // way, and the rename waits with the hold.
+    let fold = |rel: &Path| rel.to_string_lossy().to_lowercase();
+    let folded: HashSet<String> = if holds.is_empty() {
+        HashSet::new()
+    } else {
+        want.keys()
+            .chain(&report.evicted)
+            .map(|rel| fold(rel))
+            .collect()
+    };
     let keep: HashSet<&Path> = want
         .keys()
         .map(PathBuf::as_path)
         .chain(
             holds
                 .iter()
-                .filter(|(_, e)| e.live.is_none())
+                .filter(|(rel, e)| e.live.is_none() || folded.contains(&fold(rel)))
                 .map(|(rel, _)| *rel),
         )
         .collect();
@@ -1181,7 +1192,7 @@ pub(crate) fn restore_state_to_root_codec(
             write_atomic_bytes(&state.bytes, state.executable, &root.join(rel))?;
             Ok(Restored::Written(rel.to_path_buf()))
         }
-        OnExisting::KeepBoth => write_restored_sibling(root, rel, state),
+        OnExisting::KeepBoth => write_restored_sibling(root, rel, state, false),
     }
 }
 
@@ -1263,8 +1274,14 @@ fn restore_check_state(root: &Path, rel: &Path, state: &FileState) -> Result<Che
 /// Write `state` to a new `<stem>.restored.<ext>`, `<stem>.restored.1.<ext>`,
 /// ... next to `rel`, never touching `rel` itself. `create_new` (`O_EXCL`)
 /// treats any existing name, a planted symlink included, as taken. Refuses
-/// envelope bytes, like [`write_atomic_bytes`].
-fn write_restored_sibling(root: &Path, rel: &Path, state: &FileState) -> Result<Restored> {
+/// envelope bytes, like [`write_atomic_bytes`]. With `reuse` a name that
+/// already holds `state` is the answer, so a retry writes nothing new.
+pub(crate) fn write_restored_sibling(
+    root: &Path,
+    rel: &Path,
+    state: &FileState,
+    reuse: bool,
+) -> Result<Restored> {
     refuse_envelope(&state.bytes, &root.join(rel))?;
     let name = Path::new(rel.file_name().unwrap_or_default());
     let stem = name.file_stem().unwrap_or_default().to_string_lossy();
@@ -1295,6 +1312,9 @@ fn write_restored_sibling(root: &Path, rel: &Path, state: &FileState) -> Result<
         {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                if reuse && current_state(&path)?.flatten().as_ref() == Some(state) {
+                    return Ok(Restored::Written(sibling));
+                }
                 n += 1;
                 continue;
             }
@@ -5270,7 +5290,7 @@ mod tests {
             bytes,
             executable: exec_bit(false),
         };
-        let out = write_restored_sibling(td.path(), Path::new("auth.json"), &state);
+        let out = write_restored_sibling(td.path(), Path::new("auth.json"), &state, false);
         assert!(!matches!(out, Ok(Restored::Written(_))), "{out:?}");
 
         assert_eq!(files(td.path()), Vec::<String>::new());

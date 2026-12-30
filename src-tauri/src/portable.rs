@@ -444,7 +444,7 @@ pub const CASE_COLLISION: NameIssue = NameIssue {
     reason: "differs from another name only in letter case",
 };
 
-/// The tree names a Windows worktree must never hold, as `/`-joined
+/// The tree names a worktree here must never hold, as `/`-joined
 /// prefixes of git's raw names: for each name, the shortest prefix whose
 /// last component has a [`name_issue`] or is not UTF-8 ([`NOT_UTF8`]), and
 /// both prefixes of every [`case_collisions`] pair among the remaining
@@ -453,7 +453,7 @@ pub const CASE_COLLISION: NameIssue = NameIssue {
 ///
 /// Built from the union of every tree a git command may write into a
 /// worktree, so the patterns of [`Excluded::sparse_checkout`] hold for all
-/// of them. Pure; only the Windows engine uses it.
+/// of them. The Windows and macOS engines use it ([`Excluded::here`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Excluded {
     prefixes: BTreeMap<Vec<u8>, NameIssue>,
@@ -462,14 +462,45 @@ pub struct Excluded {
 impl Excluded {
     /// The exclusions for `names`, git's raw `/`-joined tree or index names.
     pub fn of<'a>(names: impl IntoIterator<Item = &'a [u8]>) -> Excluded {
+        Excluded::by(names, component_issue, true)
+    }
+
+    /// What the volume of `worktree` (which holds a `.git`) cannot hold of
+    /// `names`. Windows: [`Excluded::of`]. macOS: a name that is not UTF-8,
+    /// which APFS refuses, and a case collision where the volume ignores
+    /// letter case; every name only NTFS refuses is held. Elsewhere: nothing.
+    pub fn here<'a>(worktree: &Path, names: impl IntoIterator<Item = &'a [u8]>) -> Excluded {
+        #[cfg(windows)]
+        {
+            let _ = worktree;
+            Excluded::of(names)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let case_blind = std::fs::symlink_metadata(worktree.join(".GIT")).is_ok();
+            Excluded::by(names, |_| None, case_blind)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let _ = (worktree, names.into_iter());
+            Excluded::default()
+        }
+    }
+
+    fn by<'a>(
+        names: impl IntoIterator<Item = &'a [u8]>,
+        issue: impl Fn(&str) -> Option<NameIssue>,
+        case_blind: bool,
+    ) -> Excluded {
         let mut found: BTreeMap<Vec<u8>, NameIssue> = BTreeMap::new();
         let mut plain: Vec<&str> = Vec::new();
         for name in names {
-            match first_issue(name) {
+            match first_issue(name, &issue) {
                 Some((end, issue)) => {
                     found.entry(name[..end].to_vec()).or_insert(issue);
                 }
-                None => plain.extend(std::str::from_utf8(name).ok()),
+                None if case_blind => plain.extend(std::str::from_utf8(name).ok()),
+                None => {}
             }
         }
         for (a, b) in case_collisions(plain) {
@@ -540,12 +571,15 @@ impl Excluded {
 
 /// The end of the shortest prefix of `name` whose last component cannot be
 /// held, with the reason.
-fn first_issue(name: &[u8]) -> Option<(usize, NameIssue)> {
+fn first_issue(
+    name: &[u8],
+    issue: impl Fn(&str) -> Option<NameIssue>,
+) -> Option<(usize, NameIssue)> {
     let mut end = 0;
     for component in name.split(|b| *b == b'/') {
         end += component.len();
         let issue = match std::str::from_utf8(component) {
-            Ok(s) => component_issue(s),
+            Ok(s) => issue(s),
             Err(_) => Some(NOT_UTF8),
         };
         if let Some(issue) = issue {

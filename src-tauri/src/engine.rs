@@ -254,7 +254,7 @@ impl TrackedPlan {
     /// walk as `mirror::walk` (none when the root is missing), and the staged
     /// include-list paths. Both leave out internals.
     fn walk(&self) -> Result<(Vec<(String, u64, bool)>, Vec<String>)> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let staged: Vec<String> = self
             .git
             .ok(&["ls-files", "-z"])?
@@ -262,10 +262,10 @@ impl TrackedPlan {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        // Windows: a name this computer cannot hold (the set `cannot_exist`
+        // Windows and macOS: a name this computer cannot hold (the set `cannot_exist`
         // reports: case collisions and non-UTF-8 names included, so judged
         // on git's raw bytes) is a notice line, never a file left `Pending`.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let staged: Vec<String> = {
             let out = self.git.run(&["ls-files", "-z"])?;
             if !out.status.success() {
@@ -280,7 +280,7 @@ impl TrackedPlan {
                 .split(|b| *b == 0)
                 .filter(|n| !n.is_empty())
                 .collect();
-            let unheld = crate::portable::Excluded::of(raw.iter().copied());
+            let unheld = crate::portable::Excluded::here(&self.git.repo, raw.iter().copied());
             raw.into_iter()
                 .filter(|n| unheld.issue(n).is_none())
                 .map(|n| String::from_utf8_lossy(n).into_owned())
@@ -921,10 +921,10 @@ pub struct Engine {
     held_waiting: Mutex<std::collections::HashMap<String, Vec<(PathBuf, String)>>>,
     /// Per-slug report lines, "`<rel>`: cannot exist on this computer
     /// (`<reason>`)", for the tree names and live files this computer
-    /// cannot hold (Windows). In memory only; see [`Engine::cannot_exist`].
+    /// cannot hold (Windows and macOS). In memory only; see [`Engine::cannot_exist`].
     cannot_exist: Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// Per-slug report lines for the peer bundles a cycle held because git
-    /// cannot take a name in them here (Windows), "`<rel>`: cannot exist on
+    /// cannot take a name in them here (Windows and macOS), "`<rel>`: cannot exist on
     /// this computer (`<reason>`), changes from `<device>` wait until it is
     /// renamed". In memory only; reported with [`Engine::cannot_exist`].
     held_bundles: Mutex<std::collections::HashMap<String, Vec<String>>>,
@@ -1698,7 +1698,7 @@ impl Engine {
         self.marks.remove(slug);
         self.stat_caches.remove(slug);
         let tracked = self.cfg.roots.iter().find(|r| r.slug == slug).cloned();
-        // Its report lines (Windows) go with it: a root added again under
+        // Its report lines (Windows and macOS) go with it: a root added again under
         // this slug starts with none.
         for map in [&self.cannot_exist, &self.held_bundles] {
             map.lock()
@@ -2364,7 +2364,7 @@ impl Engine {
     /// each, sorted: names in `main`'s tree it never writes, and live files
     /// it never stages; then one line per name that holds a peer's bundle
     /// back ("…, changes from `<device>` wait until it is renamed"). They
-    /// never stop the root's sync. Always empty off Windows.
+    /// never stop the root's sync. Always empty on Linux.
     pub fn cannot_exist(&self, slug: &str) -> Vec<String> {
         let mut lines = self
             .cannot_exist
@@ -2453,7 +2453,7 @@ impl Engine {
     /// Live files come from the same include-list walk as `mirror::walk`.
     /// Over-limit files never reach staging, so they are listed here as
     /// `TooLarge`. Staged paths with no live file (or a missing root) are
-    /// `Pending`, except, on Windows, a name this computer cannot hold, which
+    /// `Pending`, except, on Windows and macOS, a name this computer cannot hold, which
     /// is left out ([`Engine::cannot_exist`] reports it). A path with an
     /// incoming change in the held ledger is `Held`, whether or not its live
     /// file exists. A file a locked mirror
@@ -4245,7 +4245,7 @@ impl Engine {
         // From the ledger file, never from `facts`: a skipped cycle rebuilds
         // those from the clean mark, and the count must not flip `rev` there.
         self.held_count(slug).ok().hash(&mut h);
-        // Only when there are any (never off Windows), so a Mac key is
+        // Only when there are any (never on Linux), so a Mac key is
         // unchanged.
         let cannot_exist = self.cannot_exist(slug);
         if !cannot_exist.is_empty() {
@@ -4448,17 +4448,17 @@ impl Engine {
                 ahead.push(d);
             }
         }
-        // Windows: before any transaction starts, so a held bundle writes
+        // Windows and macOS: before any transaction starts, so a held bundle writes
         // nothing and every arm below (resume, merge, bootstrap) skips it.
         // The hold lines are kept once per cycle, merge aborts included.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let mut held = self.hold_refused(&repo, cloud, &key, &root.slug, &mut ahead);
 
         let (mut tx, to_merge) = match pending {
             Some(tx) => (tx, ahead),
             None if repo.has_main() => {
                 if ahead.is_empty() {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     {
                         self.note_held_bundles(&root.slug, held);
                         self.note_cannot_exist(&repo, &root.slug);
@@ -4474,7 +4474,7 @@ impl Engine {
             // readable bundle yet is normal, not an error.
             None => {
                 let Some((first, rest)) = ahead.split_first() else {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     self.note_held_bundles(&root.slug, held);
                     return Ok(RootStatus::Pending);
                 };
@@ -4486,10 +4486,10 @@ impl Engine {
         for d in &to_merge {
             match repo.merge_remote(&tx, d) {
                 Ok(_) => {}
-                // Windows: git stopped before merging anything of `d`'s head
+                // Windows and macOS: git stopped before merging anything of `d`'s head
                 // (the index is still the transaction's `HEAD`): that bundle
                 // is held like a refused one, and the other peers still merge.
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 Err(e) if e.downcast_ref::<crate::repo::MergeAborted>().is_some() => {
                     let why = e
                         .downcast_ref::<crate::repo::MergeAborted>()
@@ -4503,7 +4503,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.note_held_bundles(&root.slug, held);
         tx.set_target(&repo)?;
         let left = tx.apply(&repo, &self.home_dir);
@@ -4518,7 +4518,7 @@ impl Engine {
             return Ok(stalled(&root.slug, &tx));
         }
         tx.finalize(&repo)?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         self.note_cannot_exist(&repo, &root.slug);
         self.refuse_if_lost(cloud, &root.slug)?;
         repo.publish(cloud)?;
@@ -4567,11 +4567,11 @@ impl Engine {
         }
     }
 
-    /// Windows: keep `repo`'s [`Repo::cannot_exist`] as `slug`'s report
+    /// Windows and macOS: keep `repo`'s [`Repo::cannot_exist`] as `slug`'s report
     /// lines, logging them only when the list changed: a name that cannot
     /// exist here never stops the root's sync, so it is reported, not an
     /// `Error`. A list that cannot be read keeps the last one.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn note_cannot_exist(&self, repo: &Repo, slug: &str) {
         let lines: Vec<String> = match repo.cannot_exist() {
             Ok(list) => list
@@ -4600,13 +4600,13 @@ impl Engine {
         }
     }
 
-    /// Windows: drop from `ahead` each peer whose newest head this computer
+    /// Windows and macOS: drop from `ahead` each peer whose newest head this computer
     /// cannot merge at all ([`Repo::held_bundle`]): its bundle is held, not
     /// merged, and asked about again in every cycle that reaches here, so a
     /// newer bundle that renames the name merges as usual. A head whose
     /// tree cannot be read is held the same way. Returns the hold lines for
     /// [`Engine::note_held_bundles`]. Never writes to staging or the cloud.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn hold_refused(
         &self,
         repo: &Repo,
@@ -4639,9 +4639,9 @@ impl Engine {
         lines
     }
 
-    /// Windows: keep `lines` as `slug`'s hold lines ([`Engine::hold_refused`]
+    /// Windows and macOS: keep `lines` as `slug`'s hold lines ([`Engine::hold_refused`]
     /// and merge aborts), logging them only when they changed.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn note_held_bundles(&self, slug: &str, lines: Vec<String>) {
         let mut map = self
             .held_bundles
@@ -6263,9 +6263,9 @@ fn stalled(slug: &str, tx: &Transaction) -> RootStatus {
     }
 }
 
-/// Windows: how a hold line names peer `device` of `slug`: its device name,
+/// Windows and macOS: how a hold line names peer `device` of `slug`: its device name,
 /// else the first 8 characters of its id.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn peer_label(cloud: &Cloud, slug: &str, device: &str) -> String {
     cloud
         .device_name(slug, device)

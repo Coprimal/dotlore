@@ -108,7 +108,7 @@ pub fn resolve_index(
     let unheld = Unheld::read(git)?;
     let mut out = Vec::new();
     for (code, name) in unmerged(git)? {
-        // Only Windows lists a name that is not UTF-8 (see `parse_status`),
+        // Only Windows and macOS list a name that is not UTF-8 (see `parse_status`),
         // and it can hold none: settled in the index only.
         let live = match std::str::from_utf8(&name) {
             Ok(name) => resolve_one(git, &code, name, ours_win, loser_id8, &unheld)?,
@@ -124,14 +124,14 @@ pub fn resolve_index(
 /// A tracked file whose name merely contains `.conflict-` but does not carry a
 /// well-formed suffix is a user's own file, not a conflict.
 ///
-/// Windows: a conflict whose live path or sibling this computer cannot hold
+/// Windows and macOS: a conflict whose live path or sibling this computer cannot hold
 /// is not listed here, so it is never offered for resolution: resolving it
 /// would write that name. The device that can hold it resolves it.
 pub fn list(git: &Git) -> Result<Vec<Conflict>> {
     let names = raw(git, &["ls-files", "-z"])?;
     let fields = split_nul(&names);
-    #[cfg(windows)]
-    let unheld = Excluded::of(fields.iter().copied());
+    #[cfg(any(windows, target_os = "macos"))]
+    let unheld = Excluded::here(&git.repo, fields.iter().copied());
     let mut out = Vec::new();
     for field in fields {
         let Ok(s) = std::str::from_utf8(field) else {
@@ -142,7 +142,7 @@ pub fn list(git: &Git) -> Result<Vec<Conflict>> {
             continue;
         };
         if let Some(c) = parse_sibling(&p) {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if cannot_hold(&unheld, &c.live)
                 .or_else(|| unheld.issue(field))
                 .is_some()
@@ -155,11 +155,15 @@ pub fn list(git: &Git) -> Result<Vec<Conflict>> {
     Ok(out)
 }
 
-/// Windows: why `rel` cannot be held here, by its own name or by `unheld`.
-#[cfg(windows)]
+/// Windows and macOS: why `rel` cannot be held here, by its own name or by `unheld`.
+#[cfg(any(windows, target_os = "macos"))]
 fn cannot_hold(unheld: &Excluded, rel: &Path) -> Option<portable::NameIssue> {
     let name = portable::git_rel(rel);
-    portable::name_issue(&name).or_else(|| unheld.issue(name.as_bytes()))
+    #[cfg(windows)]
+    if let Some(issue) = portable::name_issue(&name) {
+        return Some(issue);
+    }
+    unheld.issue(name.as_bytes())
 }
 
 /// Record a user's resolution of `live` in the transaction worktree.
@@ -173,11 +177,11 @@ fn cannot_hold(unheld: &Excluded, rel: &Path) -> Option<portable::NameIssue> {
 /// committed sealed when `live` is Secret or its staged blob already is an
 /// envelope (sticky), unless `content` is an envelope itself.
 ///
-/// Windows: refused for a live path or sibling this computer cannot hold
+/// Windows and macOS: refused for a live path or sibling this computer cannot hold
 /// (see [`list`]); nothing is written.
 pub fn resolve(tx: &Transaction, live: &Path, siblings: &[PathBuf], content: &[u8]) -> Result<()> {
     let live_spec = pathspec(live)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let unheld = repo::excluded(&tx.git, &[])?;
         for rel in std::iter::once(live).chain(siblings.iter().map(PathBuf::as_path)) {
@@ -294,7 +298,7 @@ pub fn settle_presence(
         last_events(g, &tips[0], &nots)?,
         last_events(g, &tips[1], &nots)?,
     ];
-    // Windows: a name this computer cannot hold is settled in the index only.
+    // Windows and macOS: a name this computer cannot hold is settled in the index only.
     let unheld = repo::excluded_here(g, &[&tips[0], &tips[1]])?;
     let mut changed = Vec::new();
     for (rel, holder) in candidates {
@@ -359,7 +363,7 @@ fn last_events(g: &Git, tip: &str, nots: &[String]) -> Result<HashMap<PathBuf, L
 
 /// Make the index agree with the decision for one candidate. `holder` is
 /// the tip that still has `rel`; `deleter` is the commit of the deleting
-/// side's last event on it. With `index_only` (Windows, a name this
+/// side's last event on it. With `index_only` (Windows and macOS, a name this
 /// computer cannot hold) the worktree is never written: the holder's entry
 /// is added skip-worktree, or the entry is removed from the index.
 fn settle_path(
@@ -570,11 +574,11 @@ fn resolve_one(
             keep_mode(git, path, mode)?;
             Ok(Some(path.to_path_buf()))
         }
-        // Only our side has a blob; the worktree already holds it. Windows:
+        // Only our side has a blob; the worktree already holds it. Windows and macOS:
         // not after a merge into a scratch work tree (`repo::merge_into`),
         // so it is written from stage 2 first.
         "AU" | "UD" => {
-            if cfg!(windows) {
+            if cfg!(any(windows, target_os = "macos")) {
                 git.ok(&["checkout", "--ours", "--", &spec])?;
             }
             git.ok(&["add", "--", &spec])?;
@@ -598,7 +602,7 @@ fn resolve_one(
 }
 
 /// [`resolve_one`] for a conflicted name this computer cannot hold
-/// (Windows): the same table, settled in the index only. The winner's
+/// (Windows and macOS): the same table, settled in the index only. The winner's
 /// entry (with its stage's mode) and the loser's sibling (`100644`, the
 /// mode a fresh file gets on a Mac) are added skip-worktree and never
 /// written; a sibling this computer can hold is written like any other.
@@ -740,11 +744,12 @@ fn index_info(git: &Git, meta: String, name: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Windows: the conflicted index's raw names and stages, and the names in
+/// Windows and macOS: the conflicted index's raw names and stages, and the names in
 /// it this computer cannot hold. Empty elsewhere, where nothing is read and
 /// nothing is kept out.
 #[derive(Default)]
 struct Unheld {
+    worktree: PathBuf,
     names: Vec<Vec<u8>>,
     excluded: Excluded,
     /// `(mode, object)` of stages 1–3 of each unmerged name.
@@ -752,15 +757,18 @@ struct Unheld {
 }
 
 impl Unheld {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn read(_git: &Git) -> Result<Unheld> {
         Ok(Unheld::default())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn read(git: &Git) -> Result<Unheld> {
         let listing = raw(git, &["ls-files", "-s", "-z"])?;
-        let mut out = Unheld::default();
+        let mut out = Unheld {
+            worktree: git.repo.clone(),
+            ..Unheld::default()
+        };
         for record in split_nul(&listing) {
             // "<mode> <object> <stage>\t<name>"
             let Some(tab) = record.iter().position(|b| *b == b'\t') else {
@@ -776,14 +784,14 @@ impl Unheld {
             }
             out.names.push(name);
         }
-        out.excluded = Excluded::of(out.names.iter().map(Vec::as_slice));
+        out.excluded = Excluded::here(&git.repo, out.names.iter().map(Vec::as_slice));
         Ok(out)
     }
 
     /// Whether the conflicted `name` is one this computer cannot hold: no
     /// path form here, or excluded. Never elsewhere.
     fn keeps_out(&self, name: &str) -> bool {
-        cfg!(windows)
+        cfg!(any(windows, target_os = "macos"))
             && (portable::rel_path(name).is_err() || self.excluded.issue(name.as_bytes()).is_some())
     }
 
@@ -791,11 +799,14 @@ impl Unheld {
     /// its own name, or a collision with a name already in the index.
     /// Never elsewhere.
     fn keeps_out_sibling(&self, name: &[u8]) -> bool {
-        cfg!(windows)
+        cfg!(any(windows, target_os = "macos"))
             && (utf8_rel(name).is_none()
-                || Excluded::of(self.names.iter().map(Vec::as_slice).chain([name]))
-                    .issue(name)
-                    .is_some())
+                || Excluded::here(
+                    &self.worktree,
+                    self.names.iter().map(Vec::as_slice).chain([name]),
+                )
+                .issue(name)
+                .is_some())
     }
 
     /// `(mode, object)` of stage `n` (1–3) of the unmerged raw `name`.
@@ -827,7 +838,7 @@ fn unmerged(git: &Git) -> Result<Vec<(String, Vec<u8>)>> {
 /// `-z` records are `XY <path>` with no quoting; a rename or copy appends the
 /// original path as a bare extra record, which must not be read as a status.
 ///
-/// The name is kept as git wrote it: on Windows one this computer cannot
+/// The name is kept as git wrote it: on Windows and macOS one this computer cannot
 /// hold (`docs/a:b.md`, `docs\x.md`, a name that is not UTF-8) has no path
 /// form, and [`resolve_one`] settles it in the index only.
 fn parse_status(stdout: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
@@ -850,9 +861,9 @@ fn parse_status(stdout: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
             continue;
         }
         // `Git` takes `&str` argv, so a path we cannot decode could never be
-        // handed back to git to resolve it. Windows settles such a name in
+        // handed back to git to resolve it. Windows and macOS settle such a name in
         // the index only, through stdin.
-        if !cfg!(windows) && std::str::from_utf8(&f[3..]).is_err() {
+        if !cfg!(any(windows, target_os = "macos")) && std::str::from_utf8(&f[3..]).is_err() {
             bail!("non-utf8 unmerged path in git status");
         }
         out.push((code, f[3..].to_vec()));

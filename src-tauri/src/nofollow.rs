@@ -96,6 +96,8 @@ mod imp {
 
     extern "C" {
         fn openat(dirfd: i32, pathname: *const libc_c_char, flags: i32) -> i32;
+        #[cfg(target_os = "macos")]
+        fn unlinkat(dirfd: i32, pathname: *const libc_c_char, flags: i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
 
@@ -204,6 +206,24 @@ mod imp {
         } else {
             open_chain(root, rel, true)
         }
+    }
+
+    /// Delete the file `rel` under `root`. Every folder on the way is opened
+    /// without following a symlink; a symlink at `rel` itself is removed,
+    /// never what it points at. `NotFound` when the name is missing.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn remove_file(root: &Path, rel: &Path) -> io::Result<()> {
+        let invalid = |what| io::Error::new(ErrorKind::InvalidInput, what);
+        let name = rel
+            .file_name()
+            .ok_or_else(|| invalid("path has no file name"))?;
+        let dir = open_dir_nofollow(root, rel.parent().unwrap_or(Path::new("")))?;
+        let name =
+            CString::new(name.as_bytes()).map_err(|_| invalid("path component contains NUL"))?;
+        if unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// List `rel` through a no-follow directory fd. `None` is missing.
@@ -838,6 +858,9 @@ pub(crate) use imp::{
     is_unsafe_open, list_dir, open_chain, open_child, open_dir_nofollow, open_root_dir,
     read_dir_fd, set_blocking, O_NOFOLLOW, O_NONBLOCK,
 };
+
+#[cfg(target_os = "macos")]
+pub(crate) use imp::remove_file;
 
 #[cfg(windows)]
 pub(crate) use imp::{
