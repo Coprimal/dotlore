@@ -211,13 +211,18 @@ for arch in "${arches[@]}"; do
 	echo "==> building the $arch bundles"
 	# Rosetta runs no file with the AppImage mark (bytes 8-10 of the ELF header).
 	# The bundler clears it in linuxdeploy, but not in this plugin of it, which
-	# it downloads only when it is missing.
+	# it downloads (unpinned) only when it is missing. So put a pinned, checked
+	# release there with the mark cleared; the hash is of the file as published.
 	[ "$arch" != x86_64 ] || as_builder 'mkdir -p /build/Dotlore/cache/tauri && cd /build/Dotlore/cache/tauri
 		plugin=linuxdeploy-plugin-appimage.AppImage
-		if [ ! -s "$plugin" ]; then
-			curl --proto "=https" -fsSLo "$plugin.part" https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage
-			mv "$plugin.part" "$plugin"
+		release=1-alpha-20250213-1
+		sum=992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3
+		pinned="../$plugin.$release"
+		if ! echo "$sum  $pinned" | sha256sum --check --status 2>/dev/null; then
+			curl --proto "=https" -fsSLo "$pinned" "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/$release/linuxdeploy-plugin-appimage-x86_64.AppImage"
+			echo "$sum  $pinned" | sha256sum --check --quiet
 		fi
+		cp "$pinned" "$plugin"
 		chmod +x "$plugin"
 		printf "\0\0\0" | dd of="$plugin" bs=1 seek=8 conv=notrunc status=none'
 	as_builder 'cd /build/Dotlore/src
