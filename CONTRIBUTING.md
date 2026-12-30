@@ -224,7 +224,7 @@ Modules added for Linux support in `src-tauri/src/`:
 - The tray item has no tooltip (AppIndicator has none); a click opens the menu.
 - There is no iCloud: upload status and placeholder download are macOS only, and iCloud Drive is not offered.
 - Publishing needs hard links or an atomic no-replace rename (`renameat2` with `RENAME_NOREPLACE`) in the cloud folder; a folder with neither cannot be used. Virtual mounts such as GNOME's Google Drive (gvfs) or pCloud's drive are not suggested and often lack both.
-- File watching uses inotify, and the watcher never follows symlinks. A project folder or cloud `dotlore` folder that is itself a symlink is polled every 30 s instead. A very large tree can exceed `fs.inotify.max_user_watches`; that folder then falls back to polling (raise the sysctl).
+- File watching uses inotify, and the watcher never follows symlinks. A project folder or cloud `dotlore` folder that is itself a symlink is polled every 30 s instead. A very large tree can exceed `fs.inotify.max_user_watches`, and a folder may hold a directory you cannot read (a container's data folder); that project then falls back to polling every 30 s, and watching it is tried again every 10 minutes (for the quota, raise the sysctl).
 - A screen locker that tells neither logind nor a ScreenSaver interface, such as plain `i3lock`, is not detected.
 - An AppImage passes its own library paths (`LD_LIBRARY_PATH`, `GTK_PATH`, …) to what it opens through `xdg-open` (file manager, browser), which can misbehave on some distributions. The deb and rpm do not.
 - A `%` in the install path may keep some desktops from launching the autostart entry, and after moving an AppImage file "Start at login" has to be turned off and on again.

@@ -183,6 +183,61 @@ struct Live {
     since: Option<Instant>,
 }
 
+/// The `wanted` set a watcher was built for. Taken before the build, so a
+/// path replaced during it no longer matches.
+struct Built {
+    paths: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    idents: Vec<Option<Ident>>,
+}
+
+impl Built {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            idents: paths.iter().map(|p| ident(p)).collect(),
+            paths,
+        }
+    }
+}
+
+/// Which directory a path names: device, inode and birth time, since a new
+/// directory often gets the inode of the one just deleted.
+#[cfg(target_os = "linux")]
+type Ident = (u64, u64, Option<std::time::SystemTime>);
+
+#[cfg(target_os = "linux")]
+fn ident(p: &Path) -> Option<Ident> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(p).ok()?;
+    Some((md.dev(), md.ino(), md.created().ok()))
+}
+
+/// Whether the watcher has to be built again for `wanted`. A path it could
+/// not watch is retried every cycle.
+#[cfg(not(target_os = "linux"))]
+fn outdated(wanted: &[PathBuf], _built: &Built, live: &Live, _now: Instant) -> bool {
+    wanted != live.paths
+}
+
+/// The same on Linux, where a build walks every tree and one unreadable
+/// folder or a full quota fails a whole root: such a path is retried only
+/// every [`LIGHT_SWEEP`], and [`POLL`] covers it meanwhile. And inotify
+/// watches a directory rather than its path, so a root deleted or moved and
+/// made again (a fresh clone) needs a new watch.
+#[cfg(target_os = "linux")]
+fn outdated(wanted: &[PathBuf], built: &Built, live: &Live, now: Instant) -> bool {
+    let Some(since) = live.since else {
+        return true;
+    };
+    wanted != built.paths
+        || wanted
+            .iter()
+            .map(|p| ident(p))
+            .ne(built.idents.iter().copied())
+        || (wanted != live.paths && now.duration_since(since) >= LIGHT_SWEEP)
+}
+
 /// Something a UI or a signal handler asks the daemon to do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
@@ -247,9 +302,12 @@ pub fn run(
         &live,
         &mut memo,
     );
+    // Compared below instead of `live.paths`, which leaves out unwatchable
+    // paths: retrying one of those must not drop the clean marks.
+    let mut built = Built::new(wanted);
     rebuild(
         &tx,
-        &wanted,
+        &built.paths,
         &filters,
         &base,
         &gens,
@@ -258,10 +316,6 @@ pub fn run(
     );
     clear_marks(&engine);
     let mut sweeps = Sweeps::new(&slugs(&engine), Instant::now());
-    // The `wanted` set the watcher was last built for. Compared instead of
-    // `live.paths`, which leaves out unwatchable paths: retrying one of those
-    // every cycle must not drop the clean marks every cycle.
-    let mut built_for = wanted;
     let mut filtering = filters;
     on_status(status);
     on_cycle(false);
@@ -321,20 +375,20 @@ pub fn run(
             &live,
             &mut memo,
         );
-        if wanted != live.paths || filters != filtering {
-            if wanted != built_for || filters != filtering {
+        if outdated(&wanted, &built, &live, Instant::now()) || filters != filtering {
+            if wanted != built.paths || filters != filtering {
                 clear_marks(&engine);
             }
+            built = Built::new(wanted);
             rebuild(
                 &tx,
-                &wanted,
+                &built.paths,
                 &filters,
                 &base,
                 &gens,
                 &mut watcher,
                 &mut live,
             );
-            built_for = wanted;
             filtering = filters;
         }
         on_status(status);
@@ -651,7 +705,7 @@ fn release(watcher: &mut Option<RecommendedWatcher>, gens: &Gens) {
 /// in that window wakes nothing, but the rebuild dirties all, so the next cycle,
 /// at most [`POLL`] away, runs every root's mirror pass. A path that cannot be watched is left out of `live.paths` rather
 /// than reported — the root's own `RootMissing` status already says it — and
-/// is retried next cycle because the sets then differ.
+/// is retried later (see [`outdated`]).
 ///
 /// The callback bumps `gens` for every event it lets through. Every rebuild
 /// also dirties all: a fresh stream drops events for a moment, so no pair
@@ -1529,6 +1583,63 @@ mod tests {
             &mut live,
         );
         assert_eq!(live.paths, [root]);
+    }
+
+    /// Watch `paths` unfiltered, as `run` does.
+    #[cfg(target_os = "linux")]
+    fn watch_all(paths: &[&Path]) -> (Built, Live, Option<RecommendedWatcher>) {
+        let built = Built::new(paths.iter().map(|p| p.to_path_buf()).collect());
+        let (tx, _rx) = mpsc::channel();
+        let (mut watcher, mut live) = (None, Live::default());
+        rebuild(
+            &tx,
+            &built.paths,
+            &Filters::new(),
+            Path::new("/nonexistent-dotlore-base"),
+            &Gens::default(),
+            &mut watcher,
+            &mut live,
+        );
+        (built, live, watcher)
+    }
+
+    /// One folder inotify may not read, or a full quota, fails a whole root.
+    /// Each rebuild walks every root and stops every watcher skip.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_that_cannot_be_watched_is_not_retried_every_cycle() {
+        let td = TempDir::new().unwrap();
+        let missing = td.path().join("missing");
+        let (built, live, _watcher) = watch_all(&[td.path(), &missing]);
+        assert_eq!(live.paths, [td.path()]);
+
+        let since = live.since.unwrap();
+        let retry = |after| outdated(&built.paths, &built, &live, since + after);
+        assert!(!retry(POLL));
+        assert!(retry(LIGHT_SWEEP));
+    }
+
+    /// inotify watches the directory, not its path: after a re-clone between
+    /// two cycles the watcher still holds the deleted one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recreated_root_is_watched_again() {
+        let td = TempDir::new().unwrap();
+        let (gone, moved) = (td.path().join("gone"), td.path().join("moved"));
+        for (root, replace) in [
+            (&gone, (|p| fs::remove_dir(p).unwrap()) as fn(&Path)),
+            (&moved, |p| fs::rename(p, p.with_extension("old")).unwrap()),
+        ] {
+            fs::create_dir(root).unwrap();
+            let (built, live, _watcher) = watch_all(&[root]);
+            let now = live.since.unwrap();
+            assert!(!outdated(&built.paths, &built, &live, now));
+            // Birth times come from a clock that moves every few ms.
+            thread::sleep(Duration::from_millis(50));
+            replace(root);
+            fs::create_dir(root).unwrap();
+            assert!(outdated(&built.paths, &built, &live, now), "{root:?}");
+        }
     }
 
     /// A symlink in a project or the cloud folder may point at `/`.
