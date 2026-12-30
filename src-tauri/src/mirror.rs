@@ -747,7 +747,7 @@ fn mirror_root(
     // would publish a deletion of the incoming version. So does one whose
     // live file is still there in another letter case: a peer renamed it that
     // way, and the rename waits with the hold.
-    let fold = |rel: &Path| rel.to_string_lossy().to_lowercase();
+    let fold = |rel: &Path| crate::portable::git_rel(rel).to_lowercase();
     let folded: HashSet<String> = if holds.is_empty() {
         HashSet::new()
     } else {

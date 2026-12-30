@@ -2743,7 +2743,7 @@ impl Transaction {
         let Some(pre) = self.j.pre.as_deref() else {
             return Ok(());
         };
-        let name = rel.to_string_lossy().to_lowercase();
+        let name = crate::portable::git_rel(rel).to_lowercase();
         if self
             .codec()
             .is_some_and(|c| c.is_secret(rel) || c.is_secret(Path::new(&name)))
@@ -2752,7 +2752,7 @@ impl Transaction {
         }
         for rev in [Some(pre), self.j.target.as_deref()].into_iter().flatten() {
             for (_, twin) in repo.ls_tree(rev)? {
-                if twin.to_string_lossy().to_lowercase() != name {
+                if crate::portable::git_rel(&twin).to_lowercase() != name {
                     continue;
                 }
                 let sealed = match blob_at(&repo.git, rev, &twin)? {
