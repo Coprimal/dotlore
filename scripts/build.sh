@@ -83,7 +83,7 @@ if [ "$(uname -s)" = "Linux" ]; then
 	# everywhere, so it is the default; an exported value still wins.
 	export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
 
-	# Two repairs the bundler has no setting for, so the image is unpacked and
+	# Three repairs the bundler has no setting for, so the image is unpacked and
 	# packed again with the plugin the bundler downloaded:
 	# - libwayland goes. linuxdeploy bundles the build machine's copy, older than
 	#   what a newer host's Mesa needs: on Ubuntu 26.04 (Wayland) the web process
@@ -91,6 +91,9 @@ if [ "$(uname -s)" = "Linux" ]; then
 	# - The bundled xdg-open drops the variables the AppImage sets for itself.
 	#   With them the host programs it starts load the image's old libraries and
 	#   fail, so no folder or link opens.
+	# - AppRun starts through /bin/bash and drops LD_LIBRARY_PATH. The restart
+	#   after an update passes on the old image's, and with its libraries the
+	#   `env` of Ubuntu 26.04 (linked to libsystemd) fails: the app never reopens.
 	# Repacking voids the signature: a signed image is signed again.
 	repair_appimage() {
 		local image="$1" work
@@ -107,6 +110,7 @@ if [ "$(uname -s)" = "Linux" ]; then
 		rm -f "$work"/squashfs-root/usr/lib/libwayland-*
 		sed -i '1a unset LD_LIBRARY_PATH PYTHONHOME PYTHONPATH PERLLIB QT_PLUGIN_PATH GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_SYSTEM_PATH_1_0 GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_IM_MODULE_FILE GTK_THEME GDK_BACKEND GDK_PIXBUF_MODULE_FILE GIO_EXTRA_MODULES APPDIR APPIMAGE' \
 			"$work/squashfs-root/usr/bin/xdg-open"
+		sed -i '1c #!/bin/bash\nunset LD_LIBRARY_PATH' "$work/squashfs-root/AppRun"
 		chmod -R a+rX "$work/squashfs-root"
 		OUTPUT="$work/out.AppImage" ARCH="$(uname -m)" "${no_key[@]}" \
 			"${XDG_CACHE_HOME:-$HOME/.cache}/tauri/linuxdeploy-plugin-appimage.AppImage" \
