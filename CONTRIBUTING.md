@@ -129,7 +129,7 @@ pnpm build                 # AppImage, .deb and .rpm
 pnpm build --bundles deb   # one format
 ```
 
-The bundles land in `<target>/release/bundle/{appimage,deb,rpm}/`; `<target>` is `src-tauri/target` unless `.cargo/config.toml` says otherwise. Export `TAURI_SIGNING_PRIVATE_KEY` and `_PASSWORD` as for a macOS build: without them the bundles are written and the build then fails at signing. The Tauri bundler downloads the AppImage tooling on the first build. `scripts/build.sh` runs that tooling unpacked, so it needs no FUSE: it exports `APPIMAGE_EXTRACT_AND_RUN=1` unless the variable is already set. On Debian and Ubuntu the AppImage step also needs `dpkg-architecture` (package `dpkg-dev`, which `build-essential` brings in). Tests run natively with `pnpm test`.
+The bundles land in `<target>/release/bundle/{appimage,deb,rpm}/`; `<target>` is `src-tauri/target` unless `.cargo/config.toml` says otherwise. Export `TAURI_SIGNING_PRIVATE_KEY` and `_PASSWORD` as for a macOS build: without them the bundles are written and the build then fails at signing. The Tauri bundler downloads the AppImage tooling on the first build. `scripts/build.sh` runs that tooling unpacked, so it needs no FUSE: it exports `APPIMAGE_EXTRACT_AND_RUN=1` unless the variable is already set. It then packs the AppImage again, and signs it again if it was signed: without the bundled `libwayland-*`, which leaves the window blank on a distribution with a newer Mesa (seen on Ubuntu 26.04), and with an `xdg-open` that drops the AppImage's own library paths, which break the host programs it starts. On Debian and Ubuntu the AppImage step also needs `dpkg-architecture` (package `dpkg-dev`, which `build-essential` brings in). Tests run natively with `pnpm test`.
 
 Verified on Debian 13 x86_64 with Rust 1.101 (the minimum stays 1.89): `Dotlore_<v>_amd64.AppImage` (about 97 MB), `Dotlore_<v>_amd64.deb` and `Dotlore-<v>-1.x86_64.rpm` (about 10 MB each), plus a `.sig` for each when the updater key is exported.
 
@@ -226,10 +226,8 @@ Modules added for Linux support in `src-tauri/src/`:
 - Publishing needs hard links or an atomic no-replace rename (`renameat2` with `RENAME_NOREPLACE`) in the cloud folder; a folder with neither cannot be used. Virtual mounts such as GNOME's Google Drive (gvfs) or pCloud's drive are not suggested and often lack both.
 - File watching uses inotify, and the watcher never follows symlinks. A project folder or cloud `dotlore` folder that is itself a symlink is polled every 30 s instead. A very large tree can exceed `fs.inotify.max_user_watches`, and a folder may hold a directory you cannot read (a container's data folder); that project then falls back to polling every 30 s, and watching it is tried again every 10 minutes (for the quota, raise the sysctl).
 - A screen locker that tells neither logind nor a ScreenSaver interface, such as plain `i3lock`, is not detected.
-- An AppImage passes its own library paths (`LD_LIBRARY_PATH`, `GTK_PATH`, …) to what it opens through `xdg-open` (file manager, browser), which can misbehave on some distributions. The deb and rpm do not.
 - A `%` in the install path may keep some desktops from launching the autostart entry, and after moving an AppImage file "Start at login" has to be turned off and on again.
-- aarch64 builds from the same code but is untested.
-- Not tried on a real desktop session, on Wayland or across a real suspend: testing ran under Xvfb with private D-Bus buses, and lock and sleep against a fake logind. Installing an update is untested too, as there is no Linux release yet.
+- Tried on one real desktop: Ubuntu 26.04, GNOME on Wayland, arm64 (AppImage and deb: window, tray, sync, screen lock). x86_64 has only run under Xvfb with private D-Bus buses. A real suspend and installing an update are untested; there is no Linux release yet.
 
 ## Invariants
 

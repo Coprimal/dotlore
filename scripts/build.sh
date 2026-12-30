@@ -83,6 +83,40 @@ if [ "$(uname -s)" = "Linux" ]; then
 	# everywhere, so it is the default; an exported value still wins.
 	export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
 
+	# Two repairs the bundler has no setting for, so the image is unpacked and
+	# packed again with the plugin the bundler downloaded:
+	# - libwayland goes. linuxdeploy bundles the build machine's copy, older than
+	#   what a newer host's Mesa needs: on Ubuntu 26.04 (Wayland) the web process
+	#   dies with EGL_BAD_PARAMETER and the window stays blank.
+	# - The bundled xdg-open drops the variables the AppImage sets for itself.
+	#   With them the host programs it starts load the image's old libraries and
+	#   fail, so no folder or link opens.
+	# Repacking voids the signature: a signed image is signed again.
+	repair_appimage() {
+		local image="$1" work
+		work="$(mktemp -d "$bundle_dir/appimage/repack.XXXXXX")"
+		(cd "$work" && "$image" --appimage-extract >/dev/null)
+		rm -f "$work"/squashfs-root/usr/lib/libwayland-*
+		sed -i '1a unset LD_LIBRARY_PATH PYTHONHOME PYTHONPATH PERLLIB QT_PLUGIN_PATH GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_SYSTEM_PATH_1_0 GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_IM_MODULE_FILE GTK_THEME GDK_BACKEND GDK_PIXBUF_MODULE_FILE GIO_EXTRA_MODULES APPDIR APPIMAGE' \
+			"$work/squashfs-root/usr/bin/xdg-open"
+		chmod -R a+rX "$work/squashfs-root"
+		OUTPUT="$work/out.AppImage" ARCH="$(uname -m)" \
+			"${XDG_CACHE_HOME:-$HOME/.cache}/tauri/linuxdeploy-plugin-appimage.AppImage" \
+			--appdir "$work/squashfs-root"
+		mv "$work/out.AppImage" "$image"
+		rm -rf "$work"
+		[ -e "$image.sig" ] || return 0
+		rm "$image.sig"
+		# `tauri build` also takes a path in TAURI_SIGNING_PRIVATE_KEY; `signer
+		# sign` reads that variable as the key itself.
+		if [ -f "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+			TAURI_SIGNING_PRIVATE_KEY_PATH="$TAURI_SIGNING_PRIVATE_KEY" \
+				env -u TAURI_SIGNING_PRIVATE_KEY "$tauri" signer sign "$image" >/dev/null
+		else
+			"$tauri" signer sign "$image" >/dev/null
+		fi
+	}
+
 	# The status is kept, not left to set -e: without the updater key the CLI
 	# writes the bundles and then fails at signing, and the paths of what it did
 	# write are still worth printing.
@@ -108,6 +142,9 @@ if [ "$(uname -s)" = "Linux" ]; then
 			fi
 			echo "note: not produced: $bundle_dir/$kind/*.$suffix" >&2
 			continue
+		fi
+		if [ "$kind" = appimage ]; then
+			repair_appimage "${found[0]}"
 		fi
 		echo "built ${found[0]}"
 		# Only the AppImage signature is expected: it is what the updater
