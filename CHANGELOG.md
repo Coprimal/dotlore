@@ -1,3 +1,21 @@
+## v0.14.0 (2026-12-30)
+
+### Platform
+
+- **Dotlore for Linux.** The same app now runs on Linux desktops with GTK 3 and WebKitGTK 4.1 (Ubuntu 22.04+, Debian 12+, Fedora 39+), on x86_64 and aarch64. Pick the AppImage, the `.deb` or the `.rpm` from the release, named `Dotlore-linux-<arch>`. The deb and rpm install `git` for you; with the AppImage, install `git` yourself. The packages are not code-signed. It has been tried on Ubuntu 26.04 with GNOME; other desktops and the `.rpm` are untested. A Mac, a Windows PC and a Linux computer can share one cloud folder. [#cf1a99bb](https://github.com/Coprimal/dotlore/commit/cf1a99bb) [#62dd2f37](https://github.com/Coprimal/dotlore/commit/62dd2f37) [#c35f8efe](https://github.com/Coprimal/dotlore/commit/c35f8efe) [#d16276b1](https://github.com/Coprimal/dotlore/commit/d16276b1) [#afbd3819](https://github.com/Coprimal/dotlore/commit/afbd3819)
+- **Linux app shell.** A tray icon, start at login, and the lock policy that locks sensitive files when the screen locks or the computer sleeps. On a desktop without tray icons, such as stock GNOME, Dotlore keeps syncing, and launching it again brings its window back. [#62dd2f37](https://github.com/Coprimal/dotlore/commit/62dd2f37) [#04603fc1](https://github.com/Coprimal/dotlore/commit/04603fc1) [#d0c90d5e](https://github.com/Coprimal/dotlore/commit/d0c90d5e) [#30ff26ae](https://github.com/Coprimal/dotlore/commit/30ff26ae)
+- **Updates on Linux.** The AppImage updates itself in place and reopens. A `.deb` or `.rpm` install downloads the new package and asks for an administrator password. [#e27e557c](https://github.com/Coprimal/dotlore/commit/e27e557c) [#2e7b369a](https://github.com/Coprimal/dotlore/commit/2e7b369a)
+- **Cloud folders on Linux.** Sync folders found in your home (Dropbox, OneDrive, Nextcloud, Syncthing's `~/Sync` and others) are suggested, and you can pick any other folder. Linux has no iCloud, so iCloud Drive is not offered. [#62dd2f37](https://github.com/Coprimal/dotlore/commit/62dd2f37) [#abda994b](https://github.com/Coprimal/dotlore/commit/abda994b)
+
+### Sync
+
+- **Files whose names differ only in letter case stay apart on a Mac.** `Notes.md` and `notes.md` can both exist on Linux, but not on a usual Mac disk. The Mac now lists the second name under Notices and does not write it, so one file no longer lands on top of the other, and nothing is deleted from your other computers. An edit made on the Mac to such a file waits until one of the two is renamed or deleted on the other computer, and is then kept beside it as `<name>.restored.<ext>` when the other version lands; for a sensitive file it is kept in the trash only. [#abaf8cbf](https://github.com/Coprimal/dotlore/commit/abaf8cbf) [#b57b83a3](https://github.com/Coprimal/dotlore/commit/b57b83a3)
+- **The same edits are kept on Windows.** An edit to a file whose name collides with another by letter case is kept as a `.restored` copy there too. [#abaf8cbf](https://github.com/Coprimal/dotlore/commit/abaf8cbf) [#991e8cbd](https://github.com/Coprimal/dotlore/commit/991e8cbd)
+
+### Desktop app
+
+- **Wording follows Linux too.** On Linux the window says "this computer" and "your other computers" and shows Linux paths; on a Mac and a PC it reads as before. [#abda994b](https://github.com/Coprimal/dotlore/commit/abda994b)
+
 ## v0.13.0 (2026-12-12)
 
 ### Projects
