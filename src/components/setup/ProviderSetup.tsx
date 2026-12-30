@@ -1,5 +1,5 @@
 import { ProviderChooser } from "@/components/setup/ProviderChooser";
-import { tagline } from "@/lib/os";
+import { cloudFolderExamples, tagline } from "@/lib/os";
 
 export function ProviderSetup() {
   return (
@@ -11,8 +11,7 @@ export function ProviderSetup() {
           </h1>
           <p className="text-sm text-muted-foreground">{tagline()}</p>
           <p className="text-sm text-muted-foreground">
-            Dotlore syncs through a folder you already sync — iCloud Drive,
-            Google Drive, or any other.
+            {`Dotlore syncs through a folder you already sync — ${cloudFolderExamples()}, or any other.`}
           </p>
         </div>
         <ProviderChooser />

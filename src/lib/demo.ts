@@ -1,4 +1,4 @@
-import { computer } from "./os";
+import { computer, isLinux } from "./os";
 import type {
   ConflictView,
   EncryptionStatus,
@@ -68,6 +68,9 @@ export const DEMO_ROOT: RootRow = {
 
 export const DEMO_ROOTS: RootRow[] = [DEMO_ROOT];
 
+/** The made-up other device. */
+const DEMO_PEER = isLinux ? "Studio PC" : "Studio Mac";
+
 const DEMO_TEXTS: Record<string, string> = {
   "CLAUDE.md":
     "# demo-app\n\nNotes for the coding agent.\n\n- Use pnpm for every script\n- Keep commits small\n",
@@ -105,13 +108,13 @@ export const DEMO_ENTRIES: EntryView[] = [
   { key: "docs/", kind: "directory", covering: [] },
 ];
 
-/** One conflict on `CLAUDE.md`, with its sibling from another Mac. */
+/** One conflict on `CLAUDE.md`, with its sibling from another device. */
 export const DEMO_CONFLICTS: ConflictView[] = [
   {
     live: "CLAUDE.md",
     sibling: "CLAUDE.conflict-1a2b3c4d-9f8e7d6.md",
     loserId8: "1a2b3c4d",
-    loserName: "Studio Mac",
+    loserName: DEMO_PEER,
     loserIsMe: false,
   },
 ];
@@ -131,7 +134,7 @@ export const DEMO_ENCRYPTION: EncryptionStatus = {
   settings_merged: true,
   cloud_has_peer_data: true,
   epoch_id: "demo-epoch",
-  enabled_by: "Studio Mac",
+  enabled_by: DEMO_PEER,
   key_cached: false,
 };
 

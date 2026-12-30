@@ -1066,7 +1066,7 @@ export const GIT_INSTALL_CMD = gitInstallCopy();
 export const GIT_MISSING_BANNER = gitMissingBanner();
 
 function tildePath(path: string): string {
-  return path.replace(/^\/Users\/[^/]+/, "~");
+  return path.replace(/^\/(?:Users|home)\/[^/]+/, "~");
 }
 
 export function SettingsPopover() {

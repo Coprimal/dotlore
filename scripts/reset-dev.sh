@@ -26,6 +26,24 @@ BUNDLE_PATHS=(
 	"$HOME/Library/Preferences/$BUNDLE_ID.plist"
 	"$HOME/Library/Saved Application State/$BUNDLE_ID.savedState"
 )
+# The Linux counterparts: Tauri/WebKitGTK data and cache, keyed by the bundle
+# identifier like the macOS ones, and the start-at-login entry. Never
+# <data>/dotlore, which is the installed app's state. A relative XDG variable is
+# ignored, as the XDG spec requires.
+LINUX_PATHS=()
+if [ "$(uname -s)" = "Linux" ]; then
+	xdg() {
+		case "$1" in
+		/*) printf '%s' "$1" ;;
+		*) printf '%s' "$HOME/$2" ;;
+		esac
+	}
+	LINUX_PATHS=(
+		"$(xdg "${XDG_DATA_HOME:-}" .local/share)/$BUNDLE_ID"
+		"$(xdg "${XDG_CACHE_HOME:-}" .cache)/$BUNDLE_ID"
+		"$(xdg "${XDG_CONFIG_HOME:-}" .config)/autostart/$BUNDLE_ID.desktop"
+	)
+fi
 CFG="$HOME_DIR/config.json"
 
 YES=0
@@ -135,3 +153,7 @@ if [ "$YES" -eq 1 ]; then
 	launchctl bootout "gui/$(id -u)/dev.dinhanhthi.dotlore" >/dev/null 2>&1 || true
 fi
 consider "$PLIST"
+# ${array[@]+…}: bash 3.2 treats an empty array as unbound under set -u.
+for path in ${LINUX_PATHS[@]+"${LINUX_PATHS[@]}"}; do
+	consider "$path"
+done

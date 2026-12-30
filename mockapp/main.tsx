@@ -2,6 +2,7 @@ import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import { App } from "@/App";
+import { isMac } from "@/lib/os";
 import { applyTheme, readTheme } from "@/lib/theme";
 
 import { ScenarioPicker } from "./components/ScenarioPicker";
@@ -39,7 +40,7 @@ function Root() {
     <div className="flex h-svh w-full overflow-hidden">
       <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
         <App key={remountKey} />
-        <TrafficLights />
+        {isMac ? <TrafficLights /> : null}
       </div>
       <ScenarioPicker activeId={activeId} onApply={handleApply} />
     </div>

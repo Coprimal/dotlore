@@ -48,6 +48,20 @@ describe("serviceLabel", () => {
     ["G:\\My Drive\\sync", "Google Drive"],
     ["D:\\MEGA", "MEGA"],
     ["/Users/me/iCloudDrive", "iCloudDrive"],
+    ["/Users/me/Sync", "Sync"],
+    ["/home/me/OneDrive", "OneDrive"],
+    ["/home/me/OneDrive - Contoso/sync", "OneDrive"],
+    ["/home/me/Dropbox/dotlore", "Dropbox"],
+    ["/home/me/Google Drive", "Google Drive"],
+    ["/home/me/Nextcloud/dotlore", "Nextcloud"],
+    ["/home/me/ownCloud", "ownCloud"],
+    ["/home/me/MEGA/sync", "MEGA"],
+    ["/home/me/Seafile/sync", "Seafile"],
+    ["/home/me/SynologyDrive", "Synology Drive"],
+    ["/home/me/kDrive", "kDrive"],
+    ["/home/me/Tresorit", "Tresorit"],
+    ["/home/me/Sync/dotlore", "Syncthing"],
+    ["/home/me/notes/dotlore", "dotlore"],
   ])("labels %s as %s", (path, label) => {
     expect(serviceLabel(path)).toBe(label);
   });

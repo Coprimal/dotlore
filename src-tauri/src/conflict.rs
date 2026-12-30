@@ -390,7 +390,12 @@ fn settle_path(
                 .ok_or_else(|| anyhow!("{} is not in {holder}", rel.display()))?;
             add_index_only(g, &mode, &object, portable::git_rel(rel).as_bytes())?;
         } else {
-            g.ok(&["checkout", "--end-of-options", holder, "--", &spec])?;
+            // git 2.34 (Ubuntu 22.04) rejects `--end-of-options` on checkout.
+            // A resolved object name cannot be read as an option.
+            let commit = g
+                .rev(&format!("{holder}^{{commit}}"))
+                .ok_or_else(|| anyhow!("{holder} is not a commit"))?;
+            g.ok(&["checkout", &commit, "--", &spec])?;
         }
         return Ok(true);
     }

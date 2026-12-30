@@ -2002,8 +2002,10 @@ impl Repo {
         let Some(codec) = self.codec.as_ref() else {
             #[cfg(target_os = "macos")]
             const NO_KEY: &str = "no key is set up on this Mac";
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
             const NO_KEY: &str = "no key is set up on this PC";
+            #[cfg(target_os = "linux")]
+            const NO_KEY: &str = "no key is set up on this computer";
             for rel in ledger.keys() {
                 out.waiting.push((rel.clone(), NO_KEY.to_string()));
             }
@@ -4136,8 +4138,10 @@ fn held_reason(codec: &mirror::Codec) -> String {
     } else {
         #[cfg(target_os = "macos")]
         const OTHER_KEY: &str = "sealed to a key this Mac does not have";
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         const OTHER_KEY: &str = "sealed to a key this PC does not have";
+        #[cfg(target_os = "linux")]
+        const OTHER_KEY: &str = "sealed to a key this computer does not have";
         OTHER_KEY.to_string()
     }
 }

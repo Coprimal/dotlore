@@ -27,18 +27,51 @@ mod imp {
 
     use super::{listing_replace_hook, replace_hook};
 
-    // Darwin / Linux open(2) flags. Dotlore is Mac-only; Linux values keep
-    // the helper honest if someone builds the crate elsewhere.
+    // Darwin / Linux open(2) flags. On Linux `O_NOFOLLOW` and `O_DIRECTORY`
+    // depend on the architecture, and a wrong value silently follows links,
+    // so an architecture not listed here does not build.
     #[cfg(target_os = "macos")]
     pub(crate) const O_NOFOLLOW: i32 = 0x0100;
     #[cfg(target_os = "macos")]
     const O_DIRECTORY: i32 = 0x0010_0000;
     #[cfg(target_os = "macos")]
     const O_CLOEXEC: i32 = 0x0100_0000;
-    #[cfg(target_os = "linux")]
-    pub(crate) const O_NOFOLLOW: i32 = 0x20000;
-    #[cfg(target_os = "linux")]
-    const O_DIRECTORY: i32 = 0x10000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    pub(crate) const O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )
+    ))]
+    const O_DIRECTORY: i32 = 0o200000;
+    #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+    pub(crate) const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_DIRECTORY: i32 = 0o40000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "arm",
+            target_arch = "aarch64"
+        ))
+    ))]
+    compile_error!("add this architecture's O_NOFOLLOW and O_DIRECTORY values");
     #[cfg(target_os = "linux")]
     const O_CLOEXEC: i32 = 0o2000000;
     #[cfg(target_os = "macos")]

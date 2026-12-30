@@ -7,6 +7,8 @@ export const GDRIVE_MOUNTS = [
   "/Users/demo/Library/CloudStorage/GoogleDrive-demo",
 ];
 
+export const LINUX_MOUNTS = ["/home/demo/Dropbox", "/home/demo/Nextcloud", "/home/demo/Sync"];
+
 export const LINKABLE_ROWS: LinkableRow[] = [
   { slug: "old-mac-notes", display_name: "Old Mac Notes", is_agent: false },
 ];

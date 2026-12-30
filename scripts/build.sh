@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
-# Release-build Dotlore.app via `cargo tauri`. A universal build still produces
-# one desktop executable under Contents/MacOS.
+# Release-build Dotlore via `tauri build`. On a Mac: Dotlore.app and its dmg (a
+# universal build still produces one desktop executable under Contents/MacOS),
+# or, with DOTLORE_TARGET, a Windows NSIS installer. On Linux: the AppImage,
+# .deb and .rpm for this machine's own architecture.
 #
 # This is a build script, not app code: the "no shell, ever" invariant is about
 # what the engine runs at runtime. Everything the app itself executes goes
@@ -10,6 +12,153 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
+
+# --- Linux route --------------------------------------------------------------
+# A Linux host builds for itself only: the Windows cross route below needs the
+# Mac's Homebrew toolchain, and there is no cross build to another Linux arch.
+if [ "$(uname -s)" = "Linux" ]; then
+	if [ -n "${DOTLORE_TARGET:-}" ]; then
+		echo "error: DOTLORE_TARGET is not supported on Linux (got '$DOTLORE_TARGET'): unset it to build for this machine; the Windows installers are built on a Mac" >&2
+		exit 1
+	fi
+
+	tauri="$root/node_modules/.bin/tauri"
+	if [ ! -x "$tauri" ]; then
+		if command -v cargo-tauri >/dev/null 2>&1; then
+			tauri="$(command -v cargo-tauri)"
+		else
+			echo "error: no Tauri CLI found — run pnpm install at the repo root" >&2
+			exit 1
+		fi
+	fi
+
+	# Which bundles to report on, and where they will land. The arguments go to
+	# `tauri build` untouched; they are only read here. --bundles takes a comma
+	# list or several words.
+	kinds=""
+	profile=release
+	triple=""
+	reading=""
+	for arg in "$@"; do
+		case "$arg" in
+		--) break ;;
+		-b | --bundles) reading=bundles ;;
+		--bundles=*) kinds="$kinds ${arg#*=}" reading="" ;;
+		-t | --target) reading=target ;;
+		--target=*) triple="${arg#*=}" reading="" ;;
+		-d | --debug) profile=debug reading="" ;;
+		--no-bundle) kinds=none reading="" ;;
+		-*) reading="" ;;
+		*)
+			case "$reading" in
+			bundles) kinds="$kinds $arg" ;;
+			target) triple="$arg" reading="" ;;
+			esac
+			;;
+		esac
+	done
+	kinds="${kinds//,/ }"
+	[ -n "$kinds" ] || kinds="appimage deb rpm"
+
+	# Same target-dir lookup as the macOS route below.
+	unset CARGO_TARGET_DIR
+	target_dir="$(cargo metadata --no-deps --format-version 1 --manifest-path "$root/src-tauri/Cargo.toml" |
+		python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+	# Not `-d`: a never-built checkout has no target directory yet.
+	case "$target_dir" in /?*) ;; *)
+		echo "error: cargo metadata gave no usable target directory: '${target_dir}'" >&2
+		exit 1
+		;;
+	esac
+	bundle_dir="$target_dir/${triple:+$triple/}$profile/bundle"
+
+	# The bundler never clears these folders: a package or .sig left by an
+	# earlier run would pass the checks below even if this build produced
+	# nothing, and after a version bump the old one would sit next to the new.
+	rm -rf "$bundle_dir/appimage" "$bundle_dir/deb" "$bundle_dir/rpm"
+
+	# The AppImage tools (linuxdeploy, appimagetool) are AppImages themselves
+	# and only mount with FUSE 2 (libfuse.so.2), which containers and current
+	# distros often lack even where /dev/fuse exists. Unpack-and-run works
+	# everywhere, so it is the default; an exported value still wins.
+	export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
+
+	# Two repairs the bundler has no setting for, so the image is unpacked and
+	# packed again with the plugin the bundler downloaded:
+	# - libwayland goes. linuxdeploy bundles the build machine's copy, older than
+	#   what a newer host's Mesa needs: on Ubuntu 26.04 (Wayland) the web process
+	#   dies with EGL_BAD_PARAMETER and the window stays blank.
+	# - The bundled xdg-open drops the variables the AppImage sets for itself.
+	#   With them the host programs it starts load the image's old libraries and
+	#   fail, so no folder or link opens.
+	# Repacking voids the signature: a signed image is signed again.
+	repair_appimage() {
+		local image="$1" work
+		# Only `signer sign` below needs the key.
+		local no_key=(env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
+		work="$(mktemp -d "$bundle_dir/appimage/repack.XXXXXX")"
+		(cd "$work" && "${no_key[@]}" "$image" --appimage-extract >/dev/null)
+		rm -f "$work"/squashfs-root/usr/lib/libwayland-*
+		sed -i '1a unset LD_LIBRARY_PATH PYTHONHOME PYTHONPATH PERLLIB QT_PLUGIN_PATH GST_PLUGIN_SYSTEM_PATH GST_PLUGIN_SYSTEM_PATH_1_0 GTK_PATH GTK_EXE_PREFIX GTK_DATA_PREFIX GTK_IM_MODULE_FILE GTK_THEME GDK_BACKEND GDK_PIXBUF_MODULE_FILE GIO_EXTRA_MODULES APPDIR APPIMAGE' \
+			"$work/squashfs-root/usr/bin/xdg-open"
+		chmod -R a+rX "$work/squashfs-root"
+		OUTPUT="$work/out.AppImage" ARCH="$(uname -m)" "${no_key[@]}" \
+			"${XDG_CACHE_HOME:-$HOME/.cache}/tauri/linuxdeploy-plugin-appimage.AppImage" \
+			--appdir "$work/squashfs-root"
+		mv "$work/out.AppImage" "$image"
+		rm -rf "$work"
+		[ -e "$image.sig" ] || return 0
+		rm "$image.sig"
+		# `tauri build` also takes a path in TAURI_SIGNING_PRIVATE_KEY; `signer
+		# sign` reads that variable as the key itself.
+		if [ -f "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+			TAURI_SIGNING_PRIVATE_KEY_PATH="$TAURI_SIGNING_PRIVATE_KEY" \
+				env -u TAURI_SIGNING_PRIVATE_KEY "$tauri" signer sign "$image" >/dev/null
+		else
+			"$tauri" signer sign "$image" >/dev/null
+		fi
+	}
+
+	# The status is kept, not left to set -e: without the updater key the CLI
+	# writes the bundles and then fails at signing, and the paths of what it did
+	# write are still worth printing.
+	status=0
+	(
+		cd "$root/src-tauri" && "$tauri" build "$@"
+	) || status=$?
+
+	for kind in $kinds; do
+		case "$kind" in
+		appimage) suffix=AppImage ;;
+		deb | rpm) suffix="$kind" ;;
+		*) continue ;;
+		esac
+		# Without nullglob an unmatched pattern stays literal, so "one entry
+		# that is a file" is the exactly-one check.
+		found=("$bundle_dir/$kind"/*."$suffix")
+		if [ "${#found[@]}" -ne 1 ] || [ ! -f "${found[0]}" ]; then
+			# After a failed build the CLI's own error is the one to read.
+			if [ "$status" -eq 0 ]; then
+				echo "error: expected exactly one *.$suffix in $bundle_dir/$kind, found: ${found[*]}" >&2
+				exit 1
+			fi
+			echo "note: not produced: $bundle_dir/$kind/*.$suffix" >&2
+			continue
+		fi
+		if [ "$kind" = appimage ]; then
+			repair_appimage "${found[0]}"
+		fi
+		echo "built ${found[0]}"
+		# Only the AppImage signature is expected: it is what the updater
+		# downloads. Another one is listed if the CLI wrote it.
+		if [ -s "${found[0]}.sig" ]; then
+			echo "built ${found[0]}.sig"
+		elif [ "$kind" = appimage ]; then
+			echo "note: not produced: ${found[0]}.sig (is TAURI_SIGNING_PRIVATE_KEY exported?)" >&2
+		fi
+	done
+	exit "$status"
+fi
 
 # --- Windows route ----------------------------------------------------------
 # DOTLORE_TARGET=<x86_64|aarch64>-pc-windows-msvc cross-builds the NSIS

@@ -1,4 +1,4 @@
-//! The macOS status item: logo only, its menu, and the actions the menu
+//! The menu-bar item (system tray on Windows and Linux): logo only, its menu, and the actions the menu
 //! dispatches. While the updater holds a found update, the logo has a
 //! download badge and "Check for Updates…" reads "Update to Dotlore
 //! <version>…".
@@ -274,6 +274,8 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
     // `app.trayIcon` already spawned one so the PNG is embedded; drop it so
     // this builder owns the single icon and the menu. No title — logo only.
     let _ = app.remove_tray_by_id("main");
+    #[cfg(target_os = "linux")]
+    crate::tray_linux::install();
 
     let view = TrayView::from_app(app.handle());
     let menu = build_menu(app.handle(), &view)?;
@@ -285,9 +287,18 @@ pub fn build(app: &App) -> tauri::Result<TrayIcon> {
     let slug: ConflictSlug = Arc::new(Mutex::new(view.conflict_slug.clone()));
     let shared = Arc::new(Mutex::new(view));
     let menu_slug = slug.clone();
+    let builder = TrayIconBuilder::with_id("main");
+    #[cfg(target_os = "linux")]
+    let builder = match crate::tray_linux::icon_dir(&app.state::<AppState>().home) {
+        Ok(dir) => builder.temp_dir_path(dir),
+        Err(e) => {
+            eprintln!("dotlore: tray icon folder: {e}");
+            builder
+        }
+    };
     // Not a template: AppKit would tint it one colour and drop the dot's and
     // the badge's.
-    let tray = TrayIconBuilder::with_id("main")
+    let tray = builder
         .icon(icon)
         .icon_as_template(false)
         .tooltip(tip)
@@ -364,8 +375,13 @@ fn apply_session(app: &AppHandle, tray: &TrayIcon, view: &Arc<Mutex<TrayView>>) 
 }
 
 /// Whether the status item is up, so a found update has its badge and row
-/// to show in. No side effects.
+/// to show in. No side effects. On Linux the item exists even on a desktop
+/// that draws none, so that is asked too.
 pub fn is_shown(app: &AppHandle) -> bool {
+    #[cfg(target_os = "linux")]
+    if !crate::tray_linux::is_shown() {
+        return false;
+    }
     app.tray_by_id("main").is_some()
 }
 
@@ -436,7 +452,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent, slug: &ConflictSlug) {
         ID_CHECK_UPDATES => updater::check_now(app),
         #[cfg(target_os = "macos")]
         ID_ABOUT => about::show(app),
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         ID_ABOUT => show_about(app),
         ID_SETTINGS => {
             if app.get_webview_window(WINDOW).is_none() {
@@ -475,7 +491,7 @@ fn on_menu(app: &AppHandle, event: MenuEvent, slug: &ConflictSlug) {
 
 /// `about.rs` is AppKit's About panel. Elsewhere: a plain message with the
 /// name and version, through the dialog plugin's non-blocking form.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 fn show_about(app: &AppHandle) {
     use tauri_plugin_dialog::DialogExt;
 
@@ -544,8 +560,10 @@ fn disabled(
 
 #[cfg(target_os = "macos")]
 const GIT_MISSING: &str = "git not found — run: xcode-select --install";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 const GIT_MISSING: &str = "git not found — install Git for Windows from git-scm.com, then retry";
+#[cfg(target_os = "linux")]
+const GIT_MISSING: &str = "git not found — install git with your package manager, then retry";
 
 /// Menu rows: `Some(label)` or `None` for a separator. Warnings first, then
 /// the enabled rows that explain the dot ("Sync stopped in N projects…", "N
@@ -670,10 +688,15 @@ mod tests {
         );
         #[cfg(target_os = "macos")]
         assert_eq!(GIT_MISSING, "git not found — run: xcode-select --install");
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         assert_eq!(
             GIT_MISSING,
             "git not found — install Git for Windows from git-scm.com, then retry"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            GIT_MISSING,
+            "git not found — install git with your package manager, then retry"
         );
     }
 

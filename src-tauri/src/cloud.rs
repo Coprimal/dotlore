@@ -1312,12 +1312,15 @@ fn tmp_name(final_name: &str) -> String {
 /// `hard_link` failed because the file system has no hard links, not because
 /// of the destination: Windows `ERROR_INVALID_FUNCTION` (1) and
 /// `ERROR_NOT_SUPPORTED` (50, a WinFsp VM share); macOS `EPERM`, `ENOTSUP`
+/// and `EOPNOTSUPP`; Linux `EPERM`, `ENOSYS` (a FUSE mount without `link`)
 /// and `EOPNOTSUPP`.
 fn link_unsupported(e: &io::Error) -> bool {
     #[cfg(windows)]
     const UNSUPPORTED: [i32; 2] = [1, 50];
     #[cfg(target_os = "macos")]
     const UNSUPPORTED: [i32; 3] = [1, 45, 102];
+    #[cfg(target_os = "linux")]
+    const UNSUPPORTED: [i32; 3] = [1, 38, 95];
     e.raw_os_error().is_some_and(|c| UNSUPPORTED.contains(&c))
 }
 
@@ -1359,6 +1362,60 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Rename `from` to `to` only if `to` does not exist: an existing `to` is an
+/// `AlreadyExists` error and is left untouched. A file system that does not
+/// know `RENAME_NOREPLACE` (NFS, many FUSE mounts) gets [`link_then_remove`].
+#[cfg(target_os = "linux")]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+    const EINVAL: i32 = 22;
+    const ENOSYS: i32 = 38;
+    const EOPNOTSUPP: i32 = 95;
+    extern "C" {
+        fn renameat2(
+            from_dir: c_int,
+            from: *const c_char,
+            to_dir: c_int,
+            to: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    let c_from = CString::new(from.as_os_str().as_bytes())?;
+    let c_to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated C strings that outlive the call.
+    let rc = unsafe {
+        renameat2(
+            AT_FDCWD,
+            c_from.as_ptr(),
+            AT_FDCWD,
+            c_to.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(EINVAL | ENOSYS | EOPNOTSUPP) => link_then_remove(from, to),
+        _ => Err(e),
+    }
+}
+
+/// [`rename_no_replace`] in two steps: a hard link never replaces an existing
+/// `to`. Where links fail too, the error stands. A plain rename would
+/// overwrite, so it is never tried.
+#[cfg(target_os = "linux")]
+fn link_then_remove(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 fn write_once(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1610,9 +1667,13 @@ mod tests {
         use std::os::raw::{c_char, c_int};
         use std::os::unix::ffi::OsStrExt;
 
+        // `mode_t` is `u16` on macOS, `u32` on Linux.
+        #[cfg(target_os = "macos")]
+        type ModeT = u16;
+        #[cfg(target_os = "linux")]
+        type ModeT = u32;
         extern "C" {
-            // macOS `mode_t` is `u16`.
-            fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+            fn mkfifo(path: *const c_char, mode: ModeT) -> c_int;
         }
 
         let td = TempDir::new().unwrap();
@@ -2423,9 +2484,13 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::sync::mpsc;
 
+        // `mode_t` is `u16` on macOS, `u32` on Linux.
+        #[cfg(target_os = "macos")]
+        type ModeT = u16;
+        #[cfg(target_os = "linux")]
+        type ModeT = u32;
         extern "C" {
-            // macOS `mode_t` is `u16`.
-            fn mkfifo(path: *const c_char, mode: u16) -> c_int;
+            fn mkfifo(path: *const c_char, mode: ModeT) -> c_int;
         }
 
         let td = TempDir::new().unwrap();
@@ -2681,17 +2746,28 @@ mod tests {
     /// (a Windows VM share): it must never replace a published bundle.
     #[test]
     fn no_replace_rename_refuses_an_existing_target_and_installs_a_fresh_one() {
+        check_no_replace(rename_no_replace);
+    }
+
+    /// The same promise where the file system rejects `RENAME_NOREPLACE`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_link_fallback_refuses_an_existing_target_and_installs_a_fresh_one() {
+        check_no_replace(link_then_remove);
+    }
+
+    fn check_no_replace(rename: fn(&Path, &Path) -> io::Result<()>) {
         let td = TempDir::new().unwrap();
         let src = src_file(&td, "src.part", "new");
         let taken = src_file(&td, "000001.bundle", "published");
 
-        let err = rename_no_replace(&src, &taken).unwrap_err();
+        let err = rename(&src, &taken).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
         assert_eq!(fs::read(&taken).unwrap(), b"published");
         assert!(src.exists(), "a refused rename consumed the source");
 
         let fresh = td.path().join("000002.bundle");
-        rename_no_replace(&src, &fresh).unwrap();
+        rename(&src, &fresh).unwrap();
         assert_eq!(fs::read(&fresh).unwrap(), b"new");
         assert!(!src.exists(), "the source survived the rename");
     }

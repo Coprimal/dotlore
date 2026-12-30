@@ -645,13 +645,20 @@ fn payload_from(
 }
 
 /// The app-wide non-blocking report lines every status payload carries: on
-/// Windows, the warning that screen lock or sleep may go unseen once the
-/// observer is gone ([`crate::session_win::failed`]). Always empty on macOS.
+/// Windows and Linux, the warning that screen lock or sleep may go unseen
+/// once the observer is gone (`failed` in `session_win.rs`, and only while
+/// the policy needs it `warns` in `session_linux.rs`). Always empty on macOS.
 pub(crate) fn app_notices() -> Vec<String> {
     #[cfg(windows)]
     {
         if crate::session_win::failed() {
             return notice_lines(vec![crate::session_win::WARNING.to_owned()]);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if crate::session_linux::warns() {
+            return notice_lines(vec![crate::session_linux::WARNING.to_owned()]);
         }
     }
     Vec::new()

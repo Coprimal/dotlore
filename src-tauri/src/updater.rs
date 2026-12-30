@@ -33,7 +33,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use crate::alert::{self, Style};
 use crate::show_window;
 use crate::tray;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 use alert::Style;
 
 const CHECK_ID: &str = "check-for-updates";
@@ -41,6 +41,11 @@ const TITLE: &str = "Software Update";
 const CHECK_FAILED: &str = "Could not check for updates. Check your connection and try again.";
 const INSTALL_FAILED: &str =
     "Could not install the update. Dotlore is unchanged — try again from Check for Updates…";
+
+/// The answer to an interactive check in a copy that cannot replace itself.
+#[cfg(target_os = "linux")]
+const NOT_PACKAGED: &str = "This copy of Dotlore cannot update itself, because it was not \
+installed from an AppImage, .deb or .rpm file.";
 
 /// Time between background checks. The app lives in the menu bar for days,
 /// so a launch-only check would leave it behind until the next login.
@@ -162,6 +167,18 @@ async fn check(app: &AppHandle, interactive: bool) {
         }
         return;
     }
+    // The plugin takes a binary of unknown origin for an AppImage and would
+    // write one over it.
+    #[cfg(target_os = "linux")]
+    if !updates_itself(
+        tauri::utils::platform::bundle_type(),
+        crate::login_linux::runs_from_appimage(),
+    ) {
+        if interactive {
+            alert::info(app, Style::Info, TITLE, NOT_PACKAGED);
+        }
+        return;
+    }
     let updater = match app.updater_builder().timeout(CHECK_TIMEOUT).build() {
         Ok(updater) => updater,
         Err(e) => return failed(app, interactive, CHECK_FAILED, e.to_string()),
@@ -182,6 +199,22 @@ async fn check(app: &AppHandle, interactive: bool) {
             }
         }
         Err(e) => failed(app, interactive, CHECK_FAILED, e.to_string()),
+    }
+}
+
+/// Whether the plugin can replace this copy: a package through the package
+/// manager, an AppImage by writing over its file. An unpacked AppImage has
+/// no such file, only a plain binary.
+#[cfg(target_os = "linux")]
+fn updates_itself(
+    bundle: Option<tauri::utils::config::BundleType>,
+    runs_from_appimage: bool,
+) -> bool {
+    use tauri::utils::config::BundleType::{AppImage, Deb, Rpm};
+    match bundle {
+        Some(Deb | Rpm) => true,
+        Some(AppImage) => runs_from_appimage,
+        _ => false,
     }
 }
 
@@ -312,7 +345,7 @@ fn download(app: AppHandle, update: Update) {
 /// button later, as `alert::confirm` does. Never a `blocking_*` call —
 /// `prompt_update` runs on the main thread, and a blocking dialog there
 /// deadlocks.
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 pub(crate) mod alert {
     use tauri::AppHandle;
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -371,5 +404,19 @@ mod tests {
         assert!(is_fresh(Some("0.3.0"), Some("0.4.0")));
         assert!(!is_fresh(Some("0.3.0"), None));
         assert!(!is_fresh(None, None));
+    }
+
+    /// Guard: a plain binary is never overwritten with an AppImage.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_package_or_a_running_appimage_updates_itself() {
+        use super::updates_itself;
+        use tauri::utils::config::BundleType::{AppImage, Deb, Rpm};
+        assert!(updates_itself(Some(Deb), false));
+        assert!(updates_itself(Some(Rpm), false));
+        assert!(updates_itself(Some(AppImage), true));
+        assert!(!updates_itself(Some(AppImage), false));
+        assert!(!updates_itself(None, false));
+        assert!(!updates_itself(None, true));
     }
 }

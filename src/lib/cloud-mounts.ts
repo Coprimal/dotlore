@@ -45,6 +45,33 @@ function windowsService(path: string): string | null {
   return null;
 }
 
+/** Sync folders in a Linux home whose label differs from the folder name. */
+const LINUX_RENAMED: Readonly<Record<string, string>> = {
+  SynologyDrive: "Synology Drive",
+  Sync: "Syncthing",
+};
+
+/** Sync folders in a Linux home that are labelled by their own name. */
+const LINUX_PLAIN: readonly string[] = [
+  "Dropbox",
+  "Google Drive",
+  "Nextcloud",
+  "ownCloud",
+  "MEGA",
+  "Seafile",
+  "kDrive",
+  "Tresorit",
+];
+
+/** The service a `/home/<name>/<folder>` path belongs to. */
+export function linuxService(path: string): string | null {
+  const top = /^\/home\/[^/]+\/([^/]+)/.exec(path)?.[1];
+  if (top === undefined) return null;
+  if (top.startsWith("OneDrive")) return "OneDrive";
+  if (LINUX_PLAIN.includes(top)) return top;
+  return LINUX_RENAMED[top] ?? null;
+}
+
 /** The chooser label for a `~/Library/CloudStorage` mount name. */
 export function mountLabel(name: string): string {
   if (name === MY_DRIVE) return "Google Drive";
@@ -75,7 +102,7 @@ export function serviceLabel(path: string): string {
   }
   const mount = /\/CloudStorage\/([^/]+)/.exec(path);
   if (mount?.[1]) return matchService(mount[1])?.brand ?? mount[1];
-  const windows = windowsService(path);
-  if (windows !== null) return windows;
+  const home = windowsService(path) ?? linuxService(path);
+  if (home !== null) return home;
   return basename(path) ?? "Other";
 }
