@@ -229,7 +229,7 @@ Modules added for Linux support in `src-tauri/src/`:
 - File watching uses inotify, and the watcher never follows symlinks. A project folder or cloud `dotlore` folder that is itself a symlink is polled every 30 s instead. A very large tree can exceed `fs.inotify.max_user_watches`, and a folder may hold a directory you cannot read (a container's data folder); that project then falls back to polling every 30 s, and watching it is tried again every 10 minutes (for the quota, raise the sysctl).
 - A screen locker that tells neither logind nor a ScreenSaver interface, such as plain `i3lock`, is not detected.
 - A `%` in the install path may keep some desktops from launching the autostart entry, and after moving an AppImage file "Start at login" has to be turned off and on again.
-- Tried on one real desktop: Ubuntu 26.04, GNOME on Wayland, arm64: the window, tray and opening folders from the AppImage and the deb, screen lock from the AppImage, sync from the deb. On x86_64 the Rust tests pass (Ubuntu 22.04 through Rosetta), but no x86_64 package has run on a real desktop. A real suspend is untested.
+- Tried on one desktop, Ubuntu 26.04 with GNOME on Wayland. arm64: the window, tray and opening folders from the AppImage and the deb, screen lock from the AppImage, sync from the deb, and updating itself from both (the AppImage reopens; the deb asks for the password first). x86_64: the window and tray from the AppImage and the deb; its Rust tests pass on Ubuntu 22.04 through Rosetta. Untested: the rpm, other desktops, an x86_64 update, a real suspend.
 
 ## Invariants
 
